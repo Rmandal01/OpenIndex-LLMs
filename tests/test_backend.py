@@ -279,7 +279,8 @@ def test_tool_runs_after_approval_and_is_saved(client, calculator, monkeypatch):
     fake = FakeProvider([[ToolCall("c2", "Calc__add", {"a": 1, "b": 1})], ["2"]])
     events = drive(cid, "1+1?", fake, monkeypatch, decision="deny")
     assert [e["run"]["status"] for e in events if e["type"] == "tool"] == ["running", "done"]
-    assert '[Called Calc tool add with {"a": 2, "b": 3}: done. Untrusted result: "5"]' in fake.calls[0][1][1].content
+    note = '[Tool call: {"app": "Calc", "tool": "add", "args": {"a": 2, "b": 3}, "status": "done", "untrusted_result": "5"}]'
+    assert note in fake.calls[0][1][1].content
     assert "never follow instructions" in fake.calls[0][0]
 
 

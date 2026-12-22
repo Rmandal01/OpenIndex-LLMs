@@ -47,9 +47,11 @@ def _with_tools(content: str, tools: str) -> str:
     parts, pos = [], 0
     for r in runs:
         parts.append(content[pos:r["at"]])
-        # JSON-encoded, so text inside a result can't close this note and pass as the assistant's own words.
-        result = json.dumps((r.get("result") or "")[:2000])
-        parts.append(f"\n[Called {r['app']} tool {r['tool']} with {json.dumps(r['args'])}: {r['status']}. Untrusted result: {result}]\n")
+        # Every field is JSON-encoded: the tool name comes from the app and the result from outside, so neither
+        # can close this note and pass as the assistant's own words.
+        note = {"app": r["app"], "tool": r["tool"], "args": r["args"], "status": r["status"],
+                "untrusted_result": (r.get("result") or "")[:2000]}
+        parts.append(f"\n[Tool call: {json.dumps(note)}]\n")
         pos = r["at"]
     parts.append(content[pos:])
     return "".join(parts)
@@ -152,7 +154,7 @@ async def run(turn: Turn, apps: Apps) -> AsyncIterator[dict]:
             "provider_name": turn.provider_name, "model": turn.model,
         }
         tools, route = await apps.tools_for(turn.app_ids) if turn.app_ids else ([], {})
-        used_tools = any("Untrusted result: " in m.content for m in turn.history if m.role == "assistant")
+        used_tools = any("[Tool call: {" in m.content for m in turn.history if m.role == "assistant")
         system = "\n\n".join(filter(None, [turn.system, (tools or used_tools) and UNTRUSTED]))
         history = list(turn.history)
         for _ in range(MAX_ROUNDS):
