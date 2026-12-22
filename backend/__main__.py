@@ -1,0 +1,110 @@
+"""Starts Index: a local server on a private port, shown in its own window."""
+
+import argparse
+import json
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from pathlib import Path
+
+import httpx
+import uvicorn
+
+from .api.app import DIST, create_app
+from .database.db import data_dir
+
+
+def find_browser() -> str | None:
+    """A Chromium browser that can show a page as a plain app window."""
+    if sys.platform == "win32":
+        roots = [os.environ.get(v, "") for v in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")]
+        tails = ["Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe"]
+        paths = [Path(r) / t for t in tails for r in roots if r]
+    elif sys.platform == "darwin":
+        apps = ("Google Chrome", "Microsoft Edge", "Chromium")
+        paths = [Path(f"/Applications/{a}.app/Contents/MacOS/{a}") for a in apps]
+    else:
+        names = ("google-chrome", "chromium", "chromium-browser", "microsoft-edge")
+        return next((p for n in names if (p := shutil.which(n))), None)
+    return next((str(p) for p in paths if p.exists()), None)
+
+
+def show(url: str) -> subprocess.Popen | None:
+    if browser := find_browser():
+        return subprocess.Popen([
+            browser, f"--app={url}", f"--user-data-dir={data_dir() / 'window'}", "--window-size=1280,860",
+            "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-background-mode",
+        ])
+    webbrowser.open(url)
+    return None
+
+
+def running_url(lock: Path) -> str | None:
+    """The address of an Index that is already open, if there is one."""
+    try:
+        info = json.loads(lock.read_text())
+        base = f"http://127.0.0.1:{info['port']}"
+        if httpx.get(f"{base}/api/health", headers={"X-Index-Token": info["token"]}, timeout=2).status_code == 200:
+            return f"{base}/#{info['token']}"
+    except (OSError, ValueError, KeyError, httpx.HTTPError):
+        pass
+    return None
+
+
+def main() -> None:
+    args = argparse.ArgumentParser(prog="index", description="Index: a private workspace for any AI model")
+    args.add_argument("--dev", action="store_true", help="serve the API on port 8765 for the Vite dev server")
+    dev = args.parse_args().dev
+
+    if dev:
+        token = secrets.token_urlsafe(32)
+        print(f"Open http://localhost:5173/#{token}", flush=True)
+        uvicorn.run(create_app(token), host="127.0.0.1", port=8765, log_level="warning")
+        return
+
+    if not DIST.exists():
+        sys.exit("The interface isn't built yet. In apps/frontend, run: npm install, then npm run build")
+
+    lock = data_dir() / "running.json"
+    if url := running_url(lock):
+        show(url)
+        return
+
+    token = secrets.token_urlsafe(32)
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(create_app(token), log_level="warning", timeout_graceful_shutdown=3))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    while not server.started and thread.is_alive():
+        time.sleep(0.05)
+    if not server.started:
+        sys.exit("Index couldn't start its local server")
+
+    lock.touch(mode=0o600)
+    lock.write_text(json.dumps({"port": port, "token": token}))
+    try:
+        window = show(f"http://127.0.0.1:{port}/#{token}")
+        if window:
+            window.wait()
+        else:
+            print("Index is open in your browser. Press Ctrl+C here to quit.", flush=True)
+            while True:
+                time.sleep(3600)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        lock.unlink(missing_ok=True)
+        server.should_exit = True
+        thread.join(5)
+
+
+if __name__ == "__main__":
+    main()

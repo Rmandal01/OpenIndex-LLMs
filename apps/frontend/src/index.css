@@ -1,0 +1,120 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/geist';
+@import '@fontsource-variable/geist-mono';
+@import 'katex/dist/katex.min.css';
+
+:root {
+  color-scheme: dark;
+  --bg: #101010;
+  --raised: #1a1a1a;
+  --line: #262626;
+  --muted: #a3a3a3;
+  --fg: #f5f5f5;
+}
+[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f5f5f5;
+  --raised: #ffffff;
+  --line: #dedede;
+  --muted: #636363;
+  --fg: #101010;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-raised: var(--raised);
+  --color-line: var(--line);
+  --color-muted: var(--muted);
+  --color-fg: var(--fg);
+  --font-sans: 'Geist Variable', system-ui, sans-serif;
+  --font-mono: 'Geist Mono Variable', ui-monospace, monospace;
+}
+
+@layer base {
+  html, body, #root { height: 100%; }
+  body { background: var(--bg); color: var(--fg); font-size: 14px; line-height: 1.5; overflow: hidden; }
+  button:not(:disabled), select, summary { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--muted); outline-offset: 2px; }
+  textarea:focus-visible, input:focus-visible { outline: none; }
+  ::selection { background: var(--fg); color: var(--bg); }
+  * { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+}
+
+@utility field {
+  width: 100%;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px;
+  &::placeholder { color: var(--muted); }
+  &:focus { border-color: var(--muted); }
+}
+@utility btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  white-space: nowrap;
+  &:hover:not(:disabled) { background: var(--line); }
+  &:disabled { opacity: 0.4; }
+}
+@utility btn-primary {
+  background: var(--fg);
+  color: var(--bg);
+  border-color: var(--fg);
+  &:hover:not(:disabled) { background: var(--muted); border-color: var(--muted); }
+}
+@utility icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: var(--muted);
+  &:hover:not(:disabled) { color: var(--fg); background: var(--line); }
+  &:disabled { opacity: 0.4; }
+}
+
+dialog::backdrop { background: rgb(0 0 0 / 0.5); }
+
+/* Replies */
+.prose { font-size: 15px; line-height: 1.65; overflow-wrap: anywhere; }
+.prose > * + * { margin-top: 1em; }
+.prose h1, .prose h2, .prose h3, .prose h4 { font-weight: 600; line-height: 1.3; }
+.prose > * + :is(h1, h2, h3, h4) { margin-top: 1.6em; }
+.prose h1 { font-size: 1.4em; }
+.prose h2 { font-size: 1.2em; }
+.prose ul { list-style: disc; padding-left: 1.4em; }
+.prose ol { list-style: decimal; padding-left: 1.6em; }
+.prose li + li { margin-top: 0.35em; }
+.prose li > :is(ul, ol) { margin-top: 0.35em; }
+.prose li::marker { color: var(--muted); }
+.prose .contains-task-list { list-style: none; padding-left: 0; }
+.prose a { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--muted); }
+.prose a:hover { text-decoration-color: currentColor; }
+.prose blockquote { padding-left: 1em; border-left: 1px solid var(--muted); color: var(--muted); }
+.prose hr { border-color: var(--line); }
+.prose code { font-family: var(--font-mono); font-size: 0.88em; }
+.prose :not(pre) > code { background: var(--line); border-radius: 4px; padding: 0.15em 0.35em; }
+.prose pre { overflow-x: auto; padding: 12px 16px; font-size: 14px; line-height: 1.55; }
+.prose table { display: block; overflow-x: auto; border-collapse: collapse; }
+.prose :is(th, td) { border-bottom: 1px solid var(--line); padding: 6px 16px 6px 0; text-align: left; vertical-align: top; }
+.prose th { font-weight: 600; }
+.prose .katex-display { overflow-x: auto; overflow-y: hidden; }
+
+/* Code is set in weight and tone rather than colour: the agents are the only colour in Index. */
+.hljs-comment, .hljs-quote, .hljs-meta { color: var(--muted); font-style: italic; }
+.hljs-keyword, .hljs-selector-tag, .hljs-title, .hljs-section, .hljs-name { font-weight: 650; }
+.hljs-string, .hljs-number, .hljs-literal, .hljs-regexp, .hljs-attr { color: color-mix(in srgb, var(--fg) 72%, var(--bg)); }
+.hljs-deletion { text-decoration: line-through; color: var(--muted); }
+.hljs-addition { font-weight: 650; }
+
+.waiting { animation: waiting 1.4s ease-in-out infinite; }
+@keyframes waiting { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .waiting { animation: none; } }

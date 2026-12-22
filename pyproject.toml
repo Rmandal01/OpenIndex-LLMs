@@ -1,0 +1,26 @@
+[project]
+name = "index-llm"
+version = "0.1.0"
+description = "Index: a private desktop workspace for any AI model"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "httpx",
+    "anthropic>=2",
+    "keyring",
+    "mcp>=2.4.0",
+]
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.22.3",
+    "pytest",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
