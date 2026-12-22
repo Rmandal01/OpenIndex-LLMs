@@ -30,7 +30,7 @@ export interface Message {
 /** One tool call made while writing a reply. `at` is where in the reply's text it happened. */
 export interface ToolRun {
   id: string; app: string; tool: string; args: Record<string, unknown>; at: number
-  status: 'waiting' | 'running' | 'done' | 'error' | 'denied'; result: string
+  status: 'waiting' | 'running' | 'done' | 'error' | 'denied' | 'stopped'; result: string
 }
 /** An MCP server. */
 export interface App {

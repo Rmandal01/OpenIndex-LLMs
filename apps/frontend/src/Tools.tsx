@@ -4,7 +4,7 @@ import { api, type ToolRun } from './api'
 import { Markdown } from './Markdown'
 
 const LABEL: Record<ToolRun['status'], string> = {
-  waiting: 'Waiting for your approval', running: 'Running', done: 'Done', error: 'Failed', denied: 'Declined',
+  waiting: 'Waiting for your approval', running: 'Running', done: 'Done', error: 'Failed', denied: 'Declined', stopped: 'Stopped',
 }
 
 function StatusIcon({ status }: { status: ToolRun['status'] }) {
@@ -26,7 +26,7 @@ export function ToolCard({ run }: { run: ToolRun }) {
     setSent(true)
     setError(null)
     try {
-      await api.post(`/approvals/${run.id}`, { decision })
+      await api.post(`/approvals/${encodeURIComponent(run.id)}`, { decision })
     } catch (e) {
       setError((e as Error).message)
     }

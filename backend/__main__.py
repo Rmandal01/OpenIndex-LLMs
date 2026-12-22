@@ -35,7 +35,21 @@ def find_browser() -> str | None:
     return next((str(p) for p in paths if p.exists()), None)
 
 
+def launcher(url: str) -> str:
+    """A page in the private data folder that forwards to the tokenised address.
+
+    Opening it keeps the access token out of the browser's command line, which other programs can read.
+    """
+    page = data_dir() / "open.html"
+    page.unlink(missing_ok=True)
+    fd = os.open(page, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(f'<!doctype html><meta charset="utf-8"><title>Index</title><script>location.replace({json.dumps(url)})</script>')
+    return page.as_uri()
+
+
 def show(url: str) -> subprocess.Popen | None:
+    url = launcher(url)
     if browser := find_browser():
         return subprocess.Popen([
             browser, f"--app={url}", f"--user-data-dir={data_dir() / 'window'}", "--window-size=1280,860",
@@ -102,6 +116,7 @@ def main() -> None:
         pass
     finally:
         lock.unlink(missing_ok=True)
+        (data_dir() / "open.html").unlink(missing_ok=True)
         server.should_exit = True
         thread.join(5)
 

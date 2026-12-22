@@ -47,8 +47,9 @@ def _with_tools(content: str, tools: str) -> str:
     parts, pos = [], 0
     for r in runs:
         parts.append(content[pos:r["at"]])
-        result = (r.get("result") or "")[:2000]
-        parts.append(f"\n[Called {r['app']} tool {r['tool']} with {json.dumps(r['args'])}: {r['status']}. {result}]\n")
+        # JSON-encoded, so text inside a result can't close this note and pass as the assistant's own words.
+        result = json.dumps((r.get("result") or "")[:2000])
+        parts.append(f"\n[Called {r['app']} tool {r['tool']} with {json.dumps(r['args'])}: {r['status']}. Untrusted result: {result}]\n")
         pos = r["at"]
     parts.append(content[pos:])
     return "".join(parts)
@@ -151,7 +152,8 @@ async def run(turn: Turn, apps: Apps) -> AsyncIterator[dict]:
             "provider_name": turn.provider_name, "model": turn.model,
         }
         tools, route = await apps.tools_for(turn.app_ids) if turn.app_ids else ([], {})
-        system = "\n\n".join(filter(None, [turn.system, tools and UNTRUSTED]))
+        used_tools = any("Untrusted result: " in m.content for m in turn.history if m.role == "assistant")
+        system = "\n\n".join(filter(None, [turn.system, (tools or used_tools) and UNTRUSTED]))
         history = list(turn.history)
         for _ in range(MAX_ROUNDS):
             calls: list[ToolCall] = []
@@ -175,16 +177,17 @@ async def run(turn: Turn, apps: Apps) -> AsyncIterator[dict]:
             history.append(Message("assistant", written[start:], tuple(calls)))
             for call in calls:
                 app_id, app_name, tool = route.get(call.name, (None, "Unknown app", call.name))
-                run = {"id": call.id, "name": call.name, "app": app_name, "tool": tool, "args": call.args,
+                # The model's call id may repeat across chats, so approvals use an id of our own.
+                run = {"id": str(uuid4()), "name": call.name, "app": app_name, "tool": tool, "args": call.args,
                        "at": len(written), "status": "running", "result": ""}
                 runs.append(run)
                 if app_id is None:
                     run.update(status="error", result=f"There is no tool called {call.name}")
                 elif not apps.allowed(app_id, tool):
                     run["status"] = "waiting"
-                    apps.expect(call.id)
+                    apps.expect(run["id"])
                     yield {"type": "tool", "run": {**run}}
-                    decision = await apps.ask(call.id)
+                    decision = await apps.ask(run["id"])
                     if decision == "always":
                         apps.allow_always(app_id, tool)
                     run["status"] = "denied" if decision == "deny" else "running"
@@ -204,6 +207,9 @@ async def run(turn: Turn, apps: Apps) -> AsyncIterator[dict]:
     except (ProviderError, AppError) as e:
         status, error = "error", str(e)
     finally:
+        for r in runs:
+            if r["status"] in ("waiting", "running"):  # the reply was stopped part-way
+                r["status"] = "stopped"
         if text or runs:
             _save(turn, message_id, "".join(text), status, usage, runs)
     if error:

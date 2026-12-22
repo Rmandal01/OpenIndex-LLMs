@@ -196,6 +196,8 @@ class Apps:
 
     def expect(self, call_id: str) -> asyncio.Future[str]:
         """Gets ready for the answer to an approval request. Call it before asking, so no answer can be missed."""
+        if call_id in self.approvals:
+            raise ValueError("an approval with this id is already waiting")
         future = self.approvals[call_id] = asyncio.get_running_loop().create_future()
         return future
 
