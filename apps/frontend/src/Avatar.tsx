@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
-import { createVisi } from 'visi-react'
+import { useEffect, useMemo, useRef, useSyncExternalStore, type ComponentProps } from 'react'
+import { createVisi, Visi } from 'visi-react'
 import type { AgentDraft } from './api'
-import { LiveVisi } from './Figure'
 
 /**
  * Agent faces for lists. A page can only keep about 16 live WebGL canvases, so each face is drawn once
@@ -16,6 +15,45 @@ const listeners = new Set<() => void>()
 const changed = () => listeners.forEach((l) => l())
 const subscribe = (l: () => void) => (listeners.add(l), () => void listeners.delete(l))
 
+let kind: 'live' | 'still' | 'none' | undefined
+/**
+ * How this browser can show the figures. Without a graphics card each live one would freeze the page for about a second
+ * as it starts, so they are still pictures there. Asked once, as asking takes up one of the few WebGL contexts.
+ */
+export function graphics() {
+  if (!kind) {
+    const gl = document.createElement('canvas').getContext('webgl')
+    const info = gl?.getExtension('WEBGL_debug_renderer_info')
+    const name = gl ? String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER)) : ''
+    kind = !gl ? 'none' : /swiftshader|llvmpipe|softpipe|basic render/i.test(name) ? 'still' : 'live' // the ones drawn by the processor
+    gl?.getExtension('WEBGL_lose_context')?.loseContext()
+  }
+  return kind
+}
+
+/** A plain face in the agent's colour, for browsers without WebGL and until the real picture is ready. */
+export function DrawnFace({ hue }: { hue: number }) {
+  return (
+    <svg viewBox="0 0 40 40" className="size-full" aria-hidden>
+      <path d="M7 34V20a13 13 0 0 1 26 0v14q-13 4-26 0Z" fill={`hsl(${hue + 50} 38% 70%)`} />
+      <rect x="11.5" y="19" width="6" height="8" rx="3" fill="#fff" /><rect x="22.5" y="19" width="6" height="8" rx="3" fill="#fff" />
+    </svg>
+  )
+}
+
+/**
+ * visi's own cleanup leaves the WebGL context to the garbage collector, and Chrome only allows about 16
+ * at once. Releasing it on unmount keeps morphing figures and drawing avatars from starving each other.
+ */
+export function LiveVisi(props: ComponentProps<typeof Visi>) {
+  const box = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const canvas = box.current?.querySelector('canvas')
+    return () => canvas?.getContext('webgl')?.getExtension('WEBGL_lose_context')?.loseContext()
+  }, [props.visi])
+  return <div ref={box} className="size-full"><Visi {...props} /></div>
+}
+
 function usePicture(look: Look): string | undefined {
   const k = key(look)
   const picture = useSyncExternalStore(subscribe, () => pictures.get(k))
@@ -28,13 +66,16 @@ function usePicture(look: Look): string | undefined {
   return picture
 }
 
+/** An agent's picture, filling its box. */
+export function Picture({ look }: { look: Look }) {
+  const picture = usePicture(look)
+  return picture ? <img src={picture} alt="" className="size-full" draggable={false} /> : <DrawnFace hue={look.hue} />
+}
+
 export function Avatar({ agent, size, unread = false }: { agent: Look & { name: string }; size: number; unread?: boolean }) {
-  const picture = usePicture(agent)
   return (
-    <span className="relative flex-none" style={{ width: size, height: size }}>
-      {picture
-        ? <img src={picture} alt="" width={size} height={size} draggable={false} />
-        : <span className="block size-full rounded-full bg-line" />}
+    <span className="relative block flex-none" style={{ width: size, height: size }}>
+      <Picture look={agent} />
       {unread && (
         <span className="absolute bottom-0 right-0 size-2.5 rounded-full border-2 border-bg bg-fg" role="img" aria-label="Unread reply" />
       )}
@@ -42,12 +83,12 @@ export function Avatar({ agent, size, unread = false }: { agent: Look & { name: 
   )
 }
 
-const SIZE = 128
+const SIZE = 256 // the largest a still figure is shown
 
 /** Mount once. Draws queued faces one at a time. */
 export function AvatarRenderer() {
   const job = useSyncExternalStore(subscribe, () => queue[0])
-  return job ? <Painter key={key(job)} look={job} /> : null
+  return job && graphics() !== 'none' ? <Painter key={key(job)} look={job} /> : null
 }
 
 function Painter({ look }: { look: Look }) {

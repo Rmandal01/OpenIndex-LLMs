@@ -4,7 +4,7 @@ import { flushSync } from 'react-dom'
 import { api, type Agent, type Conversation, type Message, type ModelChoice, type Provider, type Skill } from './api'
 import { Avatar } from './Avatar'
 import { Details } from './Details'
-import { Figure, type Activity } from './Figure'
+import { Figure, INDEX, type Activity } from './Figure'
 import { download, toMarkdown } from './format'
 import { ModelPicker, type ModelLists } from './ModelPicker'
 import { load, stop, tookBack, useSession, watch } from './sessions'
@@ -51,7 +51,8 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
   const [typing, setTyping] = useState(false)
   const [problem, setProblem] = useState<string | null>(null)
   const busy = session?.phase === 'thinking' || session?.phase === 'speaking'
-  const activity: Activity = session?.phase === 'thinking' ? 'thinking' : session?.phase === 'speaking' ? 'speaking' : typing ? 'listening' : 'idle'
+  const approval = busy ? session?.messages.at(-1)?.tools?.find((t) => t.status === 'waiting') : undefined
+  const activity: Activity = approval ? 'waiting' : session?.phase === 'thinking' ? 'thinking' : session?.phase === 'speaking' ? 'speaking' : typing ? 'listening' : 'idle'
   const error = session?.error ?? problem
   const group = members.length > 0
   const [replied, setReplied] = useState(false)
@@ -88,23 +89,23 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
     return (
       <div className="flex flex-1 flex-col items-center overflow-y-auto px-6">
         <div className="flex w-full max-w-3xl flex-1 flex-col items-center justify-center pb-[12vh]">
+          <div className="size-56 flex-none sm:size-64"><Figure agent={agent ?? INDEX} activity={activity} /></div>
           {agent ? (
             <>
-              <div className="size-56"><Figure agent={agent} activity={activity} /></div>
               <h1 className="mb-8 mt-2 text-2xl font-semibold tracking-tight">
                 <button className="rounded-xl px-3 py-1 hover:bg-line" aria-expanded={details} title="Details" onClick={onDetails}>{agent.name}</button>
               </h1>
             </>
           ) : (
-            <h1 className="mb-10 text-6xl font-semibold tracking-tighter">index</h1>
+            <h1 className="mb-8 mt-2 text-4xl font-semibold tracking-tighter">index</h1>
           )}
           {composer}
           {problem && <p role="alert" className="mt-4 text-muted">{problem}</p>}
           {agents.length > 0 && (
             <div className="mt-5 flex flex-wrap justify-center gap-2" role="group" aria-label="Chat with an agent">
               {agents.map((a) => (
-                <button key={a.id} className={`btn ${a.id === agent?.id ? 'btn-primary' : ''}`} aria-pressed={a.id === agent?.id}
-                  onClick={() => onAgent(a.id === agent?.id ? null : a.id)}>{a.name}</button>
+                <button key={a.id} className={`flex w-24 flex-col items-center gap-1 rounded-2xl border px-2 py-2 hover:bg-line ${a.id === agent?.id ? 'border-fg bg-line' : 'border-line'}`} aria-pressed={a.id === agent?.id}
+                  onClick={() => onAgent(a.id === agent?.id ? null : a.id)}><Avatar agent={a} size={56} /><span className="w-full truncate text-center">{a.name}</span></button>
               ))}
             </div>
           )}
@@ -114,13 +115,14 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
   }
 
   const messages = session!.messages
-  const approval = busy ? messages.at(-1)?.tools?.find((t) => t.status === 'waiting') : undefined
+  const doing = { idle: '', listening: '', thinking: ' is thinking', speaking: ' is replying', waiting: ' is waiting for you' }[activity]
+  const figure = 'size-28 flex-none origin-bottom motion-safe:transition-transform motion-safe:duration-300 sm:size-36 [@media(height<600px)]:size-20'
   return (
     <>
       <header className={`flex h-14 flex-none items-center gap-1 pr-3 ${inset ? 'pl-14' : 'pl-6'}`}>
         {agent && (
           <button className="-ml-2 mr-1 flex min-w-0 flex-none items-center gap-2 rounded-lg px-2 py-1 font-medium hover:bg-line" aria-expanded={details} title="Details" onClick={onDetails}>
-            <Avatar agent={agent} size={24} /><span className="max-w-48 truncate">{agent.name}</span>
+            <Avatar agent={agent} size={36} /><span className="max-w-48 truncate">{agent.name}</span>
           </button>
         )}
         <h1 className={`mr-auto truncate ${agent ? 'text-muted' : ''}`}>{title}</h1>
@@ -132,8 +134,8 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
         )}
         {group && (
           <>
-            <span role="img" aria-label={`Members: ${members.map((a) => a.name).join(', ')}`} title={members.map((a) => a.name).join(', ')} className="mr-1 flex flex-none gap-1">
-              {members.map((a) => <Avatar key={a.id} agent={a} size={24} />)}
+            <span role="img" aria-label={`Members: ${members.map((a) => a.name).join(', ')}`} title={members.map((a) => a.name).join(', ')} className="mr-1 flex flex-none max-sm:-space-x-3 sm:gap-1">
+              {members.map((a) => <Avatar key={a.id} agent={a} size={36} />)}
             </span>
             <button className="icon-btn" aria-label="Edit group" title="Edit group" onClick={onEditGroup}><Settings2 size={16} /></button>
           </>
@@ -143,7 +145,7 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
           <Download size={16} />
         </button>
       </header>
-      <Transcript messages={messages} agents={agents} busy={busy} waiting={session!.phase === 'thinking' && !agent && !speaker} canSend={!!model} onSend={submit}
+      <Transcript messages={messages} agents={agents} self={group ? null : agent ?? INDEX} busy={busy} waiting={group && session!.phase === 'thinking' && !speaker} canSend={!!model} onSend={submit}
         error={error} />
       {/* The card itself appears inside a long reply, so its question is also spoken from here. */}
       <p role="alert" className="sr-only">
@@ -154,22 +156,21 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
       </p>
       <div className="flex-none px-6 pb-5">
         <div className="mx-auto max-w-3xl">
-          {agent && (
-            <div className="flex items-end gap-3 pl-4">
-              <div className="size-24"><Figure agent={agent} activity={activity} failed={!!error} /></div>
-              <p className="pb-3 text-muted" aria-live="polite">
-                <span className="text-fg">{agent.name}</span>
-                {activity === 'thinking' ? ' is thinking' : activity === 'speaking' ? ' is replying' : ''}
+          {/* The live figure keeps its room and only looks smaller at rest, so nothing moves when a reply starts or ends. */}
+          {group ? (
+            <div className="flex h-28 items-end gap-2 pl-4 sm:h-36 [@media(height<600px)]:h-20">
+              {members.map((a) => a.id === speaker?.id
+                ? <div key={a.id} className={figure}><Figure agent={a} activity={activity} /></div>
+                : <span key={a.id} className={`pb-1 ${speaker ? 'order-2 max-sm:hidden' : ''}`}><Avatar agent={a} size={48} /></span>)}
+              {/* Stays on the page while empty, so screen readers announce each new speaker. */}
+              <p className="order-1 min-w-0 pb-3 text-muted" aria-live="polite" aria-atomic>
+                {speaker && <><span className="text-fg">{speaker.name}</span>{doing}</>}
               </p>
             </div>
-          )}
-          {group && (
+          ) : (
             <div className="flex items-end gap-3 pl-4">
-              {speaker && <div className="size-24"><Figure key={speaker.id} agent={speaker} activity={activity} /></div>}
-              {/* Stays on the page while empty, so screen readers announce each new speaker. */}
-              <p className={speaker ? 'pb-3 text-muted' : ''} aria-live="polite" aria-atomic>
-                {speaker && <><span className="text-fg">{speaker.name}</span>{activity === 'thinking' ? ' is thinking' : ' is replying'}</>}
-              </p>
+              <div className={`${figure} ${busy ? '' : 'scale-75'}`}><Figure agent={agent ?? INDEX} activity={activity} failed={!!error} /></div>
+              <p className="min-w-0 pb-3 text-muted" aria-live="polite"><span className="text-fg">{(agent ?? INDEX).name}</span>{doing}</p>
             </div>
           )}
           {composer}
@@ -179,8 +180,10 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
   )
 }
 
-function Transcript({ messages, agents, busy, waiting, canSend, error, onSend }: {
-  messages: Message[]; agents: Agent[]; busy: boolean; waiting: boolean; canSend: boolean; error: string | null; onSend: (turn: Turn) => Promise<boolean>
+type Author = Pick<Agent, 'name' | 'head' | 'body' | 'hue' | 'mood'>
+
+function Transcript({ messages, agents, self, busy, waiting, canSend, error, onSend }: {
+  messages: Message[]; agents: Agent[]; self: Author | null; busy: boolean; waiting: boolean; canSend: boolean; error: string | null; onSend: (turn: Turn) => Promise<boolean>
 }) {
   const box = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
@@ -213,7 +216,7 @@ function Transcript({ messages, agents, busy, waiting, canSend, error, onSend }:
       }}>
       <div className="mx-auto flex max-w-3xl flex-col gap-6 pb-8 pt-4">
         {messages.map((m, i) => (
-          <MessageRow key={m.id} message={m} author={agents.find((a) => a.id === m.agent_id)} last={i === count - 1} idle={!busy} canSend={canSend} onSend={stableSend} draft={drafts[m.id]} onDraft={setDraft} />
+          <MessageRow key={m.id} message={m} author={self ?? agents.find((a) => a.id === m.agent_id)} last={i === count - 1} idle={!busy} canSend={canSend} onSend={stableSend} draft={drafts[m.id]} onDraft={setDraft} />
         ))}
         {waiting && <p className="waiting text-muted" role="status">Thinking</p>}
         {error && !busy && (
@@ -228,7 +231,7 @@ function Transcript({ messages, agents, busy, waiting, canSend, error, onSend }:
 }
 
 const MessageRow = memo(function MessageRow({ message: m, author, last, idle, canSend, onSend, draft, onDraft }: {
-  message: Message; author?: Agent; last: boolean; idle: boolean; canSend: boolean; onSend: (turn: Turn) => Promise<boolean>
+  message: Message; author?: Author; last: boolean; idle: boolean; canSend: boolean; onSend: (turn: Turn) => Promise<boolean>
   draft?: string; onDraft: (id: string, text?: string) => void
 }) {
   const edit = useRef<HTMLButtonElement>(null)
@@ -269,13 +272,10 @@ const MessageRow = memo(function MessageRow({ message: m, author, last, idle, ca
 
   const tokens = m.output_tokens != null && `${(m.input_tokens ?? 0).toLocaleString()} tokens in, ${m.output_tokens.toLocaleString()} out`
   return (
-    <article className="group" aria-label={m.agent_name ?? undefined}>
-      {m.agent_name && (
-        <div className="mb-2 flex items-center gap-2">
-          {author ? <Avatar agent={author} size={24} /> : <span className="size-6 flex-none rounded-full bg-line" />}
-          <span className="min-w-0 truncate font-medium">{m.agent_name}</span>
-        </div>
-      )}
+    <article className="group grid grid-cols-[auto_minmax(0,1fr)] gap-x-3" aria-label={m.agent_name ?? author?.name}>
+      <div className="sm:row-span-2">{author ? <Avatar agent={author} size={40} /> : <span className="block size-10 rounded-full bg-line" />}</div>
+      <p className="mb-1 truncate font-medium max-sm:self-center">{m.agent_name ?? author?.name}</p>
+      <div className="max-sm:col-span-2">
       <ReplyBody text={m.content} tools={m.tools ?? []} />
       {(idle || !last) && (
         <div className={`mt-2 ${last ? 'flex h-7 items-center' : actions}`}>
@@ -286,6 +286,7 @@ const MessageRow = memo(function MessageRow({ message: m, author, last, idle, ca
           </span>
         </div>
       )}
+      </div>
     </article>
   )
 })
@@ -397,8 +398,8 @@ function Composer({ busy, ready, members, skilled, placeholder, children, refuse
             <div key={`${o.note ?? ''}-${o.name}`} id={`${listId}-${i}`} role="option" aria-selected={i === active} aria-label={o.note ? `${o.name}, ${o.note}` : o.name}
               onPointerDown={(e) => e.preventDefault()} onPointerMove={() => setAt(i)} onClick={() => pick(o)}
               className={`flex cursor-pointer items-center gap-3 rounded-lg px-3 py-1.5 ${i === active ? 'bg-line outline-2 -outline-offset-2 outline-muted' : ''}`}>
-              {o.agent ? <Avatar agent={o.agent} size={24} />
-                : <span className="flex size-6 flex-none items-center justify-center text-muted">{o.note === 'Skill' ? <BookOpen size={16} /> : <Users size={16} />}</span>}
+              {o.agent ? <Avatar agent={o.agent} size={36} />
+                : <span className="flex size-9 flex-none items-center justify-center text-muted">{o.note === 'Skill' ? <BookOpen size={16} /> : <Users size={16} />}</span>}
               <span className="min-w-0 flex-1 truncate">{o.name}</span>
               {o.note && <span className={`flex-none text-xs ${i === active ? '' : 'text-muted'}`}>{o.note}</span>}
             </div>

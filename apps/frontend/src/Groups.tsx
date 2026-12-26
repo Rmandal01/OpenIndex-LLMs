@@ -51,7 +51,7 @@ export function GroupDialog({ agents, group, onSave, onClose }: {
                     <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 py-1.5">
                       <input type="checkbox" className="size-4 flex-none accent-current" checked={on} disabled={!on && picked.length >= MAX}
                         onChange={() => setPicked(on ? picked.filter((id) => id !== a.id) : [...picked, a.id])} />
-                      <Avatar agent={a} size={36} />
+                      <Avatar agent={a} size={48} />
                       <span className="truncate">{a.name}</span>
                     </label>
                     {on && (

@@ -54,7 +54,7 @@ export function Details({ agent, onEdit, onClose }: { agent: Agent; onEdit: () =
         <button ref={close} className="icon-btn" aria-label="Close details" title="Close (Esc)" onClick={onClose}><X size={16} /></button>
       </div>
       <div className="flex items-center gap-3">
-        <Avatar agent={agent} size={48} />
+        <Avatar agent={agent} size={80} />
         <div className="min-w-0">
           <h2 className="truncate text-lg font-semibold">{agent.name}</h2>
           {agent.label && <p className="break-words text-muted">{agent.label}</p>}

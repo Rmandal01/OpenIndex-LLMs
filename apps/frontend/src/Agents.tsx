@@ -1,12 +1,26 @@
 import { useState, type ReactNode } from 'react'
 import { BODY_NAMES, FEELING_NAMES, HEAD_NAMES } from 'visi-react'
 import { api, type Agent, type AgentDraft, type App, type Provider } from './api'
-import { Figure } from './Figure'
+import { Figure, INDEX } from './Figure'
 import { ModelPicker, type ModelLists } from './ModelPicker'
 import { ConfirmButton } from './ui'
 
 const BLANK: AgentDraft = { name: '', instructions: '', head: 'capsule', body: 'slight', hue: 0, mood: 'neutral', pinned: false, group_name: '', apps: [], provider_id: null, model: '', label: '' }
 const HUES = [0, 45, 90, 135, 180, 225, 270, 315]
+const pick = <T,>(from: readonly T[]) => from[Math.floor(Math.random() * from.length)]
+
+/** A starting look for a new agent, as unlike the ones already there as possible. */
+export function newLook(agents: Pick<AgentDraft, 'head' | 'hue'>[]): Pick<AgentDraft, 'head' | 'body' | 'hue'> {
+  const taken = [...agents, INDEX]
+  const looks = HEAD_NAMES.flatMap((head) => HUES.map((hue) => {
+    const near = taken.reduce((n, a) => n + (a.head === head && a.hue === hue ? 1000 : a.head === head || a.hue === hue ? 1 : 0), 0)
+    return { head, hue, near }
+  }))
+  const least = Math.min(...looks.map((l) => l.near))
+  const { head, hue } = pick(looks.filter((l) => l.near === least))
+  return { head, hue, body: pick(BODY_NAMES) }
+}
+
 const FIELDS = Object.keys(BLANK) as (keyof AgentDraft)[]
 
 function Choice<T extends string | number>({ label, options, value, onChange, render }: {
@@ -34,10 +48,12 @@ export function AgentsPage({ agents, apps, providers, models, id, onChat, onChan
   const saved = agents.find((a) => a.id === id)
   // Only what you changed: the agent itself can change meanwhile, for example when you pin it in the sidebar.
   const [edits, setEdits] = useState<Partial<AgentDraft>>({})
-  const draft: AgentDraft = { ...(saved ?? BLANK), ...edits }
+  const [look] = useState(() => newLook(agents))
+  const start = saved ?? { ...BLANK, ...look }
+  const draft: AgentDraft = { ...start, ...edits }
   const [error, setError] = useState<string | null>(null)
   const change = (patch: Partial<AgentDraft>) => setEdits((e) => ({ ...e, ...patch }))
-  const changed = FIELDS.some((f) => String(draft[f]) !== String((saved ?? BLANK)[f]))
+  const changed = FIELDS.some((f) => String(draft[f]) !== String(start[f]))
 
   const act = async (work: () => Promise<string | null>) => {
     setError(null)
@@ -54,7 +70,7 @@ export function AgentsPage({ agents, apps, providers, models, id, onChat, onChan
     <div className="flex-1 overflow-y-auto px-6">
       <div className="mx-auto flex max-w-5xl flex-col gap-8 pb-12 pt-14">
         <form className="grid items-start gap-10 lg:grid-cols-2" onSubmit={(e) => { e.preventDefault(); void save() }}>
-          <div className="mx-auto aspect-square w-full max-w-md lg:sticky lg:top-8"><Figure agent={draft} /></div>
+          <div className="mx-auto aspect-square w-full max-w-md lg:sticky lg:top-8"><Figure agent={draft} editing /></div>
           <div className="flex min-w-0 flex-col gap-6">
             <input required pattern=".*\S.*" title="Give your agent a name" maxLength={80} value={draft.name} onChange={(e) => change({ name: e.target.value })} placeholder="Name your agent" aria-label="Name"
               className="w-full border-b border-line bg-transparent pb-3 text-2xl font-semibold tracking-tight placeholder:text-muted focus:border-muted" />
