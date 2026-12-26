@@ -200,6 +200,79 @@ def test_an_incomplete_openai_reply_is_an_error_and_runs_no_tools(finish, messag
     assert parts == ["a"]
 
 
+def too_many(seconds="27", quota="GenerateRequestsPerMinutePerProjectPerModel-FreeTier"):
+    """Gemini's answer to too many requests."""
+    message = "You exceeded your current quota, please check your plan and billing details. For more information ... https://x.test"
+    details = [{"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"quotaId": quota}]},
+               {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": f"{seconds}s"}]
+    return httpx.Response(429, json=[{"error": {"code": 429, "message": message, "status": "RESOURCE_EXHAUSTED", "details": details}}])
+
+
+@pytest.fixture
+def waits(monkeypatch):
+    waited = []
+
+    async def sleep(seconds):
+        waited.append(seconds)
+
+    monkeypatch.setattr("backend.providers.openai_compat.asyncio.sleep", sleep)
+    return waited
+
+
+FINE = httpx.Response(200, text='data: {"choices": [{"delta": {"content": "Hi"}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n')
+LIMITING = "X is limiting how often you can ask. Wait a minute and try again."
+
+
+@pytest.mark.parametrize("answers, waited", [
+    ([too_many()], [28]),
+    ([too_many("3.5"), too_many("0")], [4.5, 1]),
+    ([httpx.Response(429, headers={"Retry-After": "5"}, json={"error": {"message": "Slow down"}})], [6]),
+    ([httpx.Response(429, json={"error": {"message": "Quota exceeded. Please retry in 12.25s."}})], [13.25]),
+])
+def test_too_many_requests_are_sent_again_after_the_wait_that_was_asked_for(waits, answers, waited):
+    left = [*answers, FINE]
+    assert collect(lambda _: left.pop(0)) == ["Hi"] and waits == waited
+
+
+@pytest.mark.parametrize("answer, asked, message", [
+    (too_many(), 3, LIMITING),  # it gives up in the end
+    (too_many("61"), 1, LIMITING),
+    (httpx.Response(429, headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}), 1, LIMITING),
+    (httpx.Response(429, json={"error": {"message": "Slow down"}}), 1, LIMITING),
+    (too_many(quota="GenerateRequestsPerDayPerProjectPerModel-FreeTier"), 1, "X: You exceeded your current quota"),
+    (httpx.Response(429, json={"error": {"message": "No credit", "code": "insufficient_quota"}}, headers={"Retry-After": "1"}), 1, "X: No credit"),
+    (httpx.Response(503, headers={"Retry-After": "1"}, json={"error": {"message": "Busy"}}), 1, "X: Busy"),
+])
+def test_other_limits_are_reported_at_once(waits, answer, asked, message):
+    seen = []
+    with pytest.raises(ProviderError) as e:
+        collect(lambda _: seen.append(1) or answer)
+    assert str(e.value).startswith(message) and len(seen) == asked and len(waits) == asked - 1
+
+
+def test_a_reply_that_has_begun_is_never_asked_for_again(waits):
+    begun = 'data: {"choices": [{"delta": {"content": "Hi"}}]}\n\ndata: ' + json.dumps(too_many().json()[0]) + "\n\n"
+    seen = []
+    with pytest.raises(ProviderError, match="limiting how often"):
+        collect(lambda _: seen.append(1) or httpx.Response(200, text=begun))
+    assert len(seen) == 1 and not waits
+
+
+def test_a_wait_for_the_provider_can_be_stopped():
+    async def go():
+        provider = OpenAICompatible("X", "https://x.test/v1", "k", httpx.MockTransport(lambda _: seen.append(1) or too_many()))
+        task = asyncio.create_task(anext(provider.stream("m", "", [Message("user", "hi")])))
+        while not seen:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.wait([task], timeout=2)
+        return task.cancelled()
+
+    seen = []
+    assert asyncio.run(go()) and len(seen) == 1
+
+
 def test_provider_errors_never_contain_the_key():
     with pytest.raises(ProviderError) as e:
         collect(lambda r: httpx.Response(401, json={"error": {"message": "Bad key sk-1"}}))

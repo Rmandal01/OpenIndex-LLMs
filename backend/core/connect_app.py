@@ -30,6 +30,8 @@ APPS = {
     "Sentry": "https://mcp.sentry.dev/mcp",
     "Vercel": "https://mcp.vercel.com",
 }
+NOT_HOSTED = {"Vercel"}  # it lets only programs on the user's computer, or ones that it has approved, sign in
+NO_NEW_FILES = {"Google Docs", "Google Sheets", "Google Slides"}  # they have no tool for a new one; Google Drive does
 MAX_APPS = 20  # per agent, as on its page
 POLL = 0.5  # seconds between looks at a sign-in
 
@@ -39,14 +41,20 @@ class Args(BaseModel):
     app: Literal[tuple(APPS)]
 
 
+def _hosted(ctx: Context | None) -> bool:
+    return bool(ctx and ctx.runs and ctx.runs.apps.hosted)
+
+
 def tools(ctx: Context) -> list[Tool]:
+    names = [name for name in APPS if not (name in NOT_HOSTED and _hosted(ctx))]
     return [Tool(
         CONNECT_APP,
         "Ask the user to connect one of these apps and turn it on for you. They get a card in this chat and decide there. "
-        "Use it only when the user wants the app connected. They can add any other app under Connect models > Apps.",
+        "Use it only when the user wants the app connected. Google Docs, Sheets and Slides can only read and change files "
+        "that exist. To create one, you need Google Drive as well. The user can add any other app under Connect models > Apps.",
         {
             "type": "object",
-            "properties": {"app": {"type": "string", "enum": list(APPS), "description": "The app to connect"}},
+            "properties": {"app": {"type": "string", "enum": names, "description": "The app to connect"}},
             "required": ["app"],
             "additionalProperties": False,
         },
@@ -64,6 +72,16 @@ def _find(agent_id: str, url: str) -> tuple[list[str] | None, dict | None]:
         found = [dict(r) for r in db.execute("SELECT * FROM apps WHERE url = ? ORDER BY created_at", (url,))]
     mine = json.loads(agent["apps"]) if agent else None
     return mine, next((r for r in found if r["id"] in (mine or [])), found[0] if found else None)
+
+
+def _then(ctx: Context, name: str) -> str:
+    """What the agent should know once it has this app."""
+    if name not in NO_NEW_FILES:
+        return ""
+    mine, drive = _find(ctx.agent_id, APPS["Google Drive"])
+    if drive and drive["id"] in (mine or []):
+        return ""
+    return " It can't create files. If the user wants a new one, ask them to connect Google Drive too, now, and create it there."
 
 
 def _turn_on(agent_id: str, app_id: str) -> bool:
@@ -92,6 +110,9 @@ async def carry_out(
     except ValidationError as e:
         run.update(status="error", result=f"Nothing was connected. {problem(e)}. The user can add other apps under Connect models > Apps.")
         return
+    if name in NOT_HOSTED and _hosted(ctx):
+        run.update(status="error", result=f"Nothing was connected. {name} doesn't accept sign-ins from an Index on a server.")
+        return
     if not ctx.runs.user_is_there(ctx.conversation_id):
         run.update(status="error", result=f"Only the user can connect {name}, and they have to be in the chat. Ask them to write to you about it here.")
         return
@@ -106,7 +127,7 @@ async def carry_out(
     if row and row["id"] in mine:
         if apps.status(row["id"])["state"] == "connected" and row["id"] not in apps.challenges:
             opened.append(row["id"])
-            run.update(status="done", result=f"{name} is already connected and turned on for you.")
+            run.update(status="done", result=f"{name} is already connected and turned on for you.{_then(ctx, name)}")
             return
     elif len(mine) >= MAX_APPS:
         run.update(status="error", result=f"You already have {MAX_APPS} apps, which is the most. The user can turn one off on your page first.")
@@ -152,7 +173,7 @@ async def carry_out(
         if _turn_on(ctx.agent_id, row["id"]):
             opened.append(row["id"])
             ctx.chain.not_connected.discard(name)
-            run.update(status="done", result=f"{name} is connected and turned on for you. You can use its tools now.")
+            run.update(status="done", result=f"{name} is connected and turned on for you. You can use its tools now.{_then(ctx, name)}")
         else:
             run.update(failed, detail=f"{name} or {ctx.agent_name} was removed in the meantime.")
     except AppError as e:

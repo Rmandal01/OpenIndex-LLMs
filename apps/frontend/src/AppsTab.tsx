@@ -17,6 +17,7 @@ interface Preset {
   custom?: boolean
   google?: boolean // needs the user's own client ID
   note?: string // shown before connecting
+  localOnly?: boolean // refuses the sign-in address of a hosted Index
 }
 
 const google = (name: string, server: string, description: string): Preset =>
@@ -32,7 +33,7 @@ export const PRESETS: Preset[] = [
   { name: 'Linear', description: 'Issues, projects and cycles', transport: 'http', url: 'https://mcp.linear.app/mcp', auth: 'oauth' },
   { name: 'Atlassian', description: 'Jira issues and Confluence pages', transport: 'http', url: 'https://mcp.atlassian.com/v1/mcp', auth: 'oauth' },
   { name: 'Sentry', description: 'Errors and performance issues', transport: 'http', url: 'https://mcp.sentry.dev/mcp', auth: 'oauth' },
-  { name: 'Vercel', description: 'Projects, deployments and logs', transport: 'http', url: 'https://mcp.vercel.com', auth: 'oauth' },
+  { name: 'Vercel', description: 'Projects, deployments and logs', transport: 'http', url: 'https://mcp.vercel.com', auth: 'oauth', localOnly: true },
   { name: 'GitHub', description: 'Repositories, issues and pull requests. Needs a personal access token', transport: 'http', url: 'https://api.githubcopilot.com/mcp/', auth: 'token' },
   { name: 'Stripe', description: 'Payments, customers and invoices. Needs a secret or restricted key', transport: 'http', url: 'https://mcp.stripe.com', auth: 'token' },
   google('Google Calendar', 'calendar', 'Read, create and change events, but currently not delete them'),
@@ -238,6 +239,7 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
           {PRESETS.filter(matches).map((p) => {
             const editing = form?.preset === p
             const off = !p.custom && p.transport === 'stdio' && !commands
+            const away = hosted && p.localOnly
             return (
               <div key={p.name} className={editing ? 'py-2.5 sm:col-span-2' : 'py-2.5'}>
                 <div className="flex items-center gap-3">
@@ -245,9 +247,10 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
                   <span className="min-w-0 flex-1">
                     <span className="block">{p.name}</span>
                     <span className={`block text-xs text-muted ${editing ? '' : 'truncate'}`} title={p.description}>{p.description}</span>
+                    {away && <span className="block text-xs text-muted">Works only in Index on your computer.</span>}
                     {off && <span className="block text-xs text-muted">Needs commands turned on in Settings. We recommend leaving them off.</span>}
                   </span>
-                  {connectedTo(apps, p) && !editing
+                  {away ? null : connectedTo(apps, p) && !editing
                     ? <span className="text-xs text-muted">Connected</span>
                     : !editing && <button className="btn !h-8 !px-3 text-xs" disabled={off} onClick={() => start(p)}>Connect</button>}
                 </div>

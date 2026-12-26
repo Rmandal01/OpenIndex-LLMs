@@ -48,6 +48,10 @@ class ProviderError(Exception):
         self.status = status
 
 
+def too_often(name: str) -> ProviderError:
+    return ProviderError(f"{name} is limiting how often you can ask. Wait a minute and try again.", 429)
+
+
 class Provider(Protocol):
     async def validate(self) -> None:
         """Raise ProviderError if the endpoint or key does not work."""

@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 
 import anthropic
 
-from .base import Message, Model, ProviderError, Tool, ToolCall, Usage
+from .base import Message, Model, ProviderError, Tool, ToolCall, Usage, too_often
 
 MAX_OUTPUT = 64_000
 DEFAULT_OUTPUT = 8192  # when the server doesn't say what the model can write
@@ -39,7 +39,7 @@ class Claude:
         if isinstance(e, anthropic.AuthenticationError):
             return ProviderError(f"{self.name}: this API key isn't valid", 401)
         if isinstance(e, anthropic.RateLimitError):
-            return ProviderError(f"{self.name}: rate limit reached. Try again shortly.", 429)
+            return too_often(self.name)  # the SDK has tried again already
         if isinstance(e, anthropic.APIStatusError):
             detail = e.body.get("error") if isinstance(e.body, dict) else None
             message = str((detail.get("message") if isinstance(detail, dict) else None) or f"HTTP {e.status_code}")

@@ -6,6 +6,7 @@ import logging
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -490,6 +491,41 @@ def test_google_can_be_set_up_while_the_card_waits(start, google, monkeypatch): 
     reply.answer()
     run = reply.end()
     assert run["status"] == "error" and run["detail"] == "Enter your Google client ID and secret first."
+
+
+def names(client):
+    ctx = SimpleNamespace(runs=client.app.state.scheduler.runs)
+    return connect_app.tools(ctx)[0].schema["properties"]["app"]["enum"]
+
+
+def test_vercel_is_only_offered_on_the_users_computer(index, talk):
+    assert set(connect_app.APPS) - set(names(index)) == {"Vercel"}
+    run = talk([ask(app="Vercel")], ["ok"]).end()
+    assert run["status"] == "error" and "doesn't accept sign-ins from an Index on a server" in run["result"] and "connect" not in run
+
+
+def test_a_local_index_offers_every_app(client):
+    with client:
+        assert names(client) == list(connect_app.APPS)
+
+
+def test_the_agent_learns_that_a_new_document_needs_drive_too(index, talk, lamp, monkeypatch):  # noqa: F811
+    drive = FakeApp()
+    monkeypatch.setitem(connect_app.APPS, "Google Docs", lamp.url)
+    monkeypatch.setitem(connect_app.APPS, "Google Drive", drive.url)
+    assert "you need Google Drive as well" in connect_app.tools(None)[0].description
+    try:
+        reply = talk([ask(app="Google Docs")], [ask(app="Google Drive")], [ask(app="Google Docs")], ["ok"])
+        finish(index, lamp.agree(reply.sign_in()["url"]))
+        reply.card(2)
+        finish(index, drive.agree(reply.sign_in(2)["url"]))
+        reply.end()
+        docs, second, again = reply.saved()
+        assert docs["status"] == second["status"] == again["status"] == "done"
+        assert "ask them to connect Google Drive too" in docs["result"] and "Drive too" not in second["result"] + again["result"]
+        assert {"Google_Docs__lamps", "Google_Drive__lamps"} <= set(reply.model.calls[-1][2])
+    finally:
+        drive.stop()
 
 
 @pytest.mark.parametrize("stopped", [False, True])

@@ -1,17 +1,21 @@
 """Any endpoint that speaks the OpenAI chat completions API."""
 
+import asyncio
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator
 from urllib.parse import urlsplit
 
 import httpx
 
-from .base import Message, Model, ProviderError, Tool, ToolCall, Usage
+from .base import Message, Model, ProviderError, Tool, ToolCall, Usage, too_often
 
 TIMEOUT = httpx.Timeout(30, read=600)  # reasoning models can be silent for minutes
 # ponytail: name heuristic, since /models does not say what a model is for. Any hidden model can still be typed by ID.
 NOT_CHAT = ("embed", "whisper", "tts", "dall-e", "moderation", "realtime", "transcribe", "sora", "image", "audio")
+RETRIES = 2  # after "too many requests"
+MAX_WAIT = 60  # seconds before each; most limits are per minute
 REASONING = "reasoning_content"  # DeepSeek answers 400 if this isn't sent back with the tool calls it led to
 
 
@@ -28,6 +32,23 @@ def _wire(m: Message) -> dict:
         return {"role": "assistant", "content": m.content or None, "tool_calls": calls,
                 **({REASONING: reasoning} if reasoning else {})}
     return {"role": m.role, "content": m.content}
+
+
+def _wait(headers: httpx.Headers, body: str) -> float | None:
+    """How many seconds a "too many requests" says to wait, or None if waiting a little doesn't help."""
+    if _used_up(body):
+        return None
+    found = re.search(r'"retryDelay":\s*"([\d.]+)s"', body) or re.search(r"retry in ([\d.]+)s", body)  # Gemini's two ways
+    try:
+        seconds = float(headers.get("retry-after") or found[1])
+    except (TypeError, ValueError):
+        return None
+    return seconds + 1 if 0 <= seconds <= MAX_WAIT else None
+
+
+def _used_up(body: str) -> bool:
+    """Whether the limit isn't one per minute: credit at OpenAI, a day's requests at Gemini, or a model that the key can't use."""
+    return "insufficient_quota" in body or "PerDay" in body or re.search(r"limit: 0\b", body) is not None
 
 
 class OpenAICompatible:
@@ -47,6 +68,9 @@ class OpenAICompatible:
             message = detail.get("message") if isinstance(detail, dict) else str(detail)
         except (ValueError, AttributeError, IndexError):
             message = None
+        text = body.decode("utf-8", "replace")
+        if (status == 429 or '"RESOURCE_EXHAUSTED"' in text) and not _used_up(text):
+            return too_often(self.name)
         message = str(message or f"HTTP {status}")
         if self.key:
             message = message.replace(self.key, "[key]")
@@ -93,9 +117,11 @@ class OpenAICompatible:
                 {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}}
                 for t in tools
             ]
+        waits = 0
         try:
             async with self._client() as client:
                 while True:
+                    wait = None
                     async with client.stream("POST", f"{self.base_url}/chat/completions", json=body) as res:
                         if res.status_code != 200:
                             raw = await res.aread()
@@ -103,10 +129,16 @@ class OpenAICompatible:
                             if res.status_code in (400, 422) and b"stream_options" in raw and "stream_options" in body:
                                 del body["stream_options"]
                                 continue
-                            raise self._error(res.status_code, raw)
-                        async for part in self._parse(res):
-                            yield part
-                        return
+                            if res.status_code == 429 and waits < RETRIES:
+                                wait = _wait(res.headers, raw.decode("utf-8", "replace"))
+                            if wait is None:
+                                raise self._error(res.status_code, raw)
+                        else:
+                            async for part in self._parse(res):
+                                yield part
+                            return
+                    waits += 1
+                    await asyncio.sleep(wait)
         except httpx.HTTPError as e:
             raise ProviderError(f"Lost the connection to {self.name}") from e
 
