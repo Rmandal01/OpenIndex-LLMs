@@ -2,9 +2,11 @@
 
 import base64
 import hashlib
+import json
 import secrets
 import threading
 import time
+from dataclasses import dataclass
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import uvicorn
@@ -13,8 +15,20 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from mcp.server import MCPServer
 
 
+@dataclass
+class GoogleClient:
+    id: str = "123-abc.apps.googleusercontent.com"
+    secret: str = "made-up-secret"
+
+
 class FakeApp:
-    def __init__(self, pages: str = "https://sign-in.example.com"):
+    def __init__(self, pages: str = "https://sign-in.example.com", google: "GoogleClient | None" = None, shares: "FakeApp | None" = None):
+        self.google = google  # acts like one of Google's servers, for a client that was made by hand
+        self.signs_in = shares or self  # the app whose sign-in server this one uses too
+        self.metadata_for_call: dict | None = None  # what the odd address in Google's 401 leads to, if anything
+        self.refuses_call: tuple[int, dict] | None = None  # its answer to a call with a good token
+        self.token_forms: list[dict] = []
+        self.on_revoke = lambda: None
         self.pages = pages  # where the sign-in page is; only a browser goes there
         self.codes: dict[str, dict] = {}
         self.access: set[str] = set()
@@ -52,8 +66,30 @@ class FakeApp:
         inner = mcp.streamable_http_app()
         app = FastAPI(lifespan=lambda _: inner.router.lifespan_context(inner))
 
+        async def google(request: Request, call_next):
+            """Anyone may open the server and list its tools. Only a call or a wrong token gets a 401."""
+            body = await request.body()
+            calls, token = b'"tools/call"' in body, request.headers.get("authorization")
+            if calls or token:
+                if not token or token.removeprefix("Bearer ") not in self.signs_in.access:
+                    where = f'Bearer resource_metadata="{self.origin}/.well-known/oauth-protected-resource/lamps"'
+                    return JSONResponse({"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": True}}, 401, {"WWW-Authenticate": where})
+            if calls and self.refuses_call:
+                status, answer = self.refuses_call
+                return JSONResponse({"jsonrpc": "2.0", "id": json.loads(body)["id"], **answer}, status)
+            if calls and self.wants_more:  # it names every scope that would do
+                more = 'Bearer error="insufficient_scope", scope="everything lamps:read"'
+                return JSONResponse({"error": "insufficient_scope"}, 403, {"WWW-Authenticate": more})
+            return await call_next(request)
+
+        @app.get("/.well-known/oauth-protected-resource/lamps")
+        def odd():
+            return self.metadata_for_call or JSONResponse({}, 404)
+
         @app.middleware("http")
         async def check(request: Request, call_next):
+            if self.google and request.url.path == "/mcp":
+                return await google(request, call_next)
             where = f'Bearer resource_metadata="{self.origin}/.well-known/oauth-protected-resource/mcp"'
             if request.url.path == "/mcp" and request.headers.get("authorization", "").removeprefix("Bearer ") not in self.access:
                 return JSONResponse({"error": "invalid_token"}, 401, {"WWW-Authenticate": where})
@@ -63,7 +99,7 @@ class FakeApp:
 
         @app.get("/.well-known/oauth-protected-resource/mcp")
         def resource():
-            return {"resource": self.url, "authorization_servers": [self.origin]}
+            return {"resource": self.url, "authorization_servers": [self.signs_in.origin + "/" * bool(self.google)]}
 
         @app.get("/.well-known/oauth-authorization-server")
         def metadata():
@@ -72,7 +108,7 @@ class FakeApp:
                 "revocation_endpoint": f"{self.origin}/revoke",
                 **({} if self.closed else {"registration_endpoint": f"{self.origin}/register"}),
                 "response_types_supported": ["code"], "code_challenge_methods_supported": ["S256"],
-                "token_endpoint_auth_methods_supported": ["none"],
+                "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"] if self.google else ["none"],
                 "authorization_response_iss_parameter_supported": self.issuer_in_answer,
             }
 
@@ -92,15 +128,22 @@ class FakeApp:
         async def token(request: Request):
             form = {k: v[0] for k, v in parse_qs((await request.body()).decode()).items()}
             self.asked.append(form["grant_type"])
+            self.token_forms.append(form)
+            if self.google and (form.get("client_id"), form.get("client_secret")) != (self.google.id, self.google.secret):
+                return JSONResponse({"error": "invalid_client", "error_description": "The provided client secret is invalid."}, 401)
             if form["grant_type"] == "refresh_token":
                 ok = form["refresh_token"] in self.refresh
-                self.refresh.discard(form.get("refresh_token"))
+                if not self.google:
+                    self.refresh.discard(form.get("refresh_token"))
             else:
                 asked = self.codes.pop(form["code"], None)
                 digest = base64.urlsafe_b64encode(hashlib.sha256(form["code_verifier"].encode()).digest()).decode().rstrip("=")
                 ok = asked and digest == asked["code_challenge"] and form["redirect_uri"] == asked["redirect_uri"]
             if not ok:
                 return JSONResponse({"error": "invalid_grant"}, 400)
+            if self.google and form["grant_type"] == "refresh_token":  # which stays the same
+                self.access.add(access := f"access-{secrets.token_hex(8)}")
+                return {"access_token": access, "token_type": "Bearer", "expires_in": self.lifetime}
             access, refresh = f"access-{secrets.token_hex(8)}", f"refresh-{secrets.token_hex(8)}"
             self.access.add(access)
             self.refresh.add(refresh)
@@ -109,6 +152,10 @@ class FakeApp:
         @app.post("/revoke")
         async def revoke(request: Request):
             self.revoked.append(parse_qs((await request.body()).decode())["token"][0])
+            self.on_revoke()
+            if self.google:  # it ends every sign-in with this client
+                self.access.clear()
+                self.refresh.clear()
             return {}
 
         app.mount("/", inner)

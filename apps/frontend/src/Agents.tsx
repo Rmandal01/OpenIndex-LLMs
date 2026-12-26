@@ -130,7 +130,7 @@ export function AgentsPage({ agents, apps, providers, models, id, onChat, onChan
                         {a.state === 'connected' && <span className="text-xs text-muted">{a.tools.length} {a.tools.length === 1 ? 'tool' : 'tools'}</span>}
                       </label>
                     ))}
-                    <p className="text-xs text-muted">It asks before each tool call unless you chose "Always allow" for that tool or Auto review lets it through.</p>
+                    <p className="text-xs text-muted">It asks before each tool call unless you chose "Always allow" for that tool or Auto review lets it through. Changes in Google apps always ask.</p>
                   </div>
                 )}
             </fieldset>

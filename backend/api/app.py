@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator
 from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from ..core.apps import AppError, Apps, NeedsSignIn, SignIn, delete_secret, save_secret
+from ..core.apps import GOOGLE_SCOPES, AppError, Apps, NeedsSignIn, SignIn, delete_secret, google_client, save_secret
 from ..core.chat import TurnError
 from ..core.routines import Scheduler
 from ..core.runs import Runs
@@ -86,6 +86,11 @@ class AppIn(BaseModel):
 
 class ConnectIn(BaseModel):
     browser: Browser = ""
+
+
+class GoogleClientIn(BaseModel):
+    client_id: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
+    client_secret: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
 
 
 class SignInCallback(BaseModel):
@@ -543,6 +548,8 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
                 url = registry.check_url(a.url)
             except ValueError as e:
                 raise HTTPException(400, str(e)) from e
+            if url in GOOGLE_SCOPES:  # they open without a sign-in, but then no tool works
+                a.auth = "oauth"
             if a.auth == "token" and not a.token:
                 raise HTTPException(400, "Enter the token")
         aid = str(uuid4())
@@ -587,6 +594,27 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
         if s := apps.signing_in(sid):
             apps.cancel_sign_ins(lambda x: x is s)
 
+    # The client that the user made at Google, for Google's apps. The secret is never sent back
+
+    @api.get("/google-client")
+    def get_google_client() -> dict:
+        try:
+            return {"client_id": google_client().get("client_id", ""), "redirect_uri": apps.google_redirect_uri()}
+        except KeyringError as e:
+            raise HTTPException(500, "Your system's credential store can't be read") from e
+
+    @api.put("/google-client")
+    async def put_google_client(c: GoogleClientIn) -> dict:
+        if not c.client_id or not c.client_secret:
+            raise HTTPException(400, "Enter both the client ID and the client secret.")
+        if not c.client_id.endswith(".apps.googleusercontent.com"):
+            raise HTTPException(400, "That isn't a Google client ID. It ends in .apps.googleusercontent.com.")
+        try:
+            await apps.set_google_client(c.client_id, c.client_secret)
+        except KeyringError as e:
+            raise HTTPException(500, "Your system's credential store refused the client, so it wasn't saved") from e
+        return get_google_client()
+
     @api.post("/apps/{aid}/connect")
     async def reconnect_app(aid: str, b: ConnectIn | None = None) -> dict:
         row = one("SELECT * FROM apps WHERE id = ?", aid)
@@ -605,9 +633,12 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
 
     @api.patch("/apps/{aid}")
     def patch_app(aid: str, p: AppPatch) -> dict:
-        run("UPDATE apps SET always_allow = ? WHERE id = ?", json.dumps(sorted(set(p.always_allow))), aid)
+        saved = json.loads(one("SELECT always_allow FROM apps WHERE id = ?", aid)["always_allow"])
+        opened = apps.status(aid)["state"] == "connected"  # if not, nothing is known about its tools, so none are added
+        names = json.dumps(sorted({n for n in p.always_allow if apps.can_always_allow(aid, n) or (n in saved and not opened)}))
+        run("UPDATE apps SET always_allow = ? WHERE id = ?", names, aid)
         if c := apps.live.get(aid):
-            c.row["always_allow"] = json.dumps(sorted(set(p.always_allow)))
+            c.row["always_allow"] = names
         return app_out(one("SELECT * FROM apps WHERE id = ?", aid))
 
     @api.delete("/apps/{aid}")
@@ -618,7 +649,7 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
         await apps.close(aid)
         if row["auth"] == "oauth":
             try:
-                await apps.sign_out(row["url"])
+                await apps.sign_out(row)
             except Exception:  # noqa: BLE001 - the server may be unreachable; the local tokens are still removed
                 pass
         delete_secret(aid)

@@ -256,7 +256,7 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
           <div className="flex items-center justify-between gap-6">
             <div>
               <h2 className="font-semibold">Auto review</h2>
-              <p className="text-muted">The agent's model checks each app action and asks you only when it seems needed. It can make mistakes. It never approves commands{!hosted && ' on this computer'}.</p>
+              <p className="text-muted">The agent's model checks each app action and asks you only when it seems needed. It can make mistakes. It never approves commands{!hosted && ' on this computer'}, and changes in Google apps always ask.</p>
             </div>
             <button className="btn" role="switch" aria-checked={!!settings.auto_review} aria-label="Auto review" onClick={() => save('review', { auto_review: !settings.auto_review })}>{settings.auto_review ? 'On' : 'Off'}</button>
           </div>

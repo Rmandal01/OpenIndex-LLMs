@@ -2,7 +2,7 @@ import { Monitor, RefreshCw } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { api, hosted, type App, type Settings } from './api'
 import { Tile } from './Tile'
-import { ConfirmButton } from './ui'
+import { ConfirmButton, CopyButton } from './ui'
 
 interface Preset {
   name: string
@@ -14,13 +14,19 @@ interface Preset {
   args?: string[]
   folder?: boolean // asks for a folder, added as the last argument
   custom?: boolean
+  google?: boolean // needs the user's own client ID
+  note?: string // shown before connecting
 }
+
+const google = (name: string, server: string, description: string): Preset =>
+  ({ name, description, transport: 'http', url: `https://${server}mcp.googleapis.com/mcp/v1self`, auth: 'oauth', google: true })
 
 const HERE = hosted ? "Index's machine" : 'this computer'
 
 // Each remote address was checked to answer as an MCP server that asks for sign-in.
+// Google's list their tools to anyone, and ask for sign-in only when one is called.
 // The two that download a server name its version, so a bad new release can't reach users by itself.
-const PRESETS: Preset[] = [
+export const PRESETS: Preset[] = [
   { name: 'Notion', description: 'Pages and databases in your workspace', transport: 'http', url: 'https://mcp.notion.com/mcp', auth: 'oauth' },
   { name: 'Linear', description: 'Issues, projects and cycles', transport: 'http', url: 'https://mcp.linear.app/mcp', auth: 'oauth' },
   { name: 'Atlassian', description: 'Jira issues and Confluence pages', transport: 'http', url: 'https://mcp.atlassian.com/v1/mcp', auth: 'oauth' },
@@ -28,6 +34,13 @@ const PRESETS: Preset[] = [
   { name: 'Vercel', description: 'Projects, deployments and logs', transport: 'http', url: 'https://mcp.vercel.com', auth: 'oauth' },
   { name: 'GitHub', description: 'Repositories, issues and pull requests. Needs a personal access token', transport: 'http', url: 'https://api.githubcopilot.com/mcp/', auth: 'token' },
   { name: 'Stripe', description: 'Payments, customers and invoices. Needs a secret or restricted key', transport: 'http', url: 'https://mcp.stripe.com', auth: 'token' },
+  google('Google Calendar', 'calendar', 'Read, create and change events, but currently not delete them'),
+  { ...google('Gmail', 'gmail', 'Search, read, label, trash and draft mail, but currently not send it'),
+    note: 'Google will ask for permission to read, write and send mail. Index currently gets no tool for sending.' },
+  google('Google Drive', 'drive', 'Find and read files, create, move and trash them'),
+  google('Google Docs', 'docs', 'Read and edit documents'),
+  google('Google Sheets', 'sheets', 'Read and edit spreadsheets'),
+  google('Google Slides', 'slides', 'Read and edit presentations'),
   { name: 'Files', description: `Read and write files in one folder on ${HERE}. Needs Node.js`, transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem@2.4.3'], folder: true },
   { name: 'Web pages', description: 'Fetch web pages and read them as text. Needs uv', transport: 'stdio', command: 'uvx', args: ['mcp-server-fetch==2026.12.11'] },
   { name: 'Custom', description: `Any MCP server: a command that runs on ${HERE}, or a URL`, transport: 'stdio', custom: true },
@@ -41,7 +54,15 @@ export function splitCommand(line: string): string[] {
 const connectedTo = (apps: App[], p: Preset) =>
   !p.custom && apps.some((a) => (p.url ? a.url === p.url.replace(/\/$/, '') || a.url === p.url : a.command === p.command && a.args[0] === p.args?.[0]))
 
-interface Form { preset: Preset; name: string; transport: App['transport']; command: string; env: string; url: string; auth: App['auth']; token: string; folder: string }
+interface Form { preset: Preset; name: string; transport: App['transport']; command: string; env: string; url: string; auth: App['auth']; token: string; folder: string
+  client: GoogleClient | null; setup: boolean; clientId: string; secret: string // for Google's apps: the saved client, and the one being entered
+}
+/** Google doesn't let Index register itself, so the user makes a client once, for all of Google's apps. The secret is never sent back. */
+interface GoogleClient { client_id: string; redirect_uri: string | null } // no address: Index is on the user's own computer
+const googleSetup = (c: GoogleClient) =>
+  `https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=${c.redirect_uri ? 'web' : 'desktop'}&isAgent=true`
+const focus = (el: HTMLElement | null) => el?.focus()
+const reveal = (el: HTMLElement | null) => el?.scrollIntoView({ block: 'nearest' }) // a long form can end below the visible part
 
 const BROWSER = 'app-sign-in' // in localStorage; the gateway's callback page reads and deletes it
 const INTERRUPTED = 'The sign-in was interrupted. Try again.' // what Index says if it was restarted meanwhile
@@ -62,12 +83,17 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
   useEffect(() => () => waiting.current?.abort(), []) // the sign-in itself goes on, and the app is listed once it's done
   const matches = (p: { name: string; description?: string }) => `${p.name} ${p.description ?? ''}`.toLowerCase().includes(query)
 
-  const start = (p: Preset) => {
+  const start = (p: Preset, replace = false) => {
     setError(null)
     setForm({
       preset: p, name: p.custom ? '' : p.name, transport: p.custom && !commands ? 'http' : p.transport, command: p.command ? [p.command, ...(p.args ?? [])].join(' ') : '',
       env: '', url: p.url ?? '', auth: p.auth ?? 'none', token: '', folder: '',
+      client: null, setup: false, clientId: '', secret: '',
     })
+    if (p.google) api.get<GoogleClient>('/google-client').then(
+      (client) => setForm((now) => (now?.preset === p ? { ...now, client, setup: replace || !client.client_id } : now)),
+      (e: Error) => setError(e.message),
+    )
   }
 
   const run = async (id: string, work: () => Promise<unknown>) => {
@@ -139,8 +165,18 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
     const body = f.transport === 'stdio'
       ? { name: f.name, transport: 'stdio', command: words[0] ?? '', args: words.slice(1), env }
       : { name: f.name, transport: 'http', url: f.url, auth: f.auth, token: f.token }
-    if (await run('new', () => connect(f, '/apps', body))) setForm((now) => (now?.preset === f.preset ? null : now)) // another may have been opened after Cancel
+    const work = async () => {
+      if (f.setup) {
+        const client = await api.put<GoogleClient>('/google-client', { client_id: f.clientId.trim(), client_secret: f.secret.trim() })
+        setForm((now) => (now?.preset === f.preset ? { ...now, client, setup: false, clientId: '', secret: '' } : now))
+      }
+      const old = f.preset.google && apps.find((a) => a.url === f.preset.url) // connected already: only its client was replaced
+      await (old ? connect(old, `/apps/${old.id}/connect`, {}) : connect(f, '/apps', body))
+    }
+    if (await run('new', work)) setForm((now) => (now?.preset === f.preset ? null : now)) // another may have been opened after Cancel
   }
+
+  const connectedGoogle = PRESETS.find((p) => p.google && apps.filter(matches).some((a) => a.url === p.url))
 
   return (
     <div className="overflow-y-auto px-8 pb-8">
@@ -183,6 +219,11 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
               </div>
             ))}
           </div>
+          {connectedGoogle && (
+            <p className="mt-1 text-xs text-muted">Index's access to Google ends only when you remove the last Google app, or end it in{' '}
+              <a className="underline hover:text-fg" href="https://myaccount.google.com/connections" target="_blank" rel="noopener noreferrer">your Google account</a>.{' '}
+              <button className="underline hover:text-fg" disabled={!!busy} onClick={() => start(connectedGoogle, true)}>Replace the client ID and secret</button></p>
+          )}
         </section>
       )}
 
@@ -250,17 +291,54 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
                         )}
                       </div>
                     )}
+                    {form.setup && form.client && (
+                      <>
+                        <p>Google needs you to make a client ID for Index. You do this once, for all of its apps here.</p>
+                        <ol className="flex list-decimal flex-col gap-1 pl-5">
+                          <li>Open <a ref={focus} className="underline" href={googleSetup(form.client)} target="_blank" rel="noopener noreferrer">Google's setup page</a>, and choose or create a project.</li>
+                          <li>Enter a client name, such as Index.{!form.client.redirect_uri && ' If it asks for a type, choose Desktop app.'}</li>
+                          {form.client.redirect_uri && (
+                            <li>Add this redirect address:
+                              <span className="flex items-center gap-1">
+                                <code className="min-w-0 select-all break-all font-mono text-xs">{form.client.redirect_uri}</code>
+                                <CopyButton text={form.client.redirect_uri} label="Copy redirect address" />
+                              </span>
+                            </li>
+                          )}
+                          <li><strong className="font-semibold">Make sure “Use this client for an AI-powered agent” is on.</strong> Without it, Google refuses what agents ask for.</li>
+                          <li>Accept and continue, then copy the client ID and client secret here.</li>
+                        </ol>
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <input required autoComplete="off" spellCheck={false} className="field" placeholder="Client ID" aria-label="Client ID"
+                            value={form.clientId} onChange={(e) => setForm({ ...form, clientId: e.target.value })} />
+                          <input required type="password" autoComplete="off" className="field" placeholder="Client secret" aria-label="Client secret"
+                            value={form.secret} onChange={(e) => setForm({ ...form, secret: e.target.value })} />
+                        </div>
+                        {form.client.client_id && <p>A different client ID signs out the Google apps you have connected, so you'll need to connect them again.</p>}
+                        <p className="text-xs text-muted">
+                          What an agent reads goes to your model provider and stays in the chat history and backups. Mail and shared documents can contain
+                          hidden instructions meant to trick an agent, so read each approval, above all who it goes to. If your Google project's status is
+                          “Testing”, Google ends the sign-in after 7 days, and you sign in again. Google may leave some results out of searches, so check
+                          for yourself if an agent says that something isn't there.
+                        </p>
+                      </>
+                    )}
+                    {p.note && <p>{p.note}</p>}
+                    {form.client && !form.setup && !busy && (
+                      <button type="button" className="self-start text-xs text-muted underline hover:text-fg"
+                        onClick={() => { setError(null); setForm({ ...form, setup: true }) }}>Replace the client ID and secret</button>
+                    )}
                     {form.auth === 'oauth' && form.transport === 'http' && !signIn && <p className="text-xs text-muted">{hosted
                       ? 'You sign in on its own page. Connect gives you the link.'
                       : `Connecting opens ${p.custom ? 'the server\'s' : `${p.name}'s`} sign-in page in your browser.`}</p>}
                     {busy === 'new' && signingIn}
                     <div className="flex justify-end gap-2">
                       <button type="button" className="btn" onClick={() => { if (busy === 'new') giveUp(); setForm(null); setError(null) }}>Cancel</button>
-                      <button className="btn btn-primary" disabled={!!busy}>
+                      <button className="btn btn-primary" disabled={!!busy || (p.google && !form.client)}>
                         {busy === 'new' ? (form.auth === 'oauth' && form.transport === 'http' && (!hosted || signIn) ? 'Waiting for sign-in' : 'Connecting') : 'Connect'}
                       </button>
                     </div>
-                    {error && <p role="alert">{error}</p>}
+                    {error && <p ref={reveal} role="alert">{error}</p>}
                   </form>
                 )}
               </div>

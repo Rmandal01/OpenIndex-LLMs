@@ -44,6 +44,7 @@ export interface ToolRun {
   name: string // what the model calls it; 'connect' when its app couldn't be reached
   status: 'waiting' | 'running' | 'done' | 'error' | 'denied' | 'stopped'; result: string
   reason?: string // why it needs approval, from Auto review
+  can_always_allow?: boolean // false: it asks every time. Missing in older chats
 }
 export interface Memory { id: string; agent_id: string | null; content: string; created_at: string } // no agent: shared by all
 export interface SkillDraft { name: string; description: string; instructions: string }

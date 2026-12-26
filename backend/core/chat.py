@@ -351,11 +351,13 @@ async def _reply(
                 else:
                     allowed = not module.needs_approval(tool, call.args) if module else apps.allowed(app_id, tool)
                     must_ask, reason = not allowed, ""
-                    if module is not computer:  # commands and files follow only their own setting
+                    can_always_allow = not module and apps.can_always_allow(app_id, tool)
+                    # Commands and files follow only their own setting, and what can't be always allowed asks every time.
+                    if module is not computer and (module or can_always_allow):
                         said = [r["text"] for r in turn.rows if r["role"] == r["source"] == "user"]
                         must_ask, reason = await review.review(ctx, app_name, tool, call.args, allowed, said)
                     if must_ask:
-                        run["status"] = "waiting"
+                        run.update(status="waiting", can_always_allow=can_always_allow)
                         if reason:
                             run["reason"] = reason
                         apps.expect(run["id"])

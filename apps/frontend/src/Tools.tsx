@@ -27,6 +27,7 @@ export function ToolCard({ run }: { run: ToolRun }) {
   const id = useId()
   const summary = useRef<HTMLElement>(null)
   const builtIn = run.app === 'Index'
+  const alwaysAsks = !builtIn && run.can_always_allow === false
   const command = builtIn && run.tool === 'run_command' && typeof run.args.command === 'string' ? reveal(run.args.command) : null
 
   const decide = async (decision: 'allow' | 'always' | 'deny') => {
@@ -65,9 +66,10 @@ export function ToolCard({ run }: { run: ToolRun }) {
         <div role="group" aria-labelledby={`${id}-reason ${id}-warning ${id}-question`} className="flex flex-wrap items-center gap-2 border-t border-line px-4 py-3">
           {run.reason && <p id={`${id}-reason`} className="w-full min-w-0 break-words">Auto review: {run.reason}</p>}
           {command !== null && <p id={`${id}-warning`} className="w-full">This runs with your access to the whole computer, not only the workspace folder. It can read, change or delete anything you can.</p>}
+          {alwaysAsks && <p className="w-full text-muted">Changes in Google apps always ask.</p>}
           <span id={`${id}-question`} className="mr-auto text-muted">{command === null ? 'Run this tool?' : 'Run this command?'}</span>
           <button className="btn !h-8 !px-3 text-xs" disabled={sent} onClick={() => decide('deny')}>Deny</button>
-          {!builtIn && <button className="btn !h-8 !px-3 text-xs" disabled={sent} title={`Run ${run.tool} without asking from now on`} onClick={() => decide('always')}>Always allow</button>}
+          {!builtIn && !alwaysAsks && <button className="btn !h-8 !px-3 text-xs" disabled={sent} title={`Run ${run.tool} without asking from now on`} onClick={() => decide('always')}>Always allow</button>}
           <button className="btn btn-primary !h-8 !px-3 text-xs" disabled={sent} onClick={() => decide('allow')}>Allow once</button>
           {error && <p role="alert" className="w-full text-red-400 [[data-theme=light]_&]:text-red-700">{error}</p>}
         </div>

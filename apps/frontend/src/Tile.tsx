@@ -8,6 +8,8 @@ const HOSTS: Record<string, string> = {
   'api.deepseek.com': 'deepseek', 'api.mistral.ai': 'mistral', 'openrouter.ai': 'openrouter',
   'mcp.notion.com': 'notion', 'mcp.linear.app': 'linear', 'mcp.atlassian.com': 'atlassian', 'mcp.sentry.dev': 'sentry',
   'mcp.vercel.com': 'vercel', 'api.githubcopilot.com': 'github', 'mcp.stripe.com': 'stripe',
+  'calendarmcp.googleapis.com': 'googlecalendar', 'docsmcp.googleapis.com': 'googledocs', 'sheetsmcp.googleapis.com': 'googlesheets',
+  'drivemcp.googleapis.com': 'googledrive', 'gmailmcp.googleapis.com': 'gmail', 'slidesmcp.googleapis.com': 'googleslides',
 }
 const logo = (url: string) => { try { return LOGOS[HOSTS[new URL(url).hostname]] } catch { return undefined } }
 

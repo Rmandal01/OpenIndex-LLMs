@@ -10,6 +10,7 @@ import re
 import secrets
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -18,16 +19,23 @@ import keyring
 from keyring.errors import KeyringError
 from mcp import Client, ConnectionClosedError
 from mcp.client.oauth import (
+    AuthContext,
     AuthorizationFailedError,
     AuthorizationRequiredError,
     BearerAuth,
     BrowserAuth,
     Challenge,
+    Discovery,
     FileOAuthStore,
     OAuthApp,
     OAuthError,
+    OAuthSteps,
     PreRegistrationRequiredError,
+    RegisteredClient,
+    ServerSettings,
+    StepContext,
     UserAuth,
+    issuer_hash,
 )
 from mcp.client.stdio import StdioServerParameters
 
@@ -41,7 +49,24 @@ CALL_TIMEOUT = 300
 SIGN_IN_TIMEOUT = 600  # for the user, at the app's own sign-in page
 SIGN_IN_KEPT = 300  # how long the page can still ask how a sign-in ended
 USER = "local"  # the SDK keeps sign-ins per user, and Index has one
+NO_GOOGLE_CLIENT = "Enter your Google client ID and secret first."
 MAX_RESULT = 20_000  # characters of a tool result kept for the model and the transcript
+CALLBACK = "/oauth/{issuer_hash}/callback"  # where an app's sign-in page sends the user back to, when hosted
+
+# Google's own servers, and what Index asks for at each. Programs can't register at Google, so the user makes a client
+# there. Only these exact addresses ever get to use it.
+GOOGLE = "https://accounts.google.com"
+GOOGLE_SCOPES = {
+    f"https://{app}mcp.googleapis.com/mcp/v1self": [f"https://www.googleapis.com/auth/{s}" for s in scopes.split()]
+    for app, scopes in {
+        "calendar": "calendar.calendarlist.readonly calendar.events.freebusy calendar.events",
+        "docs": "drive.readonly drive.file documents",
+        "sheets": "drive.readonly drive.file spreadsheets",
+        "drive": "drive.readonly drive.file",
+        "gmail": "gmail.readonly gmail.compose gmail.modify",
+        "slides": "drive.readonly drive.file presentations",
+    }.items()
+}
 
 
 class AppError(Exception):
@@ -76,9 +101,58 @@ def _oauth_store() -> FileOAuthStore:
     return FileOAuthStore(data_dir() / "oauth", encryption_key=key)
 
 
+def google_client() -> dict:
+    """The `client_id` and `client_secret` that the user made at Google, or nothing."""
+    raw = keyring.get_password(SERVICE, "google-client")
+    return json.loads(raw) if raw else {}
+
+
+def save_google_client(client_id: str, client_secret: str) -> None:
+    keyring.set_password(SERVICE, "google-client", json.dumps({"client_id": client_id, "client_secret": client_secret}))
+
+
+async def _server_settings(context: AuthContext) -> ServerSettings | None:
+    url = context.server_url
+    if url not in GOOGLE_SCOPES:
+        return None
+    if not (client := google_client()):
+        raise OAuthError(NO_GOOGLE_CLIENT, reason="invalid_settings")
+    return ServerSettings(
+        client=RegisteredClient(issuer=GOOGLE, **client),
+        # Given here, because the metadata that Google's servers point to when they refuse a call is missing or wrong.
+        issuer=GOOGLE, resource=url,
+        scopes=GOOGLE_SCOPES[url],
+        # Without these, Google gives no refresh token, and the user has to sign in every hour.
+        authorization_params={"access_type": "offline", "prompt": "consent"},
+    )
+
+
+class _Steps(OAuthSteps):
+    async def discover(self, ctx: StepContext, /) -> Discovery:
+        """An agent's call must not lead to Google asking the user for more rights, so their lists stay as they are."""
+        if ctx.server_url in GOOGLE_SCOPES and ctx.challenge and ctx.challenge.insufficient_scope:
+            raise AuthorizationRequiredError("Google wants more rights", reason="insufficient_scope")
+        return await super().discover(ctx)
+
+
 def _oauth() -> BrowserAuth:
     """Sign-in through this computer's browser."""
-    return BrowserAuth("Index", store=_oauth_store())
+    return BrowserAuth("Index", store=_oauth_store(), server_settings=_server_settings, steps=_Steps())
+
+
+def _for_server(auth: BrowserAuth | UserAuth, url: str) -> UserAuth:
+    return auth.for_server(url) if isinstance(auth, BrowserAuth) else auth
+
+
+async def _sign_in_first(auth: BrowserAuth | UserAuth, url: str) -> None:
+    """Google's servers open, and list their tools, without a sign-in. Only calls need one."""
+    user = _for_server(auth, url)
+    try:
+        await user.get_access_token()
+    except AuthorizationRequiredError:
+        if isinstance(auth, UserAuth):  # hosted, where only `Apps.sign_in` starts one
+            raise
+        await user.authorize()
 
 
 def _innermost(e: BaseException) -> BaseException:
@@ -93,6 +167,13 @@ def _reason(e: BaseException) -> str:
     if isinstance(e, FileNotFoundError):
         return "the command wasn't found. Check that it is installed."
     return str(e) or type(e).__name__
+
+
+def _explain(row: dict, e: BaseException) -> str:
+    e = _innermost(e)
+    if row["url"] in GOOGLE_SCOPES and isinstance(e, OAuthError) and e.error_code in ("invalid_client", "deleted_client"):
+        return "Google refused the client ID or secret. Under Apps, choose “Replace the client ID and secret”."
+    return _reason(e)
 
 
 def cut(text: str) -> str:
@@ -134,6 +215,8 @@ class Connection:
 
     async def run(self, oauth: BrowserAuth | UserAuth | None) -> None:
         try:
+            if oauth and self.row["url"] in GOOGLE_SCOPES:
+                await _sign_in_first(oauth, self.row["url"])
             async with self._client(oauth) as client:
                 tools, cursor = [], None
                 while True:
@@ -148,7 +231,7 @@ class Connection:
             if isinstance(e, asyncio.CancelledError):
                 self.error = self.error or "it was closed while starting"
                 raise
-            self.error, self.failure = _reason(e), _innermost(e)
+            self.error, self.failure = _explain(self.row, e), _innermost(e)
         finally:
             self.client = None
             self.ready.set()
@@ -171,6 +254,9 @@ class SignIn:
         if self.state == "waiting":
             self.state, self.error = state, error
 
+    def unfinished(self) -> bool:
+        return self.state == "waiting" and (self.task is not None or time.monotonic() < self.ends)
+
 
 class Apps:
     def __init__(self, host: str | None = None) -> None:
@@ -191,14 +277,23 @@ class Apps:
             return self._oauth
         # Without a handler, a chat or routine that finds a sign-in expired gets an error. Only `sign_in` starts one.
         self._oauth_app = self._oauth_app or OAuthApp(
-            "Index", store=_oauth_store(), redirect_uri=self.origin + "/oauth/{issuer_hash}/callback",
+            "Index", store=_oauth_store(), redirect_uri=self.origin + CALLBACK, server_settings=_server_settings,
+            steps=_Steps(),
         )
         return self._oauth_app.auth(url, user_id=USER)
+
+    def google_redirect_uri(self) -> str | None:
+        """What the user must enter at Google for a hosted Index."""
+        return self.origin + CALLBACK.format(issuer_hash=issuer_hash(GOOGLE)) if self.hosted else None
 
     def status(self, app_id: str) -> dict:
         c = self.live.get(app_id)
         if c and c.client:
-            return {"state": "connected", "tools": [{"name": t.name, "description": t.description or ""} for t in c.tools]}
+            tools = [
+                {"name": t.name, "description": t.description or "", "can_always_allow": self.can_always_allow(app_id, t.name)}
+                for t in c.tools
+            ]
+            return {"state": "connected", "tools": tools}
         return {"state": "error" if c and c.error else "idle", "error": c.error if c else None, "tools": []}
 
     async def connect(self, app_id: str) -> Connection:
@@ -218,6 +313,8 @@ class Apps:
             auth = None
             if row["auth"] == "oauth":
                 try:
+                    if row["url"] in GOOGLE_SCOPES and not google_client():
+                        raise AppError(NO_GOOGLE_CLIENT)
                     auth = self._auth(row["url"])
                 except KeyringError as e:
                     raise AppError(f"Couldn't connect to {row['name']}: the system's credential store refused. {e}") from None
@@ -259,6 +356,11 @@ class Apps:
 
     def _ask_to_sign_in(self, row: dict, e: AuthorizationRequiredError) -> str:
         self.challenges[row["id"]] = e.challenge
+        if row["url"] in GOOGLE_SCOPES and e.reason == "token_rejected":
+            return (
+                f"Google refused {row['name']} even with a new token. One possible cause: your client at Google doesn't have "
+                "“Use this client for an AI-powered agent” turned on. Check that, then sign in again, under Apps."
+            )
         return f"Sign in to {row['name']} again, under Apps."
 
     async def sign_in(self, row: dict, browser: str, new: bool = False) -> dict:
@@ -294,8 +396,7 @@ class Apps:
         return None
 
     def any_signing_in(self) -> bool:
-        now = time.monotonic()
-        return any(s.state == "waiting" and (s.task or now < s.ends) for s in self.sign_ins.values())
+        return any(s.unfinished() for s in self.sign_ins.values())
 
     def cancel_sign_ins(self, which: Callable[[SignIn], bool]) -> None:
         for s in self.sign_ins.values():
@@ -333,7 +434,7 @@ class Apps:
             if e.reason == "access_denied":
                 s.end("cancelled")
             else:
-                s.end("failed", f"Signing in to {name} didn't work: {e}")
+                s.end("failed", f"Signing in to {name} didn't work: {_explain(s.row, e)}")
         except (AppError, OAuthError) as e:
             s.end("failed", str(e))
         except Exception as e:  # noqa: BLE001 - its message may hold the code
@@ -343,15 +444,12 @@ class Apps:
                 await self._forget(s.row)
 
     async def _forget(self, row: dict) -> None:
-        """Signs out of an app that wasn't saved, unless another one uses the same sign-in."""
+        """Signs out of an app that wasn't saved."""
         self.challenges.pop(row["id"], None)
-        with connect() as db:
-            used = db.execute("SELECT 1 FROM apps WHERE url = ? AND auth = 'oauth'", (row["url"],)).fetchone()
-        if not used:
-            try:
-                await self.sign_out(row["url"])
-            except Exception:  # noqa: BLE001 - there may be nothing to sign out of
-                pass
+        try:
+            await self.sign_out(row)
+        except Exception:  # noqa: BLE001 - there may be nothing to sign out of
+            pass
 
     async def close(self, app_id: str) -> None:
         if c := self.live.pop(app_id, None):
@@ -364,9 +462,36 @@ class Apps:
     async def close_all(self) -> None:
         await asyncio.gather(*(self.close(i) for i in list(self.live)))
 
-    async def sign_out(self, url: str) -> None:
-        auth = self._auth(url)
-        await (auth.for_server(url) if isinstance(auth, BrowserAuth) else auth).delete_tokens()
+    async def sign_out(self, row: dict) -> None:
+        """Removes the app's sign-in, unless another app uses the same one."""
+        with connect() as db:
+            others = {r["url"] for r in db.execute("SELECT url FROM apps WHERE auth = 'oauth' AND id != ?", (row["id"],))}
+        if row["url"] in others:
+            return
+        revoke = True
+        if row["url"] in GOOGLE_SCOPES:  # revoking one sign-in at Google ends those of all its apps
+            others |= {s.row["url"] for s in self.sign_ins.values() if s.unfinished()}
+            revoke = not any(url in GOOGLE_SCOPES for url in others)
+        await _for_server(self._auth(row["url"]), row["url"]).delete_tokens(revoke=revoke)
+
+    async def set_google_client(self, client_id: str, client_secret: str) -> None:
+        """Saves the client. Sign-ins belong to a client, so those of another one are ended first."""
+        if google_client().get("client_id", client_id) != client_id:
+            tasks = [s.task for s in self.sign_ins.values() if s.task and s.row["url"] in GOOGLE_SCOPES]
+            self.cancel_sign_ins(lambda s: s.row["url"] in GOOGLE_SCOPES)
+            if tasks:
+                await asyncio.wait(tasks)  # they may be saving a sign-in
+            await asyncio.gather(*(self.close(i) for i, c in list(self.live.items()) if c.row["url"] in GOOGLE_SCOPES))
+            revoked = False
+            for url in GOOGLE_SCOPES:  # revoking one is enough, and an app without a sign-in has nothing to revoke
+                revoked |= await _for_server(self._auth(url), url).delete_tokens(revoke=not revoked)
+        save_google_client(client_id, client_secret)
+        for url in GOOGLE_SCOPES:  # after a refused secret, the SDK waits before it tries again, even with a new one
+            user = _for_server(self._auth(url), url)
+            with suppress(OAuthError):  # connecting the app shows what is still wrong
+                failure = (await user.status()).failure
+                if failure and failure.error_code == "invalid_client":
+                    await user.refresh()
 
     async def _open(self, app_ids: list[str]) -> dict[str, Connection | str]:
         """Opens these apps together, for a reply. One that can't be used gives the reason instead.
@@ -413,11 +538,28 @@ class Apps:
                 tools.append(Tool(name, t.description or "", t.input_schema or {"type": "object", "properties": {}}))
         return tools, route, missing
 
+    def can_always_allow(self, app_id: str, tool: str) -> bool:
+        """Whether this tool may ever run without the user. Of Google's, only those that change nothing, as far as is
+        known now: an app that isn't open, or a tool that doesn't say so, always asks."""
+        c = self.live.get(app_id)
+        if c:
+            url = c.row["url"]
+        else:
+            with connect() as db:
+                row = db.execute("SELECT url FROM apps WHERE id = ?", (app_id,)).fetchone()
+            url = row and row["url"]
+        if url not in GOOGLE_SCOPES:
+            return True
+        found = [t.annotations for t in c.tools if t.name == tool] if c and c.client else []
+        return bool(found) and all(a is not None and a.read_only_hint is True for a in found)
+
     def allowed(self, app_id: str, tool: str) -> bool:
         c = self.live.get(app_id)
-        return bool(c) and tool in json.loads(c.row["always_allow"])
+        return bool(c) and tool in json.loads(c.row["always_allow"]) and self.can_always_allow(app_id, tool)
 
     def allow_always(self, app_id: str, tool: str) -> None:
+        if not self.can_always_allow(app_id, tool):
+            return
         with connect() as db:
             row = db.execute("SELECT always_allow FROM apps WHERE id = ?", (app_id,)).fetchone()
             if not row:
@@ -462,11 +604,17 @@ class Apps:
                 await self.close(app_id)
             return f"The tool failed: {_reason(e)}", True
         except Exception as e:  # noqa: BLE001 - a failed tool is reported to the model, not raised
-            if self._sign_in_ended(c.row, needed := _innermost(e)):
+            needed = _innermost(e)
+            if c.row["url"] in GOOGLE_SCOPES and isinstance(needed, AuthorizationRequiredError) and needed.reason == "insufficient_scope":
+                return (
+                    f"The tool failed: Google says that Index has no right to do this in {c.row['name']}. If you left out a "
+                    f"permission when you signed in, remove {c.row['name']} under Apps and add it again."
+                ), True
+            if self._sign_in_ended(c.row, needed):
                 message = self._ask_to_sign_in(c.row, needed)
                 if needed.reason != "insufficient_scope":  # then its other tools still work
                     c.error = message
                     c.stop.set()
                 return message, True
-            return f"The tool failed: {_reason(e)}", True
+            return f"The tool failed: {_explain(c.row, e)}", True
         return _text(result), bool(result.is_error)
