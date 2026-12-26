@@ -58,3 +58,7 @@ export function download(filename: string, text: string) {
   a.click()
   URL.revokeObjectURL(a.href)
 }
+
+/** Shows characters that are invisible or reorder text, so a command can't look like a different one. */
+export const reveal = (command: string) =>
+  command.replace(/[\p{Cc}\p{Cf}]/gu, (c) => (c === '\n' || c === '\t' ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`))

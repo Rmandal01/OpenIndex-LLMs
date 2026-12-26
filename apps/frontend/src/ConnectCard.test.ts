@@ -1,7 +1,8 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test } from 'vitest'
-import type { ToolRun } from './api'
+import type { App, ToolRun } from './api'
+import { Connecting } from './ConnectCard'
 import { ReplyBody } from './Tools'
 
 const card = (more: Partial<ToolRun>, connect: Partial<ToolRun['connect']> = {}) => renderToStaticMarkup(createElement(ReplyBody, { text: '', tools: [{
@@ -35,4 +36,15 @@ test('a card that is no longer waiting has no buttons, and never shows what the 
 test('a refused call without `connect` is an ordinary failed run', () => {
   const html = renderToStaticMarkup(createElement(ReplyBody, { text: '', tools: [{ id: 'r', app: 'Index', tool: 'connect_app', args: {}, at: 0, name: 'connect_app', status: 'error', result: 'No such app' }] }))
   expect(html).toContain('No such app')
+})
+
+test("the page's own list of apps decides: connected meanwhile, or signed out", () => {
+  const gmail: App = { id: 'g', name: 'Gmail', transport: 'http', command: '', args: [], url: 'https://gmailmcp.googleapis.com/mcp/v1self', auth: 'oauth', always_allow: ['search\u202Ethreads'], state: 'idle', tools: [] }
+  const shown = (app: App, connected: boolean) => renderToStaticMarkup(createElement(Connecting, {
+    value: { apps: [app], open: false, openApps: () => {}, onConnected: () => {} },
+    children: createElement(ReplyBody, { text: '', tools: [{ id: 'r', app: 'Index', tool: 'connect_app', args: {}, at: 0, name: 'connect_app', status: 'waiting', result: '', connect: { name: 'Gmail', agent: 'Ada', connected } }] }),
+  }))
+  expect(shown(gmail, false)).toContain('Turn on Gmail for Ada?')
+  expect(shown(gmail, false)).toContain('Runs without asking: search\\u{202e}threads.')
+  expect(shown({ ...gmail, state: 'error' }, true)).toContain('Connect Gmail?')
 })

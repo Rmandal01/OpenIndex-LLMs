@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react'
 import { api, hosted, type App, type ToolRun } from './api'
 import { PRESETS } from './AppsTab'
+import { reveal } from './format'
 import { hold } from './sessions'
 import { isSafe, newBrowser, openTab, startedHere } from './signIn'
 import { Tile } from './Tile'
@@ -15,11 +16,13 @@ export const Connecting = createContext({
 
 /** An agent's request to connect an app. All its text is ours: only `connect` is read, never what the model wrote. */
 export function ConnectCard({ run }: { run: ToolRun }) {
-  const { name, agent, connected, always_allow = [] } = run.connect!
+  const { name, agent, connected } = run.connect!
   const { status, sign_in: signIn } = run
   const { apps, open, openApps, onConnected } = useContext(Connecting)
   const preset = PRESETS.find((p) => p.name === name)
-  const listed = connected || apps.some((a) => a.url === preset?.url)
+  const app = apps.find((a) => a.url === preset?.url)
+  const listed = app ? app.state !== 'error' : connected // its sign-in may have ended
+  const always = app?.always_allow ?? run.connect!.always_allow ?? []
   const waiting = status === 'waiting'
   const [sent, setSent] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -54,6 +57,7 @@ export function ConnectCard({ run }: { run: ToolRun }) {
   }, [open])
   const missing = asksGoogle && client === 'missing'
 
+  useEffect(() => { if (waiting) onConnected() }, []) // the page's list may be older than the card
   const before = useRef(status)
   useEffect(() => {
     if (status === 'done' && before.current !== 'done') onConnected()
@@ -111,7 +115,7 @@ export function ConnectCard({ run }: { run: ToolRun }) {
         {waiting && (
           <>
             <p>{listed ? `It's already connected to Index. This turns it on for ${agent} only.` : `This also turns it on for ${agent}, and for no other agent.`}</p>
-            {always_allow.length > 0 && <p>Runs without asking: {always_allow.join(', ')}.</p>}
+            {always.length > 0 && <p>Runs without asking: {always.map(reveal).join(', ')}.</p>}
             {preset?.note && <p className="text-muted">{preset.note}</p>}
             {missing && <p className="text-muted">Google needs you to make a client ID for Index. You do this once, for all of its apps here.</p>}
             <div className="flex flex-wrap justify-end gap-2">
@@ -123,7 +127,7 @@ export function ConnectCard({ run }: { run: ToolRun }) {
           </>
         )}
         <div role="status" className="flex flex-col gap-2 text-muted empty:hidden">
-          {status === 'running' && !signIn && !hosted && !listed && <p>Finish signing in in your browser. To cancel, stop the reply.</p>}
+          {status === 'running' && !signIn && !hosted && !(connected && listed) && <p>Finish signing in in your browser. To cancel, stop the reply.</p>}
           {status === 'running' && signIn && (!safe ? <p>{name} gave a sign-in address that isn't safe to open.</p>
             : !here ? <p>Finish signing in where you chose Connect. If you can't, cancel and ask {agent} again.</p>
             : <p>If no new tab opened, use this button. Sign in there, then come back here.</p>)}

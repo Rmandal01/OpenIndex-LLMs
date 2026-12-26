@@ -2,6 +2,7 @@ import { Ban, Check, ChevronRight, CircleAlert, CornerDownRight, LoaderCircle, W
 import { useId, useRef, useState } from 'react'
 import { api, type ToolRun } from './api'
 import { ConnectCard } from './ConnectCard'
+import { reveal } from './format'
 import { Markdown } from './Markdown'
 
 const LABEL: Record<ToolRun['status'], string> = {
@@ -15,10 +16,6 @@ function StatusIcon({ status }: { status: ToolRun['status'] }) {
   if (status === 'denied') return <Ban size={14} className="text-muted" />
   return <Wrench size={14} />
 }
-
-/** Shows characters that are invisible or reorder text, so a command can't look like a different one. */
-const reveal = (command: string) =>
-  command.replace(/[\p{Cc}\p{Cf}]/gu, (c) => (c === '\n' || c === '\t' ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`))
 
 /** A tool call, with Allow and Deny while it waits for the user. */
 export function ToolCard({ run }: { run: ToolRun }) {
