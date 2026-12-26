@@ -118,6 +118,13 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
     const { signal } = (waiting.current = new AbortController())
     const browser = crypto.randomUUID() // the page the user returns to sends it back, to show it's the same browser
     localStorage.setItem(BROWSER, browser)
+    // Opened during the click, because browsers block a tab that opens later. It stays empty until Index has the address.
+    let tab = window.open('', '_blank')
+    if (tab) {
+      tab.document.title = 'Index'
+      tab.document.body.textContent = `Opening the sign-in page of ${app.name}…`
+      tab.opener = null
+    }
     try {
       const answer = await api.post<App | { sign_in: SignIn }>(path, { ...body, browser })
       if (!('sign_in' in answer)) return // still signed in
@@ -126,7 +133,8 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
       // The app's server chose this address, and a javascript: link would run in this page.
       if (!URL.canParse(url) || new URL(url).protocol !== 'https:') throw new Error(`${app.name} gave a sign-in address that isn't safe to open`)
       setSignIn({ id, url })
-      window.open(url, '_blank', 'noopener,noreferrer') // the browser may block it, so the link stays
+      if (tab && !tab.closed) tab.location.replace(url)
+      tab = null // it's the app's page now
       const end = Date.now() + 11 * 60_000 // Index gives up after 10
       while (Date.now() < end) {
         await new Promise((r) => { setTimeout(r, 2000); signal.addEventListener('abort', r) })
@@ -141,6 +149,7 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
       }
       throw new Error("The sign-in wasn't finished in time. Try again.")
     } finally {
+      tab?.close()
       setSignIn(null)
     }
   }
@@ -152,8 +161,8 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
 
   const signingIn = signIn && (
     <p role="status" className="text-xs text-muted">
-      <a ref={link} className="text-sm text-fg underline" href={signIn.url} target="_blank" rel="noopener noreferrer">Continue to {new URL(signIn.url).host}</a>
-      <span className="block">If no new tab opened, use this link. Sign in there, then come back here.</span>
+      <a ref={link} className="btn btn-primary mb-1.5 text-sm" href={signIn.url} target="_blank" rel="noopener noreferrer">Continue to {new URL(signIn.url).host}</a>
+      <span className="block">If no new tab opened, use this button. Sign in there, then come back here.</span>
     </p>
   )
 
