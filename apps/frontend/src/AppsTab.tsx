@@ -126,6 +126,7 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
       // The app's server chose this address, and a javascript: link would run in this page.
       if (!URL.canParse(url) || new URL(url).protocol !== 'https:') throw new Error(`${app.name} gave a sign-in address that isn't safe to open`)
       setSignIn({ id, url })
+      window.open(url, '_blank', 'noopener,noreferrer') // the browser may block it, so the link stays
       const end = Date.now() + 11 * 60_000 // Index gives up after 10
       while (Date.now() < end) {
         await new Promise((r) => { setTimeout(r, 2000); signal.addEventListener('abort', r) })
@@ -152,7 +153,7 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
   const signingIn = signIn && (
     <p role="status" className="text-xs text-muted">
       <a ref={link} className="text-sm text-fg underline" href={signIn.url} target="_blank" rel="noopener noreferrer">Continue to {new URL(signIn.url).host}</a>
-      <span className="block">Sign in there, then come back here. Index is waiting for you.</span>
+      <span className="block">If no new tab opened, use this link. Sign in there, then come back here.</span>
     </p>
   )
 
@@ -329,7 +330,7 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
                         onClick={() => { setError(null); setForm({ ...form, setup: true }) }}>Replace the client ID and secret</button>
                     )}
                     {form.auth === 'oauth' && form.transport === 'http' && !signIn && <p className="text-xs text-muted">{hosted
-                      ? 'You sign in on its own page. Connect gives you the link.'
+                      ? 'You sign in on its own page, which Connect opens in a new tab.'
                       : `Connecting opens ${p.custom ? 'the server\'s' : `${p.name}'s`} sign-in page in your browser.`}</p>}
                     {busy === 'new' && signingIn}
                     <div className="flex justify-end gap-2">
