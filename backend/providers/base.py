@@ -10,6 +10,7 @@ class ToolCall:
     id: str
     name: str
     args: dict[str, Any]
+    extra: dict[str, Any] | None = None  # the provider's own data, sent back unchanged with the call (Gemini's signature)
 
 
 @dataclass(frozen=True)

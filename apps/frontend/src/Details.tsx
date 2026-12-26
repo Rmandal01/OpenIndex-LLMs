@@ -1,0 +1,101 @@
+import { Pencil, Trash2, X } from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { api, type Agent, type Memory, type Routine } from './api'
+import { Avatar } from './Avatar'
+import { scheduleText } from './format'
+import { ConfirmButton } from './ui'
+
+const here = Intl.DateTimeFormat().resolvedOptions().timeZone
+const when = (iso: string, timeZone = here) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone })
+
+/** What an agent does on its own and what it remembers, beside its chat. */
+export function Details({ agent, onEdit, onClose }: { agent: Agent; onEdit: () => void; onClose: () => void }) {
+  const [routines, setRoutines] = useState<Routine[] | null>(null)
+  const [memories, setMemories] = useState<Memory[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const panel = useRef<HTMLElement>(null)
+  const close = useRef<HTMLButtonElement>(null)
+  const memoryHeading = useRef<HTMLHeadingElement>(null)
+
+  // Focus moves in when the panel opens and back to the name when it closes.
+  useLayoutEffect(() => {
+    const opener = document.activeElement as HTMLElement | null
+    const box = panel.current!
+    close.current!.focus()
+    return () => { if (box.contains(document.activeElement)) opener?.focus() }
+  }, [])
+
+  const refresh = useCallback(() => Promise.all([
+    api.get<Routine[]>('/routines').then((all) => setRoutines(all.filter((r) => r.agent_id === agent.id))),
+    api.get<Memory[]>(`/memories?agent_id=${encodeURIComponent(agent.id)}`).then(setMemories),
+  ]).then(() => {}, (e: Error) => setError(e.message)), [agent.id])
+  // `agent` is new on every poll, which picks up what the agent adds while it works.
+  useEffect(() => { void refresh() }, [agent, refresh])
+
+  const change = async (request: Promise<unknown>) => {
+    setError(null)
+    try {
+      await request
+    } catch (e) {
+      setError((e as Error).message)
+    }
+    await refresh()
+  }
+
+  return (
+    <aside ref={panel} aria-label={`Details of ${agent.name}`} className="flex w-80 flex-none flex-col overflow-y-auto border-l border-line px-5 pb-6"
+      onKeyDown={(e) => {
+        if (e.key !== 'Escape') return
+        e.preventDefault() // keeps Esc from stopping a reply
+        onClose()
+      }}>
+      <div className="flex h-14 flex-none items-center justify-end gap-1">
+        <button className="icon-btn" aria-label={`Edit ${agent.name}`} title={`Edit ${agent.name}`} onClick={onEdit}><Pencil size={16} /></button>
+        <button ref={close} className="icon-btn" aria-label="Close details" title="Close (Esc)" onClick={onClose}><X size={16} /></button>
+      </div>
+      <div className="flex items-center gap-3">
+        <Avatar agent={agent} size={48} />
+        <div className="min-w-0">
+          <h2 className="truncate text-lg font-semibold">{agent.name}</h2>
+          {agent.label && <p className="break-words text-muted">{agent.label}</p>}
+        </div>
+      </div>
+      {error && <p role="alert" className="mt-4 break-words">{error}</p>}
+
+      <h3 className="mt-6 font-semibold">Routines</h3>
+      {routines?.length === 0 && <p className="mt-2 text-muted">No routines yet. Ask {agent.name} to do something on a schedule.</p>}
+      <ul>
+        {routines?.map((r) => (
+          <li key={r.id} className="mt-3 flex items-start gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="break-words">{r.name}</p>
+              <p className="text-xs text-muted">{scheduleText(r.schedule)}{r.timezone !== here && ` (${r.timezone})`}</p>
+              <p className="text-xs text-muted">{r.paused ? 'Off' : `Next: ${when(r.next_run_at, r.timezone)}`}{r.runs[0]?.status === 'failed' && '. Last run failed'}</p>
+            </div>
+            <button type="button" role="switch" aria-checked={!r.paused} aria-label={r.name} onClick={() => void change(api.patch(`/routines/${r.id}`, { paused: !r.paused }))}
+              className={`flex h-6 w-10 flex-none items-center rounded-full border border-muted px-1 ${r.paused ? '' : 'justify-end bg-fg'}`}>
+              <span className={`size-4 rounded-full ${r.paused ? 'bg-muted' : 'bg-bg'}`} />
+            </button>
+          </li>
+        ))}
+      </ul>
+
+      <h3 ref={memoryHeading} tabIndex={-1} className="mt-6 font-semibold">Memories</h3>
+      {memories?.length === 0 && <p className="mt-2 text-muted">Nothing remembered yet.</p>}
+      <ul>
+        {memories?.map((m) => (
+          <li key={m.id} className="mt-3 flex items-start gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="whitespace-pre-wrap break-words">{m.content}</p>
+              <p className="text-xs text-muted">{when(m.created_at)}{!m.agent_id && ', shared with all agents'}</p>
+            </div>
+            <ConfirmButton label={`Delete memory: ${m.content}`} confirm={m.agent_id ? 'Delete?' : 'Delete for all agents?'} className="icon-btn"
+              onConfirm={() => { memoryHeading.current?.focus(); void change(api.delete(`/memories/${m.id}`)) }}>
+              <Trash2 size={14} />
+            </ConfirmButton>
+          </li>
+        ))}
+      </ul>
+    </aside>
+  )
+}

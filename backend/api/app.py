@@ -3,23 +3,29 @@
 import getpass
 import json
 import secrets
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
+from sqlite3 import Connection
 from typing import Annotated, Literal
 from uuid import uuid4
+from zoneinfo import available_timezones
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from keyring.errors import KeyringError
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from ..core import chat
 from ..core.apps import AppError, Apps, delete_secret, save_secret
+from ..core.chat import TurnError
+from ..core.routines import Scheduler
+from ..core.runs import Runs
 from ..database.db import connect, migrate
 from ..providers import registry
 from ..providers.base import ProviderError
+from . import memory, review, routines, skills
 
 DIST = Path(__file__).parents[2] / "apps" / "frontend" / "dist"
 CSP = (
@@ -52,6 +58,9 @@ class AgentIn(BaseModel):
     pinned: bool = False
     group_name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=40)] = ""
     apps: Annotated[list[str], Field(max_length=20)] = []
+    provider_id: str | None = None
+    model: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] = ""
+    label: Annotated[str, StringConstraints(strip_whitespace=True, max_length=80)] = ""
 
 
 Arg = Annotated[str, StringConstraints(max_length=2000)]
@@ -78,6 +87,12 @@ class Decision(BaseModel):
 
 class ConversationIn(BaseModel):
     agent_id: str | None = None
+    agent_ids: list[str] | None = None  # makes it a group chat, lead first
+    title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=80)] = ""
+
+
+class MembersIn(BaseModel):
+    agent_ids: list[str]
 
 
 class AgentPatch(BaseModel):
@@ -97,6 +112,7 @@ class ChatIn(BaseModel):
     model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
     content: Annotated[str, StringConstraints(max_length=2_000_000, pattern=r"\S")] | None = None
     from_id: str | None = None
+    seen: int = 0  # how many messages from routines and agents the window shows after from_id
 
 
 class LastModel(BaseModel):
@@ -109,11 +125,27 @@ class Settings(BaseModel):
     theme: Literal["dark", "light"] | None = None
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)] | None = None
     last_model: LastModel | None = None
+    auto_review: bool | None = None
+    execution: Literal["ask", "always", "never"] | None = None  # commands on this computer
+    timezone: str | None = None
+    notifications: bool | None = None
+    primary_agent_id: str | None = None
+
+    @field_validator("timezone")
+    @classmethod
+    def known_timezone(cls, value: str | None) -> str | None:
+        if value is not None and value not in available_timezones():
+            raise ValueError("unknown timezone")
+        return value
 
 
 UNREAD = (
     "EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.role = 'assistant' "
     "AND m.created_at > c.read_at)"
+)
+AGENT_IDS = (
+    "(SELECT json_group_array(agent_id) FROM (SELECT agent_id FROM conversation_agents "
+    "WHERE conversation_id = c.id ORDER BY position)) AS agent_ids"
 )
 NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
 
@@ -135,6 +167,15 @@ def run(sql: str, *args) -> None:
             raise HTTPException(404, "Not found")
 
 
+def stream(events: AsyncIterator[dict]) -> StreamingResponse:
+    async def lines():
+        async with aclosing(events):  # closed right away when the window goes, so approvals know nobody is following
+            async for event in events:
+                yield json.dumps(event) + "\n"
+
+    return StreamingResponse(lines(), media_type="application/x-ndjson")
+
+
 def create_app(token: str) -> FastAPI:
     migrate()
 
@@ -143,13 +184,19 @@ def create_app(token: str) -> FastAPI:
             raise HTTPException(401, "Not authorized")
 
     apps = Apps()
+    runs = Runs(apps)
+    scheduler = Scheduler(runs)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        scheduler.start()
         yield
+        await scheduler.close()
+        await runs.close()
         await apps.close_all()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.scheduler = scheduler
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])  # blocks DNS rebinding
     api = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
 
@@ -178,6 +225,8 @@ def create_app(token: str) -> FastAPI:
             raise HTTPException(400, str(e)) from e
         if not p.key and not registry.is_local(url):
             raise HTTPException(400, "Enter an API key")
+        if not p.key.isascii():  # it goes in a header, which can't hold it; often a masked key, like sk-••••
+            raise HTTPException(400, "That isn't a full API key. Copy it again from the provider.")
         try:
             await registry.build(p.kind, p.name, url, p.key).validate()
         except ProviderError as e:
@@ -234,22 +283,37 @@ def create_app(token: str) -> FastAPI:
             """
         )]
 
+    def agent_model(a: AgentIn) -> tuple[str | None, str]:
+        if not a.provider_id:
+            return None, ""
+        if not rows("SELECT id FROM providers WHERE id = ?", a.provider_id):
+            raise HTTPException(400, "That model provider no longer exists")
+        return a.provider_id, a.model
+
     @api.post("/agents")
     def add_agent(a: AgentIn) -> dict:
         aid = str(uuid4())
         run(
-            "INSERT INTO agents (id, name, instructions, head, body, hue, mood, pinned, group_name, apps) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO agents (id, name, instructions, head, body, hue, mood, pinned, group_name, apps, provider_id, model, label) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             aid, a.name, a.instructions, a.head, a.body, a.hue % 360, a.mood, a.pinned, a.group_name, json.dumps(a.apps),
+            *agent_model(a), a.label,
         )
         return agent_out(one("SELECT * FROM agents WHERE id = ?", aid))
 
     @api.put("/agents/{aid}")
     def update_agent(aid: str, a: AgentIn) -> dict:
+        others = rows(
+            "SELECT DISTINCT a.name FROM conversation_agents mine JOIN conversation_agents o USING (conversation_id) "
+            "JOIN agents a ON a.id = o.agent_id WHERE mine.agent_id = ? AND o.agent_id != ?", aid, aid,
+        )
+        if a.name.casefold() in {o["name"].casefold() for o in others}:
+            raise HTTPException(400, f"This agent is in a group with another agent called {a.name}. Choose a different name.")
         run(
             "UPDATE agents SET name = ?, instructions = ?, head = ?, body = ?, hue = ?, mood = ?, pinned = ?, "
-            "group_name = ?, apps = ? WHERE id = ?",
-            a.name, a.instructions, a.head, a.body, a.hue % 360, a.mood, a.pinned, a.group_name, json.dumps(a.apps), aid,
+            "group_name = ?, apps = ?, provider_id = ?, model = ?, label = ? WHERE id = ?",
+            a.name, a.instructions, a.head, a.body, a.hue % 360, a.mood, a.pinned, a.group_name, json.dumps(a.apps),
+            *agent_model(a), a.label, aid,
         )
         return agent_out(one("SELECT * FROM agents WHERE id = ?", aid))
 
@@ -263,22 +327,63 @@ def create_app(token: str) -> FastAPI:
         return agent_out(one("SELECT * FROM agents WHERE id = ?", aid))
 
     @api.delete("/agents/{aid}")
-    def delete_agent(aid: str) -> None:
+    async def delete_agent(aid: str) -> None:
+        chats = rows("SELECT id FROM conversations WHERE agent_id = ?", aid)
         run("DELETE FROM agents WHERE id = ?", aid)
+        for c in chats:
+            await runs.stop(c["id"])
 
     # Conversations
 
+    def conversation_out(row: dict) -> dict:
+        return {**row, "agent_ids": json.loads(row["agent_ids"]), "activity": runs.state(row["id"])}
+
+    def conversation(cid: str) -> dict:
+        return conversation_out(one(f"SELECT c.*, {AGENT_IDS} FROM conversations c WHERE id = ?", cid))
+
+    def set_members(db: Connection, cid: str, agent_ids: list[str]) -> None:
+        if not 2 <= len(agent_ids) <= 6 or len(set(agent_ids)) < len(agent_ids):
+            raise HTTPException(400, "Choose 2 to 6 different agents")
+        names = set()
+        for aid in agent_ids:
+            agent = db.execute("SELECT name FROM agents WHERE id = ?", (aid,)).fetchone()
+            if not agent:
+                raise HTTPException(400, "One of these agents no longer exists")
+            if agent["name"].casefold() in names:
+                raise HTTPException(400, f"Two of these agents are called {agent['name']}. Rename one first.")
+            names.add(agent["name"].casefold())
+        db.execute("DELETE FROM conversation_agents WHERE conversation_id = ?", (cid,))
+        db.executemany(
+            "INSERT INTO conversation_agents (conversation_id, agent_id, position) VALUES (?, ?, ?)",
+            [(cid, aid, i) for i, aid in enumerate(agent_ids)],
+        )
+
     @api.get("/conversations")
     def list_conversations() -> list[dict]:
-        return rows(f"SELECT c.*, {UNREAD} AS unread FROM conversations c ORDER BY pinned DESC, updated_at DESC")
+        return [conversation_out(r) for r in rows(
+            f"SELECT c.*, {UNREAD} AS unread, {AGENT_IDS} FROM conversations c ORDER BY pinned DESC, updated_at DESC"
+        )]
 
     @api.post("/conversations")
     def add_conversation(c: ConversationIn) -> dict:
+        cid = str(uuid4())
+        if c.agent_ids is not None:
+            with connect() as db:
+                db.execute("INSERT INTO conversations (id, title) VALUES (?, ?)", (cid, c.title))
+                set_members(db, cid, c.agent_ids)
+            return conversation(cid)
         if c.agent_id:
             one("SELECT id FROM agents WHERE id = ?", c.agent_id)
-        cid = str(uuid4())
         run("INSERT INTO conversations (id, agent_id) VALUES (?, ?)", cid, c.agent_id)
-        return one("SELECT * FROM conversations WHERE id = ?", cid)
+        return conversation(cid)
+
+    @api.put("/conversations/{cid}/agents")
+    def update_members(cid: str, m: MembersIn) -> dict:
+        if not conversation(cid)["agent_ids"]:
+            raise HTTPException(400, "This chat isn't a group")
+        with connect() as db:
+            set_members(db, cid, m.agent_ids)
+        return conversation(cid)
 
     @api.patch("/conversations/{cid}")
     def update_conversation(cid: str, c: ConversationPatch) -> dict:
@@ -287,20 +392,25 @@ def create_app(token: str) -> FastAPI:
             "hidden = COALESCE(?, hidden) WHERE id = ?",
             c.title, c.pinned, c.hidden, cid,
         )
-        return one("SELECT * FROM conversations WHERE id = ?", cid)
+        return conversation(cid)
 
     @api.post("/conversations/{cid}/read")
     def mark_read(cid: str) -> None:
         run(f"UPDATE conversations SET read_at = {NOW} WHERE id = ?", cid)
 
     @api.delete("/conversations/{cid}")
-    def delete_conversation(cid: str) -> None:
+    async def delete_conversation(cid: str) -> None:
         run("DELETE FROM conversations WHERE id = ?", cid)
+        await runs.stop(cid)  # after deleting, so a turn waiting for this one can't start
+        runs.failed.pop(cid, None)
 
     @api.delete("/conversations")
-    def delete_all_conversations() -> None:
+    async def delete_all_conversations() -> None:
         with connect() as db:
             db.execute("DELETE FROM conversations")
+        for cid in list(runs.live):
+            await runs.stop(cid)
+        runs.failed.clear()
 
     @api.get("/conversations/{cid}/messages")
     def list_messages(cid: str) -> list[dict]:
@@ -330,17 +440,22 @@ def create_app(token: str) -> FastAPI:
         )
 
     @api.post("/conversations/{cid}/chat")
-    def send(cid: str, body: ChatIn) -> StreamingResponse:
+    async def send(cid: str, body: ChatIn) -> StreamingResponse:
         try:
-            turn = chat.prepare(cid, body.provider_id, body.model, body.content, body.from_id)
-        except chat.TurnError as e:
+            return stream(await runs.stream(cid, body.provider_id, body.model, body.content, body.from_id, body.seen))
+        except TurnError as e:
             raise HTTPException(400, str(e)) from e
 
-        async def lines():
-            async for event in chat.run(turn, apps):
-                yield json.dumps(event) + "\n"
+    @api.get("/conversations/{cid}/watch")
+    async def watch(cid: str) -> StreamingResponse:
+        if not runs.state(cid) and cid not in runs.failed:
+            raise HTTPException(404, "This chat has no reply in progress")
+        return stream(runs.watch(cid))
 
-        return StreamingResponse(lines(), media_type="application/x-ndjson")
+    @api.post("/conversations/{cid}/stop")
+    async def stop(cid: str) -> None:
+        one("SELECT id FROM conversations WHERE id = ?", cid)
+        await runs.stop(cid)
 
     # Apps: MCP servers that agents can use
 
@@ -430,9 +545,13 @@ def create_app(token: str) -> FastAPI:
     @api.patch("/settings")
     def set_settings(s: Settings) -> None:
         with connect() as db:
-            for key, value in s.model_dump(exclude_none=True).items():
+            for key, value in s.model_dump(exclude_unset=True).items():
+                if value is None and key != "primary_agent_id":  # the only setting that can be cleared
+                    continue
                 db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, json.dumps(value)))
 
+    for module in (memory, review, routines, skills):
+        api.include_router(module.router)
     app.include_router(api)
 
     if DIST.exists():

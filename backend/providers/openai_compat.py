@@ -18,7 +18,11 @@ def _wire(m: Message) -> dict:
     if m.role == "tool":
         return {"role": "tool", "tool_call_id": m.call_id, "content": m.content}
     if m.calls:
-        calls = [{"id": c.id, "type": "function", "function": {"name": c.name, "arguments": json.dumps(c.args)}} for c in m.calls]
+        calls = [
+            {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": json.dumps(c.args)},
+             **({"extra_content": c.extra} if c.extra else {})}
+            for c in m.calls
+        ]
         return {"role": "assistant", "content": m.content or None, "tool_calls": calls}
     return {"role": m.role, "content": m.content}
 
@@ -105,6 +109,7 @@ class OpenAICompatible:
 
     async def _parse(self, res: httpx.Response) -> AsyncIterator[str | Usage | ToolCall]:
         usage: Usage | None = None
+        finish: str | None = None
         calls: dict[int, dict] = {}  # tool calls arrive in pieces: an id and name, then the arguments in fragments
         async for line in res.aiter_lines():
             if not line.startswith("data:"):
@@ -122,12 +127,14 @@ class OpenAICompatible:
                 raise self._error(200, data.encode())
             for choice in chunk.get("choices") or []:
                 delta = choice.get("delta") or {}
+                finish = choice.get("finish_reason") or finish
                 for piece in delta.get("tool_calls") or []:
-                    call = calls.setdefault(piece.get("index", len(calls)), {"id": "", "name": "", "args": ""})
+                    call = calls.setdefault(piece.get("index", len(calls)), {"id": "", "name": "", "args": "", "extra": None})
                     fn = piece.get("function") or {}
                     call["id"] = call["id"] or piece.get("id") or ""
                     call["name"] = call["name"] or fn.get("name") or ""
                     call["args"] += fn.get("arguments") or ""
+                    call["extra"] = call["extra"] or piece.get("extra_content")
                 text = delta.get("content")
                 if isinstance(text, list):  # Mistral's reasoning models send typed parts
                     text = "".join(p.get("text", "") for p in text if p.get("type") == "text")
@@ -137,9 +144,18 @@ class OpenAICompatible:
                 usage = Usage(u.get("prompt_tokens") or 0, u.get("completion_tokens") or 0)
         if usage:
             yield usage
+        # Checked before the tool calls: one that was cut off may have lost some of its arguments.
+        if not finish:  # an overloaded server can end the stream early without an error
+            raise ProviderError(f"{self.name}: the reply was cut off. Try again.")
+        if finish == "length":
+            raise ProviderError(f"{self.name}: the reply hit the model's length limit")
+        if finish == "content_filter":
+            raise ProviderError(f"{self.name}: the reply was blocked by the provider's content filter")
         for call in calls.values():
             try:
                 args = json.loads(call["args"] or "{}")
             except ValueError:
                 args = {}  # the tool will report the missing arguments, and the model can try again
-            yield ToolCall(call["id"] or f"call_{uuid.uuid4().hex[:12]}", call["name"], args if isinstance(args, dict) else {})
+            yield ToolCall(
+                call["id"] or f"call_{uuid.uuid4().hex[:12]}", call["name"], args if isinstance(args, dict) else {}, call["extra"]
+            )

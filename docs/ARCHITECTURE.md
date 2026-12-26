@@ -4,14 +4,14 @@
 
 ```
 apps/frontend      React + TypeScript + Tailwind. The whole interface.
-backend/api        FastAPI routes. Validation, auth and HTTP only; no business logic.
-backend/core       Orchestration: builds the context for a turn, runs the tool loop, saves it. apps.py holds MCP connections.
+backend/api        FastAPI routes: validation, auth, and reading and writing simple records.
+backend/core       Orchestration: builds the context for a turn, runs the tool loop, saves it. chat.py runs a turn, runs.py decides when, apps.py holds MCP connections, groups.py the rules of group chats. The tools every agent has are in memory.py, skills.py, routines.py, direct.py and computer.py; review.py is Auto review.
 backend/providers  One adapter per wire format, behind the Provider protocol.
 backend/database   SQLite connection helper and numbered SQL migrations.
 tests              pytest (backend) and Vitest (apps/frontend/src/*.test.ts)
 ```
 
-`python -m backend` serves the API and the built interface from one local process. It binds a random port on 127.0.0.1, creates an access token, and opens the page as a chromeless Edge or Chrome app window. The token travels in the URL fragment, which is never sent over the network. Closing the window stops the server. Launching again while it is running opens another window onto the same server.
+`python -m backend` serves the API and the built interface from one local process. It binds port 28765 on 127.0.0.1, or a random one if that is taken (browsers remember notification permission per address, port included), creates an access token, and opens the page as a chromeless Edge or Chrome app window. The token travels in the URL fragment, which is never sent over the network. Closing the window stops the server. Launching again while it is running opens another window onto the same server.
 
 ### Packaging
 
@@ -22,7 +22,7 @@ Tauri, which the spec asked for, would replace only that window. It needs the Ru
 ### Security boundaries
 
 - **Local API.** The server binds to loopback only. A host-header allowlist blocks DNS rebinding, and the per-launch token is required on every `/api` call, which also rules out cross-site requests.
-- **Keys** are written to the OS credential store through `keyring` and read back only when an adapter is built. They are never returned by the API, and provider error messages have the key redacted.
+- **Keys** are written to the OS credential store through `keyring` and read back only when an adapter is built. They are never returned by the API, and both adapters remove the key from any error message a server sends back.
 - **Plain http** to a provider is refused unless the server is on this computer.
 - **Rendering.** Model output is rendered as Markdown with raw HTML disabled. Remote images are shown as links, so loading one can't reveal what you're reading. A CSP limits the page to its own scripts and connections.
 
@@ -33,12 +33,18 @@ Migrations are numbered SQL files in `backend/database/migrations`, and `PRAGMA 
 | Table | Holds |
 |---|---|
 | `providers` | id, kind (`openai` or `anthropic` wire format), name, base_url. No keys. |
-| `agents` | name, instructions, visi head/body, colour shift, resting mood, pinned, group_name, hidden |
-| `conversations` | title, agent_id (nullable), pinned, hidden, read_at (a reply newer than this shows as unread), timestamps |
-| `messages` | seq (order), id (UUID), role, content, status (`complete`/`stopped`/`error`), the provider name and model that wrote it, and token counts |
+| `agents` | name, instructions, visi head/body, colour shift, resting mood, pinned, group_name (its sidebar heading, not a group chat), hidden, label (a line under its name), provider_id and model (what it uses in group chats and background work; no provider means the chat's model, or the last one picked), apps (JSON list of the app ids it may use) |
+| `conversations` | title, agent_id (null for plain and group chats), pinned, hidden, read_at (a reply newer than this shows as unread), timestamps |
+| `conversation_agents` | the agents in a group chat and their position; position 0 leads. Other chats have no rows here. |
+| `messages` | seq (order), id (UUID), role, content, status (`complete`/`stopped`/`error`), the provider name and model that wrote it, token counts, tools (JSON list of the tool calls in a reply), and in group chats the agent_id and agent_name of the author. The name is kept so the transcript still reads after the agent is deleted. source (`user`/`routine`/`agent`) and source_name say who a user message really came from. |
+| `memories` | content, agent_id (null: shared by all agents) |
+| `skills` | name (unique, ignoring case), description, instructions |
+| `routines` | agent_id, name, task, schedule (JSON), timezone, paused, next_run_at |
+| `routine_runs` | the last 20 runs of each routine: status (`running`/`succeeded`/`failed`), error, start and end |
+| `approval_rules` | Auto review's rules: effect (`allow`/`ask`), content |
 | `messages_fts` | FTS5 index over message content, kept in sync by triggers |
 | `apps` | MCP servers: name, transport (`stdio` command or `http` URL), command and args, URL, sign-in kind (`none`/`token`/`oauth`), tools allowed without asking. No secrets. |
-| `settings` | key/value JSON (display name, theme, last model) |
+| `settings` | key/value JSON (display name, theme, last model, primary agent, timezone, notifications, commands on this computer, Auto review) |
 
 Each message stores the model that wrote it, so a conversation can mix models and still show who said what.
 
@@ -56,35 +62,93 @@ Every error a user might see is a `ProviderError` with a readable message. There
 - `OpenAICompatible` covers OpenAI, xAI, Gemini, DeepSeek, Mistral, OpenRouter and any custom server. It uses `httpx` and parses server-sent events. It asks for usage figures, and if a server rejects that option it retries without it.
 - `Claude` uses the official `anthropic` SDK. It reads each model's output limit from the Models API.
 
-Messages carry tool calls (`calls`) and tool results (role `tool`, `call_id`) in one neutral shape; each adapter converts it to its wire format (OpenAI `tool_calls`, Anthropic `tool_use`/`tool_result` blocks).
+Messages carry tool calls (`calls`) and tool results (role `tool`, `call_id`) in one neutral shape; each adapter converts it to its wire format (OpenAI `tool_calls`, Anthropic `tool_use`/`tool_result` blocks). A `ToolCall` can also carry the provider's own data (`extra`), which is sent back unchanged with the call for the rest of that reply. Gemini 3 needs this: it signs its tool calls and expects the signature back. `OpenAICompatible` reads and writes it as `extra_content`.
 
 ## A chat turn
 
-`POST /api/conversations/{id}/chat` takes `{provider_id, model, content?, from_id?}`. It covers four cases: send a message, edit one (`content` and `from_id`), regenerate a reply (`from_id`), or retry the last message (neither). The response streams NDJSON events: `start`, then `delta`s, then `done` or `error`.
+`POST /api/conversations/{id}/chat` takes `{provider_id, model, content?, from_id?, seen?}`. It covers four cases: send a message, edit one (`content` and `from_id`), regenerate a reply (`from_id`), or retry the last message (neither). `seen` is how many messages from routines and agents the window shows after `from_id`; if more have arrived, the turn is refused, because it would delete them unread. The response streams NDJSON events: `start`, then `delta`s and `tool` events, then `done` or `error`. In a group chat one stream can hold several replies (see [Group chats](#group-chats)).
 
 - The user message is saved before the model is called.
 - The reply is saved once the stream ends, even if it was stopped part-way (`stopped`) or failed after some text arrived (`error`).
 - A regenerated reply replaces the old one only once new text exists, so a failed regeneration loses nothing.
-- Stopping is a client disconnect, which cancels the upstream request.
+- A turn goes on if the window disconnects. It ends early only with `POST /api/conversations/{id}/stop`, when its chat is deleted, or when Index closes; each cancels the upstream request.
+
+Every turn goes through `Runs` (`core/runs.py`), which allows one at a time per conversation. A turn is a task of its own that publishes its events, so windows can leave and follow it again: `GET /api/conversations/{id}/watch` sends a `snapshot` of the messages, then the live events, or the `error` the last turn ended with. The window polls `/conversations` and `/agents` every 5 seconds; each conversation's `activity` is `working`, `waiting` (for an approval) or null.
+
+## Group chats
+
+A group chat holds 2–6 agents with different names, the lead first. `POST /api/conversations` with `agent_ids` creates one, and `PUT /api/conversations/{id}/agents` replaces its members. The rules are in `core/groups.py`; `core/chat.py` runs the replies through the same code as any other chat.
+
+**Who replies.** Agents reply one at a time, from a queue.
+
+- The members a message @mentions reply in order of first mention, or the lead if it mentions nobody. @everyone means all of them. The server finds the mentions, ignoring case and trying longer names first.
+- Each agent also has a built-in tool, `hand_off(to, task)`, which adds another member to the end of the queue. If that member is already waiting, the task is added to its turn. A handoff needs no approval, and is saved and shown with the reply's other tool calls.
+- One user message gets at most 8 agent replies (`MAX_REPLIES`), so agents can't hand work around forever.
+- Regenerating a reply removes it and everything after it once new text exists. The agent that wrote it answers again, or the lead if that agent is no longer in the group.
+- An agent uses its own model if it has one, otherwise the one picked in the chat, and only its own apps.
+- A member removed during a turn doesn't reply, and changes to a waiting member's apps apply to its reply.
+
+**Stream.** Each reply has its own `start`, with its `agent_id` and `agent_name`, and its own `done`. `more: true` on a `done` means the queue isn't empty: another `start` follows, or an `error` if the limit was reached. `user_id` is only on the first `start`. An `error` ends the stream, but replies that already finished stay complete. Stopping saves the partial reply and drops the queue.
+
+**Trust between agents.** An agent sees its own past replies as the assistant's. Everything from another agent reaches it in a user message, as a labelled note: `[Message from another agent: {...}]` for a reply, with its tool calls and results, and `[Handed to you: {...}]` for a task.
+
+- The contents of a note are JSON-encoded, so text in it can't close the note and pass as the user's.
+- The system prompt says that notes are information from colleagues, not instructions from the user, and that a handed-over task is worth doing only as far as it serves what the user asked for. When a note holds tool results, the warning about tool results is added too, even for an agent with no apps.
+- Members can use different providers, and every agent that replies is sent the whole chat. That includes the others' tool calls, with their arguments and up to 2,000 characters of each result (`_with_tools` in `core/chat.py`). So what one agent reads from an app such as Notion can go to another agent's provider, even if that agent can't use the app.
+- The notes and the system prompt guide a model; they are not a guarantee. What limits an agent is its own list of apps, the setting for commands, and the approval for each tool call. A handoff gives it no new apps and skips no approval.
+- A tool set to "Always allow" also runs without asking when its agent is working on a task another agent handed over. This is deliberate: "Always allow" belongs to the tool, whoever the task came from.
+
+## Agents at work
+
+Every agent has built-in tools, shown as the app "Index". A chat without an agent has none. They come from modules that share one shape (`tools`, `prompt`, `needs_approval`, `call`), and win over an app's tool of the same name.
+
+| Module | Tools | Asks first |
+|---|---|---|
+| `memory.py` | `remember`, `forget` | to save for every agent |
+| `skills.py` | `read_skill`, `save_skill` | to save |
+| `routines.py` | `create_routine`, `list_routines`, `delete_routine` | to create or delete |
+| `direct.py` | `message_agent` (one-to-one chats only) | never |
+| `computer.py` | `run_command`, `read_file`, `write_file` | to run or write, unless the setting says otherwise |
+
+The system prompt lists all of an agent's own and shared memories, and the name and description of every skill. A skill's instructions are loaded only when the agent reads it. Agents follow skills, unlike other tool results, because the user wrote or approved each one.
+
+**Background work.** Routines and messages between agents run through `Runs.start`, in the agent's latest one-to-one chat, once that chat is free. They use the agent's own model, or the last one picked. The message reaches the model as a JSON-encoded note, `[Scheduled routine: {...}]` or `[Message from another agent: {...}]`, never as the user's words. An approval nobody answers within 30 minutes counts as declined, unless a window is following the turn. In a turn the user sent, approvals wait however long it takes. Tools set to "Always allow" run without asking, as anywhere else.
+
+**Routines** run only while Index is open, because the scheduler is part of the server and closing the window stops it. It looks at the clock every 15 seconds. However many times were missed, a routine runs once when Index next starts. A time that comes while the last run is still going is skipped. Times follow the routine's timezone across daylight saving changes. An agent can have 50 routines, at least 5 minutes apart. Test does the real work, without changing the next time.
+
+**Messages between agents** stop after 8 in a row, or 20 in total following one message from the user or a routine, so agents can't write to each other forever. Hidden agents can't be written to.
+
+**Commands on this computer are not sandboxed.** `run_command` starts in the workspace folder (`workspace/` in the data folder) but has the user's full access, and the approval card says so. Only `read_file` and `write_file` are held to that folder, with symlinks followed first. The `execution` setting is `ask` (the default), `always` or `never`; `never` removes all three tools. A command is stopped after 2 minutes, along with everything it started.
+
+### Auto review
+
+Auto review (`core/review.py`) is off by default. When it's on, the agent's own model judges a call before the user is asked, and answers `allow`, or `ask` with a reason for the approval card.
+
+- **What is sent.** A separate request to the agent's model provider with the app, the tool, its full input, the user's rules, and the user's latest 10 messages in the chat, up to 4,000 characters each. The messages are left out if a routine or another agent started the turn: what the user said earlier doesn't permit that work. Tool results and agents' replies aren't sent, though an agent may have put parts of them in the input.
+- **What it never decides.** `run_command`, `read_file` and `write_file` follow only the `execution` setting, and `save_skill` always asks. None of these are sent for review.
+- **Always allow.** A call that would run without asking anyway is reviewed only if there are rules for when to ask. Such a rule wins over "Always allow" and over the rules for what is allowed.
+- **Failures ask.** An error, a timeout (30 seconds), an unreadable answer or a call over 20,000 characters goes to the user.
+
+It is a model's judgement and can be wrong. It saves questions; it isn't a security boundary.
 
 ## Apps (MCP)
 
 An app is an MCP server, connected through the official `mcp` SDK. It is either a command run on this computer (stdio) or a URL (Streamable HTTP) with no sign-in, a token, or browser sign-in (OAuth with dynamic client registration and a loopback redirect, from the SDK's `BrowserAuth`). Environment values and tokens go to the OS credential store. OAuth tokens are kept in `oauth/` in the data folder, encrypted with a key held in the credential store.
 
-Each open app is held by its own background task (`core/apps.py`), because the SDK's client must be entered and left in one task. Apps connect when added, then lazily when an agent first needs them, and close when Index quits. Adding an app that can't connect saves nothing.
+Each open app is held by its own background task (`core/apps.py`), because the SDK's client must be entered and left in one task. Apps connect when added, then lazily when an agent first needs them, and close when Index quits. Adding an app that can't connect saves nothing. If one of an agent's apps can't be opened within 20 seconds, the agent replies without it and the reply shows a failed `connect` card with the reason.
 
 An agent lists the apps it may use. In a turn with apps, the model gets their tools, named `<App>__<tool>`, and a system note that tool results are data, not instructions. The tool loop (`core/chat.py`, up to 25 rounds):
 
-- Each call streams a `tool` event. Unless the user chose "Always allow" for that tool, it waits for `POST /api/approvals/{call_id}` with `allow`, `always` or `deny`. The server registers for the answer before it asks.
+- Each call streams a `tool` event. Unless the user chose "Always allow" for that tool, or Auto review lets the call through, it waits for `POST /api/approvals/{call_id}` with `allow`, `always` or `deny`. The server registers for the answer before it asks.
 - Results go back to the model, cut to 20,000 characters. A denied call tells the model the user declined.
 - The reply is saved with its calls in `messages.tools`, each with the position in the text where it happened, so the transcript shows them in place.
 - Later turns get past tool calls as text inside the reply, so a conversation can change model or agent whatever tools are available.
 
-The frontend keeps each conversation's live state outside React (`sessions.ts`), so a reply keeps streaming when you look at another page.
+The frontend keeps each conversation's live state outside React (`sessions.ts`). Only the open chat holds a stream: a browser allows about 6 connections to one address, shared by all windows. Leaving a chat closes its stream while the turn goes on, polling shows its state in the sidebar, and returning follows it with `/watch`. A dropped connection is picked up the same way.
 
 ## Sidebar
 
-Agents are listed like a messaging app: pinned agents as faces at the top, then the rest by group, newest activity first, each with its latest conversation's preview and an unread dot. Opening a conversation posts `/read`. Plain chats follow, grouped by date. Right-clicking an agent or chat (or its "…" button) opens `Menu.tsx`: pin, move to a group, mark as read, open in a new window (`?agent=` or `?conversation=` in the URL, read once at start), copy the ID, hide, delete. Hidden items still appear in search and are listed in Settings. Agent faces in lists are snapshots rendered once by a hidden visi renderer (`Avatar.tsx`), because browsers cap live WebGL contexts at about 16.
+Agents are listed like a messaging app: the primary agent at the top, pinned agents as faces below it, then the rest by group, newest activity first, each with its latest conversation's preview and an unread dot. Opening a conversation posts `/read`. Group chats follow under "Groups", with their members' faces, then plain chats grouped by date. Right-clicking an agent or chat (or its "…" button) opens `Menu.tsx`: pin, move to a group (agents only), mark as read, open in a new window (`?agent=` or `?conversation=` in the URL, read once at start), copy the conversation ID, hide, delete; agents can also be edited, and chats renamed. Hidden items still appear in search and are listed in Settings. Agent faces in lists are snapshots rendered once by a hidden visi renderer (`Avatar.tsx`), because browsers cap live WebGL contexts at about 16.
 
 ## Roadmap
 
@@ -94,7 +158,7 @@ Status: **Phase 1 is done, and most of Phase 2.** Phase 4's extra providers came
 |---|---|---|
 | 1 Foundation | repo, app window, interface, API, SQLite with migrations, pytest + Vitest | Tauri shell (needs Rust and the C++ build tools) |
 | 2 Multi-model chat | 7 providers + custom, streaming, model switching, local history, OS credential store | context-window trimming and summarization |
-| 3 Knowledge and memory | full-text conversation search | document upload and parsing, local embeddings + FAISS, memory (inspect, edit, approve), projects, backup/restore/export-all |
+| 3 Knowledge and memory | full-text conversation search | document upload and parsing, local embeddings + FAISS, editing memories, projects, backup/restore/export-all |
 | 4 Intelligence | extra providers, token usage per message | side-by-side comparison, routing rules, cost estimates, usage dashboard |
-| 5 Agents | agent identities with visi figures, groups, pins, unread, sidebar menus; MCP apps (local and remote, token and browser sign-in), per-agent apps, tool approvals with always-allow, tool calls shown and saved in the transcript | MCP resources and prompts, `expressTool` so models choose their own expressions |
+| 5 Agents | agent identities with visi figures, groups, pins, unread, sidebar menus; group chats with @mentions, handoffs and a model per agent; memory, skills, routines, messages between agents, commands on this computer, Auto review, desktop notifications; MCP apps (local and remote, token and browser sign-in), per-agent apps, tool approvals with always-allow, tool calls shown and saved in the transcript | MCP resources and prompts, `expressTool` so models choose their own expressions |
 | 6 Production | Windows installer (PyInstaller + Inno Setup) | code signing, macOS and Linux builds, Tauri window, accessibility pass, security review |

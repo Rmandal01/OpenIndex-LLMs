@@ -39,6 +39,7 @@ export function ModelPicker({ providers, models, value, onChange, onConnect }: {
     onChange({ provider_id, id: m.id, name: m.name })
     setOpen(false)
     setQuery('')
+    box.current?.querySelector('button')?.focus()
   }
   /** Arrow keys walk the list; the search box is the first stop. */
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -73,7 +74,8 @@ export function ModelPicker({ providers, models, value, onChange, onConnect }: {
             onKeyDown={(e) => {
               if (e.key !== 'Enter') return
               e.preventDefault()
-              box.current?.querySelector<HTMLElement>('button[data-stop]')?.click()
+              const stops = box.current!.querySelectorAll<HTMLElement>('button[data-stop]')
+              ;([...stops].find((b) => b.title) ?? stops[0])?.click() // a listed model, which has a title, before a typed ID
             }}
           />
           <div className="overflow-y-auto p-2">
@@ -88,17 +90,17 @@ export function ModelPicker({ providers, models, value, onChange, onConnect }: {
                     {p.name}
                     {!list && ' (loading)'}
                   </h3>
-                  {list?.error && <p className="px-2 py-1 text-muted">{list.error}</p>}
+                  {list?.error && <p className="break-words px-2 py-1 text-muted">{list.error}</p>}
                   {found.map((m) => (
                     <button key={m.id} type="button" data-stop title={m.id} onClick={() => pick(p.id, m)}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-line focus-visible:bg-line focus-visible:outline-none">
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left -outline-offset-2 hover:bg-line focus-visible:bg-line">
                       <span className="truncate">{m.name}</span>
                       {value?.id === m.id && value.provider_id === p.id && <Check size={14} className="flex-none" />}
                     </button>
                   ))}
                   {q && !exact && list && (
                     <button type="button" data-stop onClick={() => pick(p.id, { id: query.trim(), name: query.trim() })}
-                      className="w-full truncate rounded-lg px-2 py-1.5 text-left text-muted hover:bg-line focus-visible:bg-line focus-visible:outline-none">
+                      className="w-full truncate rounded-lg px-2 py-1.5 text-left text-muted -outline-offset-2 hover:bg-line focus-visible:bg-line">
                       Use model ID “{query.trim()}”
                     </button>
                   )}
