@@ -17,6 +17,43 @@ function StatusIcon({ status }: { status: ToolRun['status'] }) {
   return <Wrench size={14} />
 }
 
+/** A tool's input. Each text stands in a box of its own, so a line break in it can't look like another field. */
+function Value({ value }: { value: unknown }) {
+  if (typeof value === 'string') {
+    // Browsers don't show the last line break of a text, so it gets a second one.
+    return value
+      ? <pre className="min-w-0 whitespace-pre-wrap break-words rounded bg-raised px-1.5 [overflow-wrap:anywhere]">{reveal(value).replace(/\n$/, '\n\n')}</pre>
+      : <span className="font-sans italic text-muted">empty text</span>
+  }
+  const json = JSON.stringify(value)
+  // A short list, such as a row of a table, stays on one line if its texts need no escaping.
+  const row = Array.isArray(value) && value.every((v) => v === null || typeof v !== 'object') && !json.includes('\\')
+  if (value === null || typeof value !== 'object' || row || !Object.keys(value).length) return <span className="min-w-0 [overflow-wrap:anywhere]">{reveal(json)}</span>
+  return <Fields of={value} />
+}
+
+function Fields({ of }: { of: object }) {
+  return (
+    <dl className="flex w-full flex-col gap-1">
+      {Object.entries(of).map(([name, value]) => (
+        <div key={name} className="flex flex-wrap gap-x-2">
+          <dt className="text-muted [overflow-wrap:anywhere]">{Array.isArray(of) ? Number(name) + 1 : reveal(name).replace(/\n/g, '\\n')}</dt>
+          <dd className={`flex min-w-0 max-w-full ${value !== null && typeof value === 'object' ? 'w-full border-l border-line pl-3' : ''}`}><Value value={value} /></dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+/** Where a Google app's file opens. The address is ours, and only the id comes from the model. */
+const FILES: Record<string, { arg: string; path: string; kind: string }> = {
+  'Google Docs': { arg: 'documentId', path: 'document', kind: 'document' },
+  'Google Sheets': { arg: 'spreadsheetId', path: 'spreadsheets', kind: 'spreadsheet' },
+  'Google Slides': { arg: 'presentationId', path: 'presentation', kind: 'presentation' },
+}
+
+const MAX_WHY = 200
+
 /** A tool call, with Allow and Deny while it waits for the user. */
 export function ToolCard({ run }: { run: ToolRun }) {
   const [sent, setSent] = useState(false)
@@ -26,6 +63,9 @@ export function ToolCard({ run }: { run: ToolRun }) {
   const summary = useRef<HTMLElement>(null)
   const builtIn = run.app === 'Index'
   const alwaysAsks = !builtIn && run.can_always_allow === false
+  const file = FILES[run.app]
+  const fileId = file && run.args[file.arg]
+  const why = run.status === 'error' ? [...reveal(run.result)] : []
   const command = builtIn && run.tool === 'run_command' && typeof run.args.command === 'string' ? reveal(run.args.command) : null
 
   const decide = async (decision: 'allow' | 'always' | 'deny') => {
@@ -42,7 +82,7 @@ export function ToolCard({ run }: { run: ToolRun }) {
 
   return (
     <div className={`my-3 rounded-2xl border ${waiting ? 'border-muted' : 'border-line'} bg-raised text-sm`}>
-      <details open={waiting} className="group/tool">
+      <details open={waiting} className="group/tool peer">
         <summary ref={summary} className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5">
           <StatusIcon status={run.status} />
           <span><span className="text-muted">{run.app} ·</span> {run.tool}</span>
@@ -51,15 +91,21 @@ export function ToolCard({ run }: { run: ToolRun }) {
         </summary>
         <div className="border-t border-line px-4 py-3">
           <p className="mb-1 text-xs text-muted">{command === null ? 'Input' : 'Command'}</p>
-          <pre className={`${waiting && command !== null ? '' : 'max-h-60'} overflow-auto whitespace-pre-wrap break-words rounded-lg bg-bg p-2 text-xs`}>{command ?? JSON.stringify(run.args, null, 2)}</pre>
+          {command === null
+            ? <div className={`${waiting ? 'max-h-[40vh]' : 'max-h-60'} overflow-auto rounded-lg bg-bg p-2 font-mono text-xs`}><Value value={run.args} /></div>
+            : <pre className={`${waiting ? '' : 'max-h-60'} overflow-auto whitespace-pre-wrap break-words rounded-lg bg-bg p-2 text-xs`}>{command}</pre>}
+          {typeof fileId === 'string' && /^[\w-]+$/.test(fileId) && (
+            <a className="mt-2 inline-block text-xs underline" href={`https://docs.google.com/${file.path}/d/${fileId}/edit`} target="_blank" rel="noopener noreferrer">Open the {file.kind}</a>
+          )}
           {run.result && (
             <>
               <p className="mb-1 mt-3 text-xs text-muted">Result</p>
-              <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-bg p-2 text-xs">{run.result}</pre>
+              <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-bg p-2 text-xs">{reveal(run.result.replace(/\r\n/g, '\n'))}</pre>
             </>
           )}
         </div>
       </details>
+      {why.length > 0 && <p className="px-4 pb-3 text-muted [overflow-wrap:anywhere] peer-open:hidden">{why.slice(0, MAX_WHY).join('')}{why.length > MAX_WHY && '…'}</p>}
       {waiting && (
         <div role="group" aria-labelledby={`${id}-reason ${id}-warning ${id}-question`} className="flex flex-wrap items-center gap-2 border-t border-line px-4 py-3">
           {run.reason && <p id={`${id}-reason`} className="w-full min-w-0 break-words">Auto review: {run.reason}</p>}
