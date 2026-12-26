@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import re
 import uuid
 from collections.abc import AsyncIterator
@@ -145,7 +146,7 @@ class OpenAICompatible:
     async def _parse(self, res: httpx.Response) -> AsyncIterator[str | Usage | ToolCall]:
         usage: Usage | None = None
         finish: str | None = None
-        reasoning = ""
+        reasoning, done, length = "", False, 0
         keep_reasoning = urlsplit(self.base_url).hostname == "api.deepseek.com"
         calls: dict[int, dict] = {}  # tool calls arrive in pieces: an id and name, then the arguments in fragments
         async for line in res.aiter_lines():
@@ -153,6 +154,7 @@ class OpenAICompatible:
                 continue
             data = line[5:].strip()
             if data == "[DONE]":
+                done = True
                 break
             try:
                 chunk = json.loads(data)
@@ -178,6 +180,7 @@ class OpenAICompatible:
                 if isinstance(text, list):  # Mistral's reasoning models send typed parts
                     text = "".join(p.get("text", "") for p in text if p.get("type") == "text")
                 if text:
+                    length += len(text)
                     yield text
             if u := chunk.get("usage"):  # some servers send a running total with every chunk
                 usage = Usage(u.get("prompt_tokens") or 0, u.get("completion_tokens") or 0)
@@ -185,6 +188,9 @@ class OpenAICompatible:
             yield usage
         # Checked before the tool calls: one that was cut off may have lost some of its arguments.
         if not finish:  # an overloaded server can end the stream early without an error
+            logging.getLogger(__name__).warning(  # without any of the reply
+                "A stream ended without a finish reason: done %s, usage %s, %d characters, %d tool calls", done, usage is not None, length, len(calls),
+            )
             raise ProviderError(f"{self.name}: the reply was cut off. Try again.")
         if finish == "length":
             raise ProviderError(f"{self.name}: the reply hit the model's length limit")

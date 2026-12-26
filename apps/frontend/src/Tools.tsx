@@ -17,6 +17,9 @@ function StatusIcon({ status }: { status: ToolRun['status'] }) {
   return <Wrench size={14} />
 }
 
+/** Letters written from right to left, which also turn around the order of what stands next to them. */
+const RIGHT_TO_LEFT = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u
+
 /** A tool's input. Each text stands in a box of its own, so a line break in it can't look like another field. */
 function Value({ value }: { value: unknown }) {
   if (typeof value === 'string') {
@@ -26,8 +29,8 @@ function Value({ value }: { value: unknown }) {
       : <span className="font-sans italic text-muted">empty text</span>
   }
   const json = JSON.stringify(value)
-  // A short list, such as a row of a table, stays on one line if its texts need no escaping.
-  const row = Array.isArray(value) && value.every((v) => v === null || typeof v !== 'object') && !json.includes('\\')
+  // A short list, such as a row of a table, stays on one line if its texts need no escaping and keep their order.
+  const row = Array.isArray(value) && value.every((v) => v === null || typeof v !== 'object') && !json.includes('\\') && !RIGHT_TO_LEFT.test(json)
   if (value === null || typeof value !== 'object' || row || !Object.keys(value).length) return <span className="min-w-0 [overflow-wrap:anywhere]">{reveal(json)}</span>
   return <Fields of={value} />
 }
@@ -37,7 +40,7 @@ function Fields({ of }: { of: object }) {
     <dl className="flex w-full flex-col gap-1">
       {Object.entries(of).map(([name, value]) => (
         <div key={name} className="flex flex-wrap gap-x-2">
-          <dt className="text-muted [overflow-wrap:anywhere]">{Array.isArray(of) ? Number(name) + 1 : reveal(name).replace(/\n/g, '\\n')}</dt>
+          <dt className="text-muted [overflow-wrap:anywhere]">{Array.isArray(of) ? Number(name) + 1 : reveal(name).replace(/\n/g, '\\n') || '""'}</dt>
           <dd className={`flex min-w-0 max-w-full ${value !== null && typeof value === 'object' ? 'w-full border-l border-line pl-3' : ''}`}><Value value={value} /></dd>
         </div>
       ))}
@@ -85,7 +88,7 @@ export function ToolCard({ run }: { run: ToolRun }) {
       <details open={waiting} className="group/tool peer">
         <summary ref={summary} className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5">
           <StatusIcon status={run.status} />
-          <span><span className="text-muted">{run.app} ·</span> {run.tool}</span>
+          <span><span className="text-muted">{run.app} ·</span> {reveal(run.tool)}</span>
           <span className="ml-auto text-xs text-muted">{LABEL[run.status]}</span>
           <ChevronRight size={14} className="text-muted transition-transform group-open/tool:rotate-90" />
         </summary>
@@ -108,12 +111,12 @@ export function ToolCard({ run }: { run: ToolRun }) {
       {why.length > 0 && <p className="px-4 pb-3 text-muted [overflow-wrap:anywhere] peer-open:hidden">{why.slice(0, MAX_WHY).join('')}{why.length > MAX_WHY && '…'}</p>}
       {waiting && (
         <div role="group" aria-labelledby={`${id}-reason ${id}-warning ${id}-question`} className="flex flex-wrap items-center gap-2 border-t border-line px-4 py-3">
-          {run.reason && <p id={`${id}-reason`} className="w-full min-w-0 break-words">Auto review: {run.reason}</p>}
+          {run.reason && <p id={`${id}-reason`} className="w-full min-w-0 break-words">Auto review: {reveal(run.reason)}</p>}
           {command !== null && <p id={`${id}-warning`} className="w-full">This runs with your access to the whole computer, not only the workspace folder. It can read, change or delete anything you can.</p>}
           {alwaysAsks && <p className="w-full text-muted">Changes in Google apps always ask.</p>}
           <span id={`${id}-question`} className="mr-auto text-muted">{command === null ? 'Run this tool?' : 'Run this command?'}</span>
           <button className="btn !h-8 !px-3 text-xs" disabled={sent} onClick={() => decide('deny')}>Deny</button>
-          {!builtIn && !alwaysAsks && <button className="btn !h-8 !px-3 text-xs" disabled={sent} title={`Run ${run.tool} without asking from now on`} onClick={() => decide('always')}>Always allow</button>}
+          {!builtIn && !alwaysAsks && <button className="btn !h-8 !px-3 text-xs" disabled={sent} title={`Run ${reveal(run.tool)} without asking from now on`} onClick={() => decide('always')}>Always allow</button>}
           <button className="btn btn-primary !h-8 !px-3 text-xs" disabled={sent} onClick={() => decide('allow')}>Allow once</button>
           {error && <p role="alert" className="w-full text-red-400 [[data-theme=light]_&]:text-red-700">{error}</p>}
         </div>

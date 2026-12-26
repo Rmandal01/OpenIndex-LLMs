@@ -1,5 +1,6 @@
 """An app that needs a sign-in: an MCP server and its authorization server in one, on a loopback port."""
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -11,7 +12,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from mcp.server import MCPServer
 
 
@@ -26,6 +27,8 @@ class FakeApp:
         self.google = google  # acts like one of Google's servers, for a client that was made by hand
         self.signs_in = shares or self  # the app whose sign-in server this one uses too
         self.metadata_for_call: dict | None = None  # what the odd address in Google's 401 leads to, if anything
+        self.loses_answer: str | None = None  # how a call ends that was carried out: "500", "cut", "nonsense" or "slow"
+        self.carried_out = 0
         self.refuses_call: tuple[int, dict] | None = None  # its answer to a call with a good token
         self.token_forms: list[dict] = []
         self.on_revoke = lambda: None
@@ -61,6 +64,7 @@ class FakeApp:
         @mcp.tool()
         def lamps() -> str:
             """How many lamps there are."""
+            self.carried_out += 1
             return "37 lamps"
 
         inner = mcp.streamable_http_app()
@@ -88,6 +92,13 @@ class FakeApp:
 
         @app.middleware("http")
         async def check(request: Request, call_next):
+            if self.loses_answer and request.url.path == "/mcp" and b'"tools/call"' in await request.body():
+                await anext((await call_next(request)).body_iterator, None)
+                if self.loses_answer == "slow":
+                    await asyncio.sleep(2)
+                if self.loses_answer == "cut":
+                    return Response("{", 200, {"Content-Length": "100", "Content-Type": "application/json"})
+                return Response("Oops", 200 if self.loses_answer == "nonsense" else 500, media_type="application/json")
             if self.google and request.url.path == "/mcp":
                 return await google(request, call_next)
             where = f'Bearer resource_metadata="{self.origin}/.well-known/oauth-protected-resource/mcp"'

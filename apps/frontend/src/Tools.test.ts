@@ -65,3 +65,21 @@ test('a failed call says why without a click, briefly', () => {
   expect(why(card({ status: 'error', result: 'x'.repeat(500) }))).toContain(`>${'x'.repeat(200)}…<`)
   for (const status of ['done', 'denied', 'stopped'] as const) expect(why(card({ status, result: 'Fine' }))).not.toContain('Fine')
 })
+
+test("hidden characters show in Auto review's reason and the tool's name too", () => {
+  const html = card({ reason: 'Sends\u202e it.', tool: 'read\u200b_mail' })
+  expect(html).toContain('Auto review: Sends\\u{202e} it.')
+  expect(html.match(/read\\u\{200b\}_mail/g)).toHaveLength(2) // in the title line and on Always allow
+  expect(html).not.toMatch(/[\u202e\u200b]/)
+})
+
+test("letters written from right to left can't change the order of a list", () => {
+  for (const letter of ['\u05d0', '\u0627', '\ufb1d', '\u{1e900}']) {
+    const html = card({ args: { values: [letter, '100', '5'] } })
+    for (const text of [letter, '100', '5']) expect(html).toMatch(new RegExp(`<pre[^>]*>${text}</pre>`, 'u'))
+  }
+})
+
+test('a field without a name is not left unmarked', () => {
+  expect(card({ args: { '': 'x' } })).toMatch(/<dt[^>]*>&quot;&quot;<\/dt>/)
+})

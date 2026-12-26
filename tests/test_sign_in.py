@@ -7,6 +7,7 @@ import httpx
 import pytest
 from fake_oauth import FakeApp
 from fastapi.testclient import TestClient
+from mcp_types import ToolAnnotations
 
 from backend.api.app import Hosted, create_app
 from backend.core import apps as apps_module
@@ -307,3 +308,30 @@ def test_a_local_index_still_signs_in_through_its_own_browser(client, lamp, monk
         assert client.post(f"/api/apps/{res.json()['id']}/connect", json={}).json()["state"] == "connected" and len(opened) == 1
         client.delete(f"/api/apps/{res.json()['id']}")
         assert lamp.revoked
+
+
+CHECK = ". The change may have been made, so check before you try again."
+
+
+@pytest.mark.parametrize("lost", ["500", "cut", "nonsense", "slow"])
+def test_a_change_whose_answer_is_lost_may_have_been_made(start, lamp, monkeypatch, lost):
+    client = start()
+    app = connected(client, lamp)["id"]
+    apps = client.app.state.scheduler.runs.apps
+    monkeypatch.setattr(apps_module, "CALL_TIMEOUT", 1 if lost == "slow" else 60)
+    lamp.loses_answer = lost
+    text, failed = call(client, app)
+    assert failed and text.endswith(CHECK) and lamp.carried_out == 1  # and it isn't sent again
+    lamp.loses_answer = None
+    assert call(client, app) == ("37 lamps", False)
+    apps.live[app].tools[0].annotations = ToolAnnotations(read_only_hint=True)
+    lamp.loses_answer = lost
+    text, failed = call(client, app)
+    assert failed and "may have been made" not in text
+
+
+def test_an_error_that_the_app_reports_stays_as_it_is(start, lamp):
+    client = start()
+    app = connected(client, lamp)["id"]
+    apps = client.app.state.scheduler.runs.apps
+    assert client.portal.call(apps.call, app, "gone", {}) == ("Unknown tool: gone", True)

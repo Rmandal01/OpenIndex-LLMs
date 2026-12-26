@@ -273,6 +273,13 @@ def test_a_wait_for_the_provider_can_be_stopped():
     assert asyncio.run(go()) and len(seen) == 1
 
 
+def test_the_log_says_how_an_unfinished_stream_ended_but_not_with_what(caplog):
+    end = 'data: {"choices": [{"delta": {"content": "secret"}}], "usage": {"prompt_tokens": 1}}\n\ndata: [DONE]\n\n'
+    with pytest.raises(ProviderError, match="cut off"):
+        collect(lambda _: httpx.Response(200, text=end))
+    assert "done True, usage True, 6 characters, 0 tool calls" in caplog.text and "secret" not in caplog.text
+
+
 def test_provider_errors_never_contain_the_key():
     with pytest.raises(ProviderError) as e:
         collect(lambda r: httpx.Response(401, json={"error": {"message": "Bad key sk-1"}}))

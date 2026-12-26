@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import keyring
 from keyring.errors import KeyringError
-from mcp import Client, ConnectionClosedError
+from mcp import Client, ConnectionClosedError, MCPError, RequestTimeoutError
 from mcp.client.oauth import (
     AuthContext,
     AuthorizationFailedError,
@@ -38,6 +38,7 @@ from mcp.client.oauth import (
     issuer_hash,
 )
 from mcp.client.stdio import StdioServerParameters
+from mcp_types import INTERNAL_ERROR, PARSE_ERROR
 
 from ..database.db import connect, data_dir
 from ..providers.base import Tool
@@ -256,6 +257,21 @@ class SignIn:
 
     def unfinished(self) -> bool:
         return self.state == "waiting" and (self.task is not None or time.monotonic() < self.ends)
+
+
+def _only_reads(c: Connection, tool: str) -> bool:
+    found = [t.annotations for t in c.tools if t.name == tool]
+    return bool(found) and all(a is not None and a.read_only_hint is True for a in found)
+
+
+def _no_answer(e: BaseException) -> bool:
+    """Whether a call failed without a word from the app on whether it did anything. The SDK also raises an "internal
+    error" if the answer is a bare HTTP error, and an app that reports one itself may have done a part."""
+    return isinstance(e, RequestTimeoutError) or isinstance(e, MCPError) and e.code in (INTERNAL_ERROR, PARSE_ERROR)
+
+
+def _may_have_happened(c: Connection, tool: str) -> str:
+    return "" if _only_reads(c, tool) else ". The change may have been made, so check before you try again."
 
 
 class Apps:
@@ -566,8 +582,7 @@ class Apps:
             url = row and row["url"]
         if url not in GOOGLE_SCOPES:
             return True
-        found = [t.annotations for t in c.tools if t.name == tool] if c and c.client else []
-        return bool(found) and all(a is not None and a.read_only_hint is True for a in found)
+        return bool(c and c.client) and _only_reads(c, tool)
 
     def allowed(self, app_id: str, tool: str) -> bool:
         c = self.live.get(app_id)
@@ -616,11 +631,11 @@ class Apps:
         except AppError as e:
             return str(e), True
         except TimeoutError:
-            return "The tool didn't finish within 5 minutes", True
+            return f"The tool didn't finish within 5 minutes{_may_have_happened(c, tool)}", True
         except ConnectionClosedError as e:
             if self.live.get(app_id) is c:  # it ended by itself, so the next call opens it again
                 await self.close(app_id)
-            return f"The tool failed: {_reason(e)}", True
+            return f"The tool failed: {_reason(e)}{_may_have_happened(c, tool)}", True
         except Exception as e:  # noqa: BLE001 - a failed tool is reported to the model, not raised
             needed = _innermost(e)
             if c.row["url"] in GOOGLE_SCOPES and isinstance(needed, AuthorizationRequiredError) and needed.reason == "insufficient_scope":
@@ -634,5 +649,5 @@ class Apps:
                     c.error = message
                     c.stop.set()
                 return message, True
-            return f"The tool failed: {_explain(c.row, e)}", True
+            return f"The tool failed: {_explain(c.row, e)}{_may_have_happened(c, tool) if _no_answer(needed) else ''}", True
         return _text(result), bool(result.is_error)

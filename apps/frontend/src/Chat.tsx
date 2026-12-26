@@ -5,7 +5,7 @@ import { api, type Agent, type Conversation, type Message, type ModelChoice, typ
 import { Avatar } from './Avatar'
 import { Details } from './Details'
 import { Figure, INDEX, type Activity } from './Figure'
-import { download, toMarkdown } from './format'
+import { download, reveal, toMarkdown } from './format'
 import { ModelPicker, type ModelLists } from './ModelPicker'
 import { load, stop, tookBack, useSession, watch } from './sessions'
 import { ReplyBody } from './Tools'
@@ -150,7 +150,7 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
       {/* The card itself appears inside a long reply, so its question is also spoken from here. */}
       <p role="alert" className="sr-only">
         {approval?.connect ? `${approval.connect.agent} asks to connect ${approval.connect.name}. The buttons are just before the message box.`
-          : approval && `${approval.app}: ${approval.tool} needs your approval. The buttons are just before the message box.${approval.reason ? ` Auto review: ${approval.reason}` : ''}`}
+          : approval && `${approval.app}: ${reveal(approval.tool)} needs your approval. The buttons are just before the message box.${approval.reason ? ` Auto review: ${reveal(approval.reason)}` : ''}`}
       </p>
       <p role="status" className="sr-only">
         {replied && !busy && !error && (messages.at(-1)?.role === 'assistant' && messages.at(-1)?.status === 'complete' ? 'Reply finished' : 'Reply stopped')}
