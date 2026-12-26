@@ -75,29 +75,92 @@ export type ChatEvent =
   | { type: 'done'; input_tokens: number | null; output_tokens: number | null; more: boolean } // more: another agent replies next
   | { type: 'error'; message: string }
 
+/** Whether this page comes from the hosted version's gateway. That signs the user in with a cookie, so there is no token here. */
+export const hosted = typeof document !== 'undefined' && !!document.querySelector('meta[name="index-hosted"]')
+
 // The launcher passes the access token in the URL fragment, which browsers never send to a server.
-if (typeof location !== 'undefined' && location.hash.length > 1) {
+if (!hosted && typeof location !== 'undefined' && location.hash.length > 1) {
   sessionStorage.setItem('token', location.hash.slice(1))
   history.replaceState(null, '', location.pathname + location.search)
 }
 
-const GONE = 'Index has stopped running. Close this window and open it again.'
+export const GONE = hosted ? "Can't reach Index. Check your internet connection." : 'Index has stopped running. Open it again from your computer.'
+export const RESTARTED = 'Index was restarted. Open it again from your computer.'
 
-async function call(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+/**
+ * `restarted`: this page's token is no longer valid, and no newer one is stored. `back`: Index answers again after it didn't.
+ * `waiting`: a hosted Index is waking up, or null once nothing waits for it.
+ */
+export const connection = { restarted: () => {}, back: () => {}, waiting: (_message: string | null) => {} }
+let gone = false
+
+// A hosted Index sleeps when unused. Only what the user does wakes it, not the polling of a forgotten tab.
+const ACTIVE = 10_000 // longer than the time between two polls, so the next one wakes it
+const PATIENCE = 180_000
+let active = Date.now()
+let waiting = 0
+if (hosted) {
+  const act = () => { if (!document.hidden) active = Date.now() }
+  for (const event of ['pointerdown', 'keydown', 'focus']) window.addEventListener(event, act, true)
+  document.addEventListener('visibilitychange', act)
+}
+
+async function call(
+  method: string, path: string, body?: unknown, signal?: AbortSignal,
+  wake = method !== 'GET' || Date.now() - active < ACTIVE, giveUp = Date.now() + PATIENCE,
+): Promise<Response> {
   let res: Response
+  // Each tab has its own token. The shared one is for tabs opened without any, such as from a bookmark.
+  const token = hosted ? '' : sessionStorage.getItem('token') ?? localStorage.getItem('token') ?? ''
   try {
     res = await fetch(`/api${path}`, {
       method,
       signal,
-      headers: { 'X-Index-Token': sessionStorage.getItem('token') ?? '', 'Content-Type': 'application/json' },
+      cache: 'no-store', // without it, Firefox can lose the answer to a /watch sent right after the page loads
+      headers: { ...(hosted ? wake && { 'X-Index-Wake': '1' } : { 'X-Index-Token': token }), 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     })
   } catch (e) {
     if (signal?.aborted) throw e
+    gone = true
     throw new Error(GONE)
   }
-  if (res.ok) return res
+  if (gone) {
+    gone = false
+    setTimeout(() => connection.back()) // after this answer is handled
+  }
+  if (res.ok && hosted) return res
+  if (res.ok) {
+    // Shared only once it has worked, so a link with a wrong token can't lock out other tabs.
+    if (sessionStorage.getItem('token') !== token) sessionStorage.setItem('token', token)
+    if (localStorage.getItem('token') !== token) localStorage.setItem('token', token)
+    return res
+  }
   const detail = await res.json().then((d) => d.detail, () => null)
+  const pause = Number(res.headers.get('Retry-After'))
+  if (hosted && res.status === 503 && pause && wake && Date.now() < giveUp) { // it was not carried out, so repeating is safe
+    waiting++
+    connection.waiting(detail)
+    try {
+      await new Promise((r) => setTimeout(r, pause * 1000))
+      return await call(method, path, body, signal, wake, giveUp)
+    } finally {
+      if (!--waiting) connection.waiting(null)
+    }
+  }
+  if (res.status === 401 && detail === 'Not authorized') { // a model provider's 401 says something else
+    if (hosted) {
+      location.assign('/login')
+      return new Promise(() => {}) // the page is on its way out
+    }
+    const newer = localStorage.getItem('token')
+    if (newer && newer !== token) {
+      sessionStorage.setItem('token', newer)
+      return call(method, path, body, signal)
+    }
+    connection.restarted()
+    throw new Error(RESTARTED)
+  }
   throw new Error(
     typeof detail === 'string' ? detail
     : Array.isArray(detail) ? `Check ${detail[0]?.loc?.at(-1)}: ${detail[0]?.msg}`
@@ -119,7 +182,7 @@ export async function* jsonLines<T>(stream: ReadableStream<Uint8Array>): AsyncGe
   const decoder = new TextDecoder()
   let buffer = ''
   for (;;) {
-    const { done, value } = await reader.read().catch(() => { throw new Error(GONE) }) // the browser only says "network error"
+    const { done, value } = await reader.read().catch(() => { gone = true; throw new Error(GONE) }) // the browser only says "network error"
     if (done) return
     buffer += decoder.decode(value, { stream: true })
     const lines = buffer.split('\n')

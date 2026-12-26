@@ -1,6 +1,7 @@
 import { PanelLeft } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, type Agent, type App as AppInfo, type Conversation, type ModelChoice, type Provider, type Settings } from './api'
+import { flushSync } from 'react-dom'
+import { api, GONE, hosted, type Agent, type App as AppInfo, type Conversation, type ModelChoice, type Provider, type Routine, type Settings } from './api'
 import { AgentsPage } from './Agents'
 import { AvatarRenderer } from './Avatar'
 import { ChatPage } from './Chat'
@@ -11,7 +12,7 @@ import { notify } from './notify'
 import { Palette } from './Palette'
 import { RoutinesPage } from './Routines'
 import { forget, leave, send, startEmpty } from './sessions'
-import { SettingsPage, ShortcutsDialog } from './SettingsPage'
+import { inTab, LeaveDialog, SettingsPage, ShortcutsDialog, tabKeys } from './SettingsPage'
 import { arrange, Sidebar } from './Sidebar'
 import { SkillsPage } from './Skills'
 
@@ -31,6 +32,18 @@ function startView(agents: Agent[]): View {
   return { page: 'chat', id: params.get('conversation'), agentId: null }
 }
 
+const NARROW = matchMedia('(width < 768px)')
+
+/** Fields typed into since they were last sent or saved. */
+const typed = new Set<HTMLInputElement | HTMLTextAreaElement>()
+document.addEventListener('input', (e) => {
+  const field = e.target
+  if (field instanceof HTMLTextAreaElement || (field instanceof HTMLInputElement && field.type === 'text')) typed.add(field)
+})
+document.addEventListener('submit', (e) => typed.forEach((field) => { if (field.form === e.target) typed.delete(field) }))
+let leaving = false
+const unsent = () => !leaving && [document.getElementById('composer') as HTMLTextAreaElement | null, ...typed].some((field) => field?.isConnected && field.value.trim())
+
 export function App({ initial }: { initial: Initial }) {
   const [view, setView] = useState<View>(() => startView(initial.agents))
   const [settings, setSettings] = useState(initial.settings)
@@ -43,6 +56,11 @@ export function App({ initial }: { initial: Initial }) {
   const [theme, setTheme] = useState(initial.settings.theme ?? 'dark')
   const [chosen, setChosen] = useState(initial.settings.last_model ?? null)
   const [sidebar, setSidebar] = useState(true)
+  const [narrow, setNarrow] = useState(NARROW.matches)
+  const [over, setOver] = useState(false) // in a narrow window, whether the sidebar lies over the page
+  const [canQuit, setCanQuit] = useState(false)
+  const [asking, setAsking] = useState<string[] | null>(null) // what would be interrupted by quitting or signing out
+  const [stopped, setStopped] = useState(false)
   const [palette, setPalette] = useState(false)
   const [shortcuts, setShortcuts] = useState(false)
   const models = useModels(providers)
@@ -83,13 +101,21 @@ export function App({ initial }: { initial: Initial }) {
       const c = latest.current.conversations.find((c) => c.id === open.current)
       if (c?.unread && !c.activity && document.hasFocus()) return markRead(c.id)
     }, () => {})
+    if (stopped) return
     const timer = setInterval(poll, 5000)
     window.addEventListener('focus', poll)
     return () => {
       clearInterval(timer)
       window.removeEventListener('focus', poll)
     }
-  }, [refresh, markRead])
+  }, [refresh, markRead, stopped])
+
+  useEffect(() => { void api.get<{ can_quit?: boolean }>('/health').then((h) => setCanQuit(!!h.can_quit), () => {}) }, [])
+  useEffect(() => { // Back, reload and closing are easy to hit in a tab
+    const warn = (e: BeforeUnloadEvent) => { if (inTab() && unsent()) e.preventDefault() }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [])
 
   const chooseModel = (m: ModelChoice) => {
     setChosen(m)
@@ -150,6 +176,34 @@ export function App({ initial }: { initial: Initial }) {
     }
   }
 
+  const quit = async () => {
+    await api.post('/quit', {})
+    setAsking(null)
+    setStopped(true)
+  }
+  const signOut = async () => {
+    const answer = await fetch('/logout', { method: 'POST' }).catch(() => null)
+    if (!answer?.ok) throw new Error(GONE)
+    leaving = true
+    location.assign('/login')
+  }
+  const exit = hosted ? signOut : quit
+  /** Quits or signs out, asking first if that would interrupt something. A hosted Index runs on, so only typed text matters there. */
+  const askToLeave = async () => {
+    try {
+      const [chats, routines] = hosted ? [[], []] : await Promise.all([api.get<Conversation[]>('/conversations'), api.get<Routine[]>('/routines')])
+      const reasons = [
+        ...(chats.some((c) => c.activity) ? ['A reply is in progress. It will stop.'] : []),
+        ...(routines.some((r) => !r.paused) ? ["Your routines won't run until you open Index again."] : []),
+        ...(unsent() ? ["What you typed but didn't send or save will be lost."] : []),
+      ]
+      if (reasons.length) setAsking(reasons)
+      else await exit()
+    } catch (e) {
+      setAsking([(e as Error).message])
+    }
+  }
+
   const removeConversation = async (id: string) => {
     forget(id)
     if (view.page === 'chat' && view.id === id) newChat()
@@ -177,39 +231,83 @@ export function App({ initial }: { initial: Initial }) {
     items[at < 0 ? (by > 0 ? 0 : items.length - 1) : at + by]?.open()
   }
 
+  // Not a chat's title: that is often your first message, and browsers keep titles in a history they may sync.
+  const page = view.page === 'agents' ? (view.id ? `Edit ${agents.find((a) => a.id === view.id)?.name ?? 'agent'}` : 'New agent')
+    : view.page !== 'chat' ? view.page[0].toUpperCase() + view.page.slice(1)
+    : agents.find((a) => a.id === agentId)?.name ?? (view.id ? '' : 'New chat')
+  useEffect(() => { if (inTab()) document.title = page && !stopped ? `${page} – Index` : 'Index' }, [page, stopped])
+
   useEffect(() => {
+    const changed = () => {
+      setNarrow(NARROW.matches)
+      setOver(false)
+    }
+    NARROW.addEventListener('change', changed)
+    return () => NARROW.removeEventListener('change', changed)
+  }, [])
+  const shown = narrow ? over : sidebar
+  const toggleSidebar = () => (narrow ? setOver(!over) : setSidebar(!sidebar))
+  /** Closes a sidebar that lies over the page, then does what was chosen in it. */
+  const chosenIn = <A extends unknown[]>(run: (...args: A) => void) => (...args: A) => {
+    setOver(false)
+    run(...args)
+  }
+  const drawer = useRef<HTMLDivElement>(null)
+  const showButton = useRef<HTMLButtonElement>(null)
+  const wasOver = useRef(false)
+  useEffect(() => {
+    if (over) drawer.current?.querySelector('button')?.focus()
+    else if (wasOver.current && document.activeElement === document.body) showButton.current?.focus()
+    wasOver.current = over
+  }, [over])
+
+  useEffect(() => {
+    if (stopped) return
     const onKey = (e: KeyboardEvent) => {
       const key = e.key.toLowerCase()
       const mod = e.ctrlKey || e.metaKey
-      const nth = e.shiftKey ? 0 : Number(/^[1-9]$/.exec(e.key)?.[0] ?? /^Digit([1-9])$/.exec(e.code)?.[1] ?? 0) // the code is for layouts where digits need Shift
+      const tab = tabKeys() // the browser keeps Ctrl+N, Ctrl+Shift+N and Ctrl+1 to 9 for itself there, so those use Alt
+      const own = tab ? e.altKey && !mod : mod && !e.altKey && (!inTab() || !e.metaKey)
+      const digit = e.shiftKey || (tab && e.code.startsWith('Numpad')) ? 0 // Alt and the number pad type characters on Windows
+        : Number(/^[1-9]$/.exec(e.key)?.[0] ?? /^Digit([1-9])$/.exec(e.code)?.[1] ?? 0) // the code is for layouts where digits need Shift
       const action =
-        e.altKey ? (mod || e.shiftKey ? null : key === 'arrowup' ? () => step(-1) : key === 'arrowdown' ? () => step(1) : null)
+        own && key === 'n' ? () => (e.shiftKey ? setGrouping('new') : setView({ page: 'agents', id: null }))
+        : own && digit ? () => { if (listed[digit - 1]) openAgent(listed[digit - 1]) }
+        : e.altKey ? (mod || e.shiftKey ? null : key === 'arrowup' ? () => step(-1) : key === 'arrowdown' ? () => step(1) : null)
         : !mod ? null
         : key === 'k' ? () => setPalette(true)
-        : key === 'b' ? () => setSidebar((s) => !s)
+        : key === 'b' ? toggleSidebar
         : key === ',' ? () => setView({ page: 'settings' })
         : key === 'o' && e.shiftKey ? () => newChat()
-        : key === 'n' ? () => (e.shiftKey ? setGrouping('new') : setView({ page: 'agents', id: null }))
         : key === 'i' && !e.shiftKey ? () => document.getElementById('composer')?.focus()
         : key === '/' ? () => setShortcuts(true)
-        : nth ? () => { if (listed[nth - 1]) openAgent(listed[nth - 1]) }
         : null
       if (action) {
         e.preventDefault()
-        if (!document.querySelector('dialog[open]')) action()
+        if (document.querySelector('dialog[open]')) return
+        if (action !== toggleSidebar) flushSync(() => setOver(false)) // so what it opens can take the focus
+        action()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   })
 
+  if (stopped) return <p role="status" className="p-8">Index has stopped. You can close this tab.</p>
+
   return (
     <div className="flex h-full">
       <AvatarRenderer />
-      {sidebar && (
+      <div ref={drawer} className={narrow && over ? 'fixed inset-0 z-30 flex bg-black/50' : 'contents'} onClick={(e) => e.target === e.currentTarget && setOver(false)}
+        onKeyDown={(e) => {
+          if (!over || e.key !== 'Escape' || e.target instanceof HTMLInputElement) return // Esc in a field only cancels the renaming
+          e.stopPropagation()
+          setOver(false)
+        }}>
+      {shown && (
         <Sidebar
           view={view} agents={agents} conversations={conversations} openAgentId={agentId} primaryId={settings.primary_agent_id} name={settings.name} theme={theme}
-          onView={setView} onAgent={openAgent} onNewChat={() => newChat()} onSearch={() => setPalette(true)} onHide={() => setSidebar(false)}
+          onView={chosenIn(setView)} onAgent={chosenIn(openAgent)} onNewChat={chosenIn(() => newChat())} onSearch={chosenIn(() => setPalette(true))} onHide={toggleSidebar}
           act={{
             patchAgent, patchConversation,
             setPrimary: (id) => void saveSettings({ primary_agent_id: id }).catch(() => {}),
@@ -219,32 +317,34 @@ export function App({ initial }: { initial: Initial }) {
               const url = `${location.pathname}?${key}=${encodeURIComponent(id)}#${sessionStorage.getItem('token') ?? ''}`
               window.open(url, '_blank', 'popup,width=1100,height=820')
             },
-            newGroup: () => setGrouping('new'),
-            editGroup: (id) => setGrouping(conversations.find((c) => c.id === id)!),
-            editAgent: (id) => setView({ page: 'agents', id }),
+            newGroup: chosenIn(() => setGrouping('new')),
+            editGroup: chosenIn((id) => setGrouping(conversations.find((c) => c.id === id)!)),
+            editAgent: chosenIn((id) => setView({ page: 'agents', id })),
             deleteAgent: async (id) => {
               if (agentId === id) newChat()
               await api.delete(`/agents/${id}`)
               await refresh()
             },
             deleteConversation: (id) => void removeConversation(id),
-            connect: () => setConnecting('models'),
-            connectApps: () => setConnecting('apps'),
-            showShortcuts: () => setShortcuts(true),
+            connect: chosenIn(() => setConnecting('models')),
+            connectApps: chosenIn(() => setConnecting('apps')),
+            showShortcuts: chosenIn(() => setShortcuts(true)),
             toggleTheme,
+            leave: canQuit || hosted ? chosenIn(() => void askToLeave()) : undefined,
           }}
         />
       )}
-      <main className="relative flex min-w-0 flex-1 flex-col">
-        {!sidebar && (
-          <button className="icon-btn absolute left-3 top-3 z-10" aria-label="Show sidebar" title="Show sidebar (Ctrl+B)" onClick={() => setSidebar(true)}>
+      </div>
+      <main className="relative flex min-w-0 flex-1 flex-col" inert={narrow && over}>
+        {(narrow || !sidebar) && (
+          <button ref={showButton} className="icon-btn absolute left-3 top-3 z-10" aria-label="Show sidebar" title="Show sidebar (Ctrl+B)" onClick={toggleSidebar}>
             <PanelLeft size={16} />
           </button>
         )}
         {view.page === 'chat' && (
           <ChatPage
             key={view.id ?? `new-${view.agentId}`}
-            id={view.id} title={conversation?.title ?? ''} conversation={conversation ?? null} inset={!sidebar}
+            id={view.id} title={conversation?.title ?? ''} conversation={conversation ?? null} inset={narrow || !sidebar}
             agent={agents.find((a) => a.id === agentId) ?? null} agents={agents} members={members}
             providers={providers} models={models} model={model}
             onModel={chooseModel} onSend={submit}
@@ -258,7 +358,7 @@ export function App({ initial }: { initial: Initial }) {
             key={view.id} agents={agents} apps={apps} id={view.id} onConnectApps={() => setConnecting('apps')} onChat={(id) => openAgent(agents.find((a) => a.id === id)!)}
             onChange={async (openId) => {
               await refresh()
-              setView({ page: 'agents', id: openId })
+              setView((now) => (now === view ? { page: 'agents', id: openId } : now)) // unless the user has moved on
             }}
           />
         )}
@@ -284,6 +384,7 @@ export function App({ initial }: { initial: Initial }) {
       {grouping && (
         <GroupDialog agents={agents} group={grouping === 'new' ? null : grouping} onSave={saveGroup} onClose={() => setGrouping(null)} />
       )}
+      {asking && <LeaveDialog reasons={asking} onLeave={exit} onClose={() => setAsking(null)} />}
       {shortcuts && <ShortcutsDialog onClose={() => setShortcuts(false)} />}
       {palette && (
         <Palette
@@ -291,16 +392,17 @@ export function App({ initial }: { initial: Initial }) {
           onOpen={(id) => setView({ page: 'chat', id, agentId: null })} onAgent={(id) => openAgent(agents.find((a) => a.id === id)!)}
           actions={[
             { label: 'New chat', keys: 'Ctrl+Shift+O', run: () => newChat() },
-            { label: 'New agent', keys: 'Ctrl+N', run: () => setView({ page: 'agents', id: null }) },
-            { label: 'New group', keys: 'Ctrl+Shift+N', run: () => setGrouping('new') },
+            { label: 'New agent', keys: tabKeys() ? 'Alt+N' : 'Ctrl+N', run: () => setView({ page: 'agents', id: null }) },
+            { label: 'New group', keys: tabKeys() ? 'Alt+Shift+N' : 'Ctrl+Shift+N', run: () => setGrouping('new') },
             { label: 'Skills', run: () => setView({ page: 'skills' }) },
             { label: 'Routines', run: () => setView({ page: 'routines' }) },
             { label: 'Settings', keys: 'Ctrl+,', run: () => setView({ page: 'settings' }) },
             { label: 'Connect models', run: () => setConnecting('models') },
             { label: 'Connect apps', run: () => setConnecting('apps') },
             { label: theme === 'dark' ? 'Use light theme' : 'Use dark theme', run: toggleTheme },
-            { label: 'Toggle sidebar', keys: 'Ctrl+B', run: () => setSidebar((s) => !s) },
+            { label: 'Toggle sidebar', keys: 'Ctrl+B', run: toggleSidebar },
             { label: 'Keyboard shortcuts', keys: 'Ctrl+/', run: () => setShortcuts(true) },
+            ...(canQuit || hosted ? [{ label: hosted ? 'Sign out' : 'Quit Index', run: () => void askToLeave() }] : []),
           ]}
         />
       )}

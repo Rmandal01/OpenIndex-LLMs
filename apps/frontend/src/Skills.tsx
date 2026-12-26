@@ -27,9 +27,9 @@ export function SkillsPage() {
     <div className="flex-1 overflow-y-auto px-6">
       <div className="mx-auto flex max-w-3xl flex-col gap-6 pb-12 pt-14">
         <div className="flex flex-wrap items-start gap-x-6 gap-y-3">
-          <div className="min-w-32 flex-1">
-            <h1 className="text-2xl font-semibold tracking-tight">Skills</h1>
-            <p className="mt-1 text-muted">Instructions for a kind of work, shared by all agents. An agent sees each skill's name and description, and reads the rest when it needs it. Type @ in a message to point an agent to one.</p>
+          <div className="contents sm:block sm:flex-1">
+            <h1 className="flex-1 text-2xl font-semibold tracking-tight">Skills</h1>
+            <p className="text-muted max-sm:order-1 max-sm:w-full sm:mt-1">Instructions for a kind of work, shared by all agents. An agent sees each skill's name and description, and reads the rest when it needs it. Type @ in a message to point an agent to one.</p>
           </div>
           <button className="btn btn-primary flex-none" disabled={editing === 'new'} onClick={() => setEditing('new')}><Plus size={16} />New skill</button>
         </div>

@@ -49,6 +49,7 @@ export function Palette({ agents, conversations, actions, onOpen, onAgent, onClo
         className="w-full border-b border-line bg-transparent px-5 py-4 text-[15px] placeholder:text-muted"
         onChange={(e) => { setQuery(e.target.value); setAt(0) }}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return // accepting typed Japanese or Chinese, not a command
           if (e.key === 'ArrowDown') { e.preventDefault(); setAt(Math.min(active + 1, rows.length - 1)) }
           if (e.key === 'ArrowUp') { e.preventDefault(); setAt(Math.max(active - 1, 0)) }
           if (e.key === 'Enter') { e.preventDefault(); choose(rows[active]) }

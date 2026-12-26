@@ -1,7 +1,7 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import { api, chat, jsonLines, watchTurn, type Agent, type ChatEvent, type Conversation, type Message } from './api'
 import { groupByDate, normalizeMath, scheduleText, toMarkdown } from './format'
-import { notify } from './notify'
+import { notify, takeTurns } from './notify'
 import { forget, leave, load, send, startEmpty, stop, tookBack, useSession, watch } from './sessions'
 
 vi.mock('./api', async (original) => ({ ...(await original<typeof import('./api')>()), chat: vi.fn(), watchTurn: vi.fn() }))
@@ -272,6 +272,11 @@ test('notifications cover finished and waiting agents, only while the window is 
   }
   vi.stubGlobal('Notification', Fake)
   vi.stubGlobal('document', { hasFocus: () => focused })
+  // Another tab holds the lock at first, and then lets go.
+  let grant!: () => unknown
+  vi.stubGlobal('navigator', { locks: { request: (_: string, f: () => Promise<void>) => { grant = f; return new Promise(() => {}) } } })
+  vi.stubGlobal('window', { addEventListener: () => {} })
+  takeTurns()
   const agents = [{ id: 'ada', name: 'Ada' }] as Agent[]
   const c = (change: Partial<Conversation>): Conversation[] =>
     [{ id: 'c', title: 'T', agent_id: 'ada', pinned: 0, updated_at: '', unread: 0, hidden: 0, agent_ids: [], activity: null, ...change }]
@@ -282,6 +287,8 @@ test('notifications cover finished and waiting agents, only while the window is 
   }
   const working = c({ activity: 'working' })
   const waiting = c({ activity: 'waiting' })
+  expect(check(working, c({}))).toEqual([]) // the other tab shows it
+  grant()
   expect(check(working, c({}))).toEqual([['Ada', 'Finished']])
   expect(check(working, waiting)).toEqual([['Ada', 'Needs your approval']])
   expect(check(c({}), c({ unread: 1 }))).toEqual([['Ada', 'Finished']])
@@ -399,4 +406,188 @@ test('a refused message is kept for the message box', async () => {
   refuse(() => { leave('refused'); void load('refused') }) // which is gone here
   await send('refused', MODEL, { content: 'Edited', from: 'u1' })
   expect(session('refused').refused).toBe('Edited')
+})
+
+/** A tab with its own storage, on a server that accepts one token. Each answers like the browser does. */
+async function tab(shared: Map<string, string>, server: { token: string; up?: boolean }, hash = '', own = new Map<string, string>()) {
+  const storage = (m: Map<string, string>) => ({ getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v) })
+  vi.stubGlobal('sessionStorage', storage(own))
+  vi.stubGlobal('localStorage', storage(shared))
+  vi.stubGlobal('location', { hash, pathname: '/', search: '' })
+  vi.stubGlobal('history', { replaceState: vi.fn() })
+  const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+    if (server.up === false) throw new TypeError('Failed to fetch')
+    const ok = (init.headers as Record<string, string>)['X-Index-Token'] === server.token
+    return new Response(JSON.stringify(ok ? { ok } : { detail: 'Not authorized' }), { status: ok ? 200 : 401 })
+  })
+  vi.stubGlobal('fetch', fetch)
+  vi.resetModules()
+  const { api, connection } = await vi.importActual<typeof import('./api')>('./api')
+  connection.restarted = vi.fn()
+  connection.back = vi.fn()
+  return { own, fetch, connection, get: () => api.get('/health') }
+}
+
+test('a bookmark, a second tab and a reload use the token that worked', async () => {
+  const shared = new Map<string, string>()
+  const server = { token: 'one' }
+  const first = await tab(shared, server, '#one')
+  expect(history.replaceState).toHaveBeenCalledWith(null, '', '/')
+  expect(shared.size).toBe(0) // not before it has worked
+  await first.get()
+  expect(shared.get('token')).toBe('one')
+  const bookmark = await tab(shared, server)
+  await bookmark.get()
+  expect(bookmark.own.get('token')).toBe('one')
+  await (await tab(shared, server, '', first.own)).get()
+  const wrong = await tab(shared, server, '#wrong') // recovers, and locks out nobody
+  await wrong.get()
+  expect([wrong.own.get('token'), shared.get('token')]).toEqual(['one', 'one'])
+  vi.unstubAllGlobals()
+})
+
+test('after a restart an old tab takes the newer token, or says so', async () => {
+  const shared = new Map([['token', 'old']])
+  const server = { token: 'new' }
+  const stale = await tab(shared, server, '', new Map([['token', 'old']]))
+  await expect(stale.get()).rejects.toThrow('Index was restarted')
+  expect(stale.connection.restarted).toHaveBeenCalledOnce()
+  expect(stale.fetch).toHaveBeenCalledOnce()
+  shared.set('token', 'new')
+  await stale.get()
+  expect(stale.own.get('token')).toBe('new')
+  vi.unstubAllGlobals()
+})
+
+test('says once when Index answers again', async () => {
+  const server = { token: 'one', up: false }
+  const t = await tab(new Map(), server, '#one')
+  await expect(t.get()).rejects.toThrow('Index has stopped running')
+  expect(t.connection.back).not.toHaveBeenCalled()
+  server.up = true
+  await t.get()
+  await t.get()
+  await new Promise((r) => setTimeout(r))
+  expect(t.connection.back).toHaveBeenCalledOnce()
+  vi.unstubAllGlobals()
+})
+
+test('a hidden tab drops its stream, and picks the reply up when shown', async () => {
+  let change!: () => void
+  const page = { hidden: false, querySelector: () => null, addEventListener: (_: string, f: () => void) => { change = f } }
+  vi.stubGlobal('document', page)
+  vi.resetModules()
+  const s = await import('./sessions')
+  const { api, chat, watchTurn } = await import('./api')
+  const show = (hidden: boolean) => { page.hidden = hidden; change() }
+  let messages: Message[] = []
+  vi.spyOn(api, 'get').mockImplementation(async () => messages as never)
+  await s.load('tab')
+  let signal!: AbortSignal
+  vi.mocked(watchTurn).mockClear()
+  await new Promise<void>((resolve) => {
+    vi.mocked(chat).mockImplementationOnce(async (_id, _body, sig) => {
+      signal = sig
+      return play([[start('r1', 'ada', 'u1'), delta('Hel')], () => { show(true); resolve() }, [delta('lost')]], sig)
+    })
+    void s.send('tab', MODEL, { content: 'Go' })
+  })
+  expect(signal.aborted).toBe(true)
+  await s.watch('tab') // what each poll asks for
+  expect(watchTurn).not.toHaveBeenCalled()
+  expect(s.useSession('tab')!.messages.at(-1)!.content).toBe('Hel')
+
+  vi.mocked(watchTurn).mockImplementationOnce(async (_id, sig) => play([[{ type: 'snapshot', messages: [saved('u1', 'user', 'Go'), saved('r1', 'assistant', 'Hello')] }], [delta('!'), done()]], sig))
+  show(false)
+  await vi.waitFor(() => expect(s.useSession('tab')).toMatchObject({ phase: 'idle', messages: [{ content: 'Go' }, { content: 'Hello!' }] }))
+
+  // This time it ends while hidden.
+  vi.mocked(chat).mockImplementationOnce(async (_id, _body, sig) => { show(true); return play([[delta('lost')]], sig) })
+  await s.send('tab', MODEL, { content: 'More' })
+  messages = [saved('u2', 'user', 'More'), saved('r2', 'assistant', 'Done')]
+  vi.mocked(watchTurn).mockRejectedValueOnce(new Error('Not found'))
+  show(false)
+  await vi.waitFor(() => expect(s.useSession('tab')).toMatchObject({ phase: 'idle', error: null, messages: [{ content: 'More' }, { content: 'Done' }] }))
+  vi.unstubAllGlobals()
+})
+
+test('hosted: no token, a wait while it wakes up, and only the user wakes it', async () => {
+  vi.useFakeTimers()
+  const act: Record<string, () => void> = {}
+  const listen = (event: string, f: () => void) => { act[event] = f }
+  const page = { hidden: false, querySelector: () => ({}), addEventListener: listen }
+  vi.stubGlobal('document', page)
+  vi.stubGlobal('window', { addEventListener: listen })
+  const assign = vi.fn()
+  vi.stubGlobal('location', { hash: '#x', pathname: '/', search: '', assign })
+  const answers: [number, unknown, string?][] = []
+  const fetch = vi.fn(async (_url: string, _init: RequestInit) => {
+    const [status, body, retry] = answers.shift()!
+    return new Response(JSON.stringify(body), { status, headers: retry ? { 'Retry-After': retry } : {} })
+  })
+  vi.stubGlobal('fetch', fetch)
+  vi.resetModules()
+  const { api, connection } = await vi.importActual<typeof import('./api')>('./api')
+  const notes: unknown[] = []
+  connection.waiting = (m) => notes.push(m)
+  const wakes = () => (fetch.mock.lastCall![1].headers as Record<string, string>)['X-Index-Wake'] === '1'
+  const asleep: [number, unknown, string] = [503, { detail: 'Index is asleep' }, '2']
+  const waking: [number, unknown, string] = [503, { detail: 'Index is waking up' }, '2']
+
+  answers.push(waking, waking, [200, { ok: 1 }]) // the page loads
+  const loaded = api.get('/a')
+  await vi.advanceTimersByTimeAsync(4000)
+  expect(await loaded).toEqual({ ok: 1 })
+  expect(fetch).toHaveBeenCalledTimes(3)
+  expect(notes).toEqual(['Index is waking up', 'Index is waking up', null])
+  expect(fetch.mock.lastCall![1].headers).not.toHaveProperty('X-Index-Token')
+  expect(wakes()).toBe(true)
+
+  await vi.advanceTimersByTimeAsync(20_000)
+  answers.push(asleep)
+  await expect(api.get('/poll')).rejects.toThrow('asleep')
+  expect([wakes(), notes.length]).toEqual([false, 3])
+  act.pointerdown()
+  answers.push([200, {}])
+  await api.get('/poll')
+  expect(wakes()).toBe(true)
+
+  await vi.advanceTimersByTimeAsync(20_000)
+  answers.push(waking, [200, {}])
+  const sent = api.post('/b', {}) // wasn't carried out the first time
+  await vi.advanceTimersByTimeAsync(2000)
+  await sent
+  fetch.mockClear()
+  answers.push([502, { detail: 'Index stopped before it answered' }])
+  await expect(api.post('/b', {})).rejects.toThrow('stopped before')
+  expect(fetch).toHaveBeenCalledOnce() // it may have been carried out
+
+  answers.push([401, { detail: 'Not authorized' }])
+  void api.get('/c')
+  await vi.advanceTimersByTimeAsync(0)
+  expect(assign).toHaveBeenCalledWith('/login')
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+test('a stream that ends early goes on without a trace, but not after Stop', async () => {
+  startEmpty('cut')
+  const { get } = server(() => [])
+  const phases = new Set<string>()
+  const look = () => void phases.add(`${session('cut').phase} ${session('cut').messages.at(-1)?.status}`)
+  stream([start('r1', 'ada', 'u1'), delta('Hel')], look)
+  vi.mocked(watchTurn).mockImplementationOnce(async (_id, signal) => {
+    look()
+    return play([look, [{ type: 'snapshot', messages: [saved('u1', 'user', 'Go'), saved('r1', 'assistant', 'Hello')] }], look, [delta('!'), done()]], signal)
+  })
+  await send('cut', MODEL, { content: 'Go' })
+  expect([...phases]).toEqual(['speaking complete'])
+  expect(replies('cut').at(-1)).toEqual(['r1', 'Hello!', 'complete'])
+  expect(get).not.toHaveBeenCalled()
+
+  vi.mocked(watchTurn).mockClear()
+  stream([start('r2', 'ada', 'u2'), delta('Hel')], () => stop('cut'))
+  await send('cut', MODEL, { content: 'More' })
+  expect(watchTurn).not.toHaveBeenCalled()
+  expect(session('cut').phase).toBe('idle')
 })

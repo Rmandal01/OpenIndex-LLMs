@@ -1,9 +1,9 @@
 import {
-  AppWindow, BellOff, Blocks, Plus, ChevronsUpDown, CircleAlert, Clock, Copy, EyeOff, FolderInput, FolderPlus, Keyboard, LoaderCircle, MoreHorizontal, PanelLeft, Pencil, Pin, PinOff,
-  Plug, ScrollText, Search, Settings2, SquarePen, Star, SunMoon, Trash2, Users, X,
+  AppWindow, BellOff, Blocks, Plus, ChevronsUpDown, CircleAlert, Clock, Copy, EyeOff, FolderInput, FolderPlus, Keyboard, LoaderCircle, LogOut, MoreHorizontal, PanelLeft, Pencil, Pin, PinOff,
+  Plug, Power, ScrollText, Search, Settings2, SquarePen, Star, SunMoon, Trash2, Users, X,
 } from 'lucide-react'
 import { useCallback, useRef, useState } from 'react'
-import type { Agent, Conversation } from './api'
+import { hosted, type Agent, type Conversation } from './api'
 import type { View } from './App'
 import { Avatar } from './Avatar'
 import { groupByDate } from './format'
@@ -63,6 +63,7 @@ export interface SidebarActions {
   connectApps: () => void
   showShortcuts: () => void
   toggleTheme: () => void
+  leave?: () => void // quits Index, or signs out of a hosted one; not in the app window, where closing it quits
 }
 
 const initials = (name: string) => name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('')
@@ -139,11 +140,12 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
     { label: 'Connect apps', icon: <Blocks size={14} />, onSelect: act.connectApps },
     { label: theme === 'dark' ? 'Use light theme' : 'Use dark theme', icon: <SunMoon size={14} />, onSelect: act.toggleTheme },
     { label: 'Keyboard shortcuts', icon: <Keyboard size={14} />, onSelect: act.showShortcuts },
+    ...(act.leave ? [{ label: hosted ? 'Sign out' : 'Quit Index', icon: hosted ? <LogOut size={14} /> : <Power size={14} />, onSelect: act.leave }] : []),
   ]
 
   const more = (label: string, items: MenuItem[]) => (
     <button type="button" aria-label={`Options for ${label}`} aria-haspopup="menu" onClick={(e) => setMenu(menuAt(e, items))}
-      className="icon-btn hidden !w-6 group-focus-within:inline-flex group-hover:inline-flex">
+      className="icon-btn hidden !w-6 group-focus-within:inline-flex group-hover:inline-flex [@media(hover:none)]:inline-flex">
       <MoreHorizontal size={14} />
     </button>
   )
@@ -155,6 +157,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
         key={c.id} autoFocus defaultValue={c.title} maxLength={80} aria-label="Conversation title" className="field !h-9 !px-3"
         onFocus={(e) => e.target.select()}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return // accepting typed Japanese or Chinese, not a command
           if (e.key === 'Enter') e.currentTarget.blur()
           if (e.key === 'Escape') { e.preventDefault(); e.currentTarget.value = c.title; e.currentTarget.blur() } // keeps Esc from stopping a reply
         }}
@@ -204,7 +207,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
   )
 
   return (
-    <nav aria-label="Main" className="flex w-72 flex-none flex-col border-r border-line">
+    <nav aria-label="Main" className="flex w-72 flex-none flex-col border-r border-line bg-bg">
       <div className="flex h-14 flex-none items-center gap-1 pl-5 pr-3">
         <span className="mr-auto text-lg font-semibold tracking-tight">index</span>
         <button className="icon-btn" aria-label="Search" title="Search (Ctrl+K)" onClick={onSearch}><Search size={16} /></button>

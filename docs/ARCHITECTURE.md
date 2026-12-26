@@ -8,10 +8,32 @@ backend/api        FastAPI routes: validation, auth, and reading and writing sim
 backend/core       Orchestration: builds the context for a turn, runs the tool loop, saves it. chat.py runs a turn, runs.py decides when, apps.py holds MCP connections, groups.py the rules of group chats. The tools every agent has are in memory.py, skills.py, routines.py, direct.py and computer.py; review.py is Auto review.
 backend/providers  One adapter per wire format, behind the Provider protocol.
 backend/database   SQLite connection helper and numbered SQL migrations.
+hosted             The gateway of the hosted version: sign-in, proxy, waking and sleeping. Not used locally.
 tests              pytest (backend) and Vitest (apps/frontend/src/*.test.ts)
 ```
 
 `python -m backend` serves the API and the built interface from one local process. It binds port 28765 on 127.0.0.1, or a random one if that is taken (browsers remember notification permission per address, port included), creates an access token, and opens the page as a chromeless Edge or Chrome app window. The token travels in the URL fragment, which is never sent over the network. Closing the window stops the server. Launching again while it is running opens another window onto the same server.
+
+### Browser version
+
+`python -m backend --browser` starts the same server but opens a tab of the default browser and keeps running when tabs close, so routines go on. It ends with `POST /api/quit` (Quit Index), Ctrl+C or SIGTERM. `GET /api/health` says in `can_quit` whether quitting is offered; with an app window it isn't, because closing the window quits.
+
+- **Token.** It arrives in the URL fragment and is removed from the address at once. Each tab keeps it in `sessionStorage`. Once it has worked it also goes to `localStorage`, so a bookmark, a new tab or an installed app gets in without one. On a 401 a tab tries the stored token if that is a different one, and otherwise says that Index was restarted. That page reloads by itself when Index is opened again in the same browser.
+- **Installing.** `apps/frontend/public/assets` holds the web manifest and icons, which Vite copies to `dist/assets`. There is no service worker and no offline mode. An installed app opens `/`, so it relies on the token in `localStorage`, and on Index having the same port.
+- **Tab or window.** `matchMedia('(display-mode: browser)')` tells them apart. Only a tab uses the Alt shortcuts (not on a Mac) and sets a title. The title never has a chat's or group's name, because browsers keep titles in their history.
+- **Narrow windows.** Under 768 px the sidebar lies over the page.
+
+### Hosted version
+
+`hosted/` is a gateway that runs as a Vercel Function in front of Index, which runs in a persistent Vercel Sandbox with `python -m backend --hosted`. It is for one user.
+
+- **Sign-in.** One password, stored as an scrypt hash, with at most 5 wrong tries per address in 15 minutes. The session is a signed `__Host-` cookie (HttpOnly, Secure, SameSite=Strict) for 14 days. Every request that changes something must come from the gateway's own origin.
+- **Proxy.** The gateway serves the page itself, marked with `<meta name="index-hosted">`, and passes on only `/api`. The browser never sees Index's token: the gateway adds it, and derives a new one for each start. Index refuses every request without it, because anyone who knows the sandbox's address can reach it.
+- **Sleeping.** A cron job runs every minute. It stops the sandbox after 10 minutes without use, unless a turn is running or a routine is due within 5 minutes, and makes a backup first (the last 7 are kept, without the key file). It wakes the sandbox up to 3 minutes before a routine is due. Meanwhile the page gets a 503 and tries again by itself.
+- **After a crash** the gateway stops the sandbox and starts Index in a freshly resumed one, never in the one that was running. A program left behind there could otherwise read the secrets while Index starts, or take its place on the port. For the same reason, Index is started below a root shell and not with `sudo -u`; see `LAUNCH` in `hosted/cloud.py`.
+- **Keys.** A server has no OS credential store, so `core/keys.py` keeps them in one AES-GCM encrypted file. The secret that opens it is only in the environment Index starts with, and never on the machine's disk.
+- **Commands.** `execution` starts as `never`, and `always` is refused. Local apps need `ask`. A command runs as the same user as Index, so it can reach whatever Index can; turning this on gives up that protection.
+- **Browser sign-in** needs a browser on the machine Index runs on, so those apps are refused and hidden.
 
 ### Packaging
 
@@ -114,7 +136,7 @@ The system prompt lists all of an agent's own and shared memories, and the name 
 
 **Background work.** Routines and messages between agents run through `Runs.start`, in the agent's latest one-to-one chat, once that chat is free. They use the agent's own model, or the last one picked. The message reaches the model as a JSON-encoded note, `[Scheduled routine: {...}]` or `[Message from another agent: {...}]`, never as the user's words. An approval nobody answers within 30 minutes counts as declined, unless a window is following the turn. In a turn the user sent, approvals wait however long it takes. Tools set to "Always allow" run without asking, as anywhere else.
 
-**Routines** run only while Index is open, because the scheduler is part of the server and closing the window stops it. It looks at the clock every 15 seconds. However many times were missed, a routine runs once when Index next starts. A time that comes while the last run is still going is skipped. Times follow the routine's timezone across daylight saving changes. An agent can have 50 routines, at least 5 minutes apart. Test does the real work, without changing the next time.
+**Routines** run only while Index is running, because the scheduler is part of the server. Closing the app window stops it; closing a tab of the browser version doesn't. It looks at the clock every 15 seconds. However many times were missed, a routine runs once when Index next starts. A time that comes while the last run is still going is skipped. Times follow the routine's timezone across daylight saving changes. An agent can have 50 routines, at least 5 minutes apart. Test does the real work, without changing the next time.
 
 **Messages between agents** stop after 8 in a row, or 20 in total following one message from the user or a routine, so agents can't write to each other forever. Hidden agents can't be written to.
 

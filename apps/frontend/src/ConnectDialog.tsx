@@ -1,18 +1,18 @@
 import { Cloud, Monitor, Search, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { AppsTab } from './AppsTab'
-import { api, type App, type Preset, type Provider } from './api'
+import { api, hosted, type App, type Preset, type Provider } from './api'
 import { Tile } from './Tile'
 import { ConfirmButton } from './ui'
 
 const CUSTOM: Preset = {
   name: 'Custom', kind: 'openai', base_url: '',
-  description: 'Any OpenAI- or Anthropic-compatible server, including Ollama or LM Studio on this computer',
+  description: `Any OpenAI- or Anthropic-compatible server${hosted ? ' on the internet' : ', including Ollama or LM Studio on this computer'}`,
 }
 
 type Tab = 'models' | 'apps'
 
-/** Where model providers and apps are connected. Keys and tokens go to the system's credential store. */
+/** Where model providers and apps are connected. Keys and tokens go to the system's credential store, or an encrypted file when hosted. */
 export function ConnectDialog({ tab, onTab, providers, apps, onChanged, onAppsChanged, onClose }: {
   tab: Tab; onTab: (tab: Tab) => void; providers: Provider[]; apps: App[]
   onChanged: () => Promise<void>; onAppsChanged: () => Promise<void>; onClose: () => void
@@ -81,7 +81,7 @@ export function ConnectDialog({ tab, onTab, providers, apps, onChanged, onAppsCh
         {providers.filter(matches).length > 0 && (
           <section className="mb-6">
             <h3 className="mb-2 font-semibold">Connected</h3>
-            <div className="grid gap-x-8 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-x-8 sm:grid-cols-2">
               {providers.filter(matches).map((p) => (
                 <div key={p.id} className="flex items-center gap-3 py-2.5">
                   <Tile name={p.name} url={p.base_url} />
@@ -100,7 +100,7 @@ export function ConnectDialog({ tab, onTab, providers, apps, onChanged, onAppsCh
         <section>
           <h3 className="mb-2 font-semibold">Providers</h3>
           {available.length === 0 && <p className="py-4 text-muted">No provider matches “{query}”.</p>}
-          <div className="grid gap-x-8 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-x-8 sm:grid-cols-2">
             {available.map((p) => {
               const editing = form && (form.custom ? p === CUSTOM : p.base_url === form.base_url && p !== CUSTOM)
               return (
@@ -116,7 +116,7 @@ export function ConnectDialog({ tab, onTab, providers, apps, onChanged, onAppsCh
                       : !editing && <button className="btn !h-8 !px-3 text-xs" onClick={() => start(p)}>Connect</button>}
                   </div>
                   {editing && (
-                    <form className="mt-3 flex flex-col gap-2 pl-[52px]" onSubmit={(e) => { e.preventDefault(); void submit() }}>
+                    <form className="mt-3 flex flex-col gap-2 sm:pl-[52px]" onSubmit={(e) => { e.preventDefault(); void submit() }}>
                       {form.custom && (
                         <div className="grid gap-2 sm:grid-cols-3">
                           <input autoFocus required maxLength={80} className="field" placeholder="Name" aria-label="Name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
@@ -127,7 +127,7 @@ export function ConnectDialog({ tab, onTab, providers, apps, onChanged, onAppsCh
                           </select>
                         </div>
                       )}
-                      <div className="flex gap-2">
+                      <div className="flex flex-wrap justify-end gap-2 sm:flex-nowrap">
                         <input autoFocus={!form.custom} required={!form.custom} type="password" autoComplete="off" className="field" aria-label="API key"
                           placeholder={form.custom ? 'API key (optional for local servers)' : `${form.name} API key`} value={form.key} onChange={(e) => setForm({ ...form, key: e.target.value })} />
                         <button type="button" className="btn" onClick={() => { setForm(null); setError(null) }}>Cancel</button>

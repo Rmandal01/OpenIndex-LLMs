@@ -37,7 +37,8 @@ export function ChatPage(props: ChatProps) {
   const [details, setDetails] = useState(false)
   return (
     <div className="flex min-h-0 flex-1">
-      <div className="flex min-w-0 flex-1 flex-col"><ChatView {...props} details={details} onDetails={() => setDetails(!details)} /></div>
+      {/* In a narrow window the details lie over the chat, which must not take the focus behind them. */}
+      <div className="flex min-w-0 flex-1 flex-col max-md:[&:has(+aside)]:invisible"><ChatView {...props} details={details} onDetails={() => setDetails(!details)} /></div>
       {agent && details && <Details agent={agent} onEdit={() => onEditAgent(agent.id)} onClose={() => setDetails(false)} />}
     </div>
   )
@@ -183,6 +184,7 @@ function Transcript({ messages, agents, busy, waiting, canSend, error, onSend }:
 }) {
   const box = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
+  const top = useRef(0)
   const send = useRef(onSend)
   send.current = onSend
   const [stableSend] = useState(() => (turn: Turn) => {
@@ -202,7 +204,13 @@ function Transcript({ messages, agents, busy, waiting, canSend, error, onSend }:
 
   return (
     <div ref={box} className="min-h-0 flex-1 overflow-y-auto px-6"
-      onScroll={(e) => { const b = e.currentTarget; follow.current = b.scrollHeight - b.scrollTop - b.clientHeight < 60 }}>
+      // Safari forgets a wheel movement if the reply grows before the page has scrolled, so that alone also stops following.
+      onWheel={(e) => { if (e.deltaY < 0 && e.currentTarget.scrollTop > 0) follow.current = false }}
+      onScroll={(e) => {
+        const b = e.currentTarget
+        follow.current = b.scrollHeight - b.scrollTop - b.clientHeight < (b.scrollTop < top.current ? 1 : 60) // even a small step up counts
+        top.current = b.scrollTop
+      }}>
       <div className="mx-auto flex max-w-3xl flex-col gap-6 pb-8 pt-4">
         {messages.map((m, i) => (
           <MessageRow key={m.id} message={m} author={agents.find((a) => a.id === m.agent_id)} last={i === count - 1} idle={!busy} canSend={canSend} onSend={stableSend} draft={drafts[m.id]} onDraft={setDraft} />
@@ -224,7 +232,7 @@ const MessageRow = memo(function MessageRow({ message: m, author, last, idle, ca
   draft?: string; onDraft: (id: string, text?: string) => void
 }) {
   const edit = useRef<HTMLButtonElement>(null)
-  const actions = 'flex h-7 items-center opacity-0 group-focus-within:opacity-100 group-hover:opacity-100'
+  const actions = 'flex h-7 items-center opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100'
 
   if (m.role === 'user' && m.source !== 'user') {
     const from = m.source === 'routine' ? `Routine: ${m.source_name ?? 'deleted'}` : `Message from ${m.source_name ?? 'an agent'}`
@@ -282,6 +290,9 @@ const MessageRow = memo(function MessageRow({ message: m, author, last, idle, ca
   )
 })
 
+/** Whether a key belongs to an input method, such as the Enter that accepts Japanese text. Safari only shows it by the 229. */
+const composing = (e: React.KeyboardEvent) => e.nativeEvent.isComposing || e.keyCode === 229
+
 function EditMessage({ draft, onCancel, onSave }: { draft: string; onCancel: () => void; onSave: (text: string) => void }) {
   const [text, setText] = useState(draft)
   return (
@@ -289,7 +300,7 @@ function EditMessage({ draft, onCancel, onSave }: { draft: string; onCancel: () 
       <textarea autoFocus aria-label="Edit message" value={text} onChange={(e) => setText(e.target.value)} className="field-sizing-content max-h-80 w-full resize-none bg-transparent text-[15px]"
         onKeyDown={(e) => {
           if (e.key === 'Escape') { e.preventDefault(); onCancel() } // keeps Esc from stopping a reply
-          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.form!.requestSubmit() }
+          if (e.key === 'Enter' && !e.shiftKey && !composing(e)) { e.preventDefault(); e.currentTarget.form!.requestSubmit() }
         }} />
       <div className="mt-3 flex items-center justify-end gap-2">
         <p className="mr-auto text-xs text-muted">Replies after this message will be replaced.</p>
@@ -367,7 +378,7 @@ function Composer({ busy, ready, members, skilled, placeholder, children, refuse
 
   /** Keys for the open @ list. Returns whether the key was used. */
   const onListKey = (e: React.KeyboardEvent) => {
-    if (!options.length || e.nativeEvent.isComposing) return false
+    if (!options.length || composing(e)) return false
     if (e.key === 'ArrowDown') setAt((active + 1) % options.length)
     else if (e.key === 'ArrowUp') setAt((active - 1 + options.length) % options.length)
     else if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) pick(options[active])
@@ -412,7 +423,7 @@ function Composer({ busy, ready, members, skilled, placeholder, children, refuse
         className="field-sizing-content block max-h-[40vh] w-full resize-none bg-transparent px-4 pb-2 pt-3 text-[15px] placeholder:text-muted"
         onKeyDown={(e) => {
           if (onListKey(e)) return
-          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void submit() }
+          if (e.key === 'Enter' && !e.shiftKey && !composing(e)) { e.preventDefault(); void submit() }
         }}
       />
       <div className="flex items-center justify-end gap-2">

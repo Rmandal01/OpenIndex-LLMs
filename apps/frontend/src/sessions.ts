@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { api, chat, watchTurn, type ChatEvent, type Message, type ModelChoice, type ToolRun } from './api'
+import { api, chat, connection, GONE, watchTurn, type ChatEvent, type Message, type ModelChoice, type ToolRun } from './api'
 
 /** The live state of one conversation. Kept outside React; only the open chat is streamed, see leave(). */
 export interface Session {
@@ -19,9 +19,12 @@ interface Following {
   left: boolean // the user went to another page before it opened
   away: boolean // the same, even if they came back since
   stopping: boolean // the user pressed Stop before it opened
+  stopped: boolean // the user pressed Stop
 }
 const turns = new Map<string, Following>()
 const listeners = new Set<() => void>()
+let current: string | null = null // the open chat
+let missed = false // its stream was dropped, or not opened, because the tab is hidden
 const EMPTY: Session = { messages: [], phase: 'loading', error: null, speaker: null, refused: null }
 
 function set(id: string, change: Partial<Session>) {
@@ -36,10 +39,15 @@ export function useSession(id: string | null): Session | null {
   )
 }
 
+const hidden = () => typeof document !== 'undefined' && document.hidden
 const running = (id: string) => ['thinking', 'speaking'].includes(sessions.get(id)?.phase ?? '')
 
 /** Fetches the saved messages, showing the ones already here meanwhile. A running turn is left alone. `lost`: its stream just ended early. */
 export async function load(id: string, lost = false) {
+  if (!lost && current !== id) {
+    current = id
+    missed = false
+  }
   const turn = turns.get(id)
   if (turn) turn.left = false
   if (running(id)) return
@@ -68,6 +76,7 @@ export const startEmpty = (id: string) => set(id, { messages: [], phase: 'idle' 
 /** Stops the turn, whether this window sent it or it runs in the background. */
 export function stop(id: string) {
   const turn = turns.get(id)
+  if (turn) turn.stopped = true
   if (turn?.sent && !turn.open) {
     turn.stopping = true
     return
@@ -80,10 +89,48 @@ export function stop(id: string) {
  * so a stream for every working agent would leave none for anything else.
  */
 export function leave(id: string) {
+  if (current === id) current = null
   const turn = turns.get(id)
   if (!turn) return
   if (turn.open) forget(id)
   else turn.left = turn.away = true // the answer may still be a refusal
+}
+
+/** All tabs share those 6 connections, so a hidden one doesn't stream either. Its chat stays as it was until it is shown again. */
+function pause(id: string) {
+  missed = true
+  turns.get(id)?.abort.abort()
+  turns.delete(id)
+}
+
+async function resume(id: string) {
+  await watch(id)
+  if (turns.has(id) || current !== id || !running(id)) return
+  set(id, { phase: 'idle', speaker: null }) // it ended meanwhile
+  await load(id, true)
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (!current) return
+    if (document.hidden) {
+      if (turns.get(current)?.open) pause(current)
+    } else if (missed) {
+      missed = false
+      void resume(current)
+    }
+  })
+}
+
+/** Index answers again, so what it couldn't load can be. */
+connection.back = async () => {
+  const id = current
+  if (!id || sessions.get(id)?.error !== GONE) return
+  set(id, { error: null })
+  await load(id)
+  const now = sessions.get(id)
+  if (current !== id || !now || now.error || running(id) || now.messages.at(-1)?.role !== 'user') return
+  set(id, { error: 'Index stopped before it replied.' }) // which also offers to try again
 }
 
 export function forget(id: string) {
@@ -130,10 +177,14 @@ export async function send(id: string, model: ModelChoice, turn: { content?: str
 }
 
 /** Shows the turn in progress, if there is one, until it ends. Does nothing if this window already follows one. */
-export async function watch(id: string, again = true): Promise<void> {
+export async function watch(id: string): Promise<void> {
   if (turns.has(id)) return
+  if (hidden()) {
+    missed = true
+    return
+  }
   const shown = sessions.get(id)?.messages ?? []
-  await follow(id, false, shown, shown, (signal) => watchTurn(id, signal), again).catch(() => {}) // nothing is running
+  await follow(id, false, shown, shown, (signal) => watchTurn(id, signal)).catch(() => {}) // nothing is running
 }
 
 /**
@@ -145,7 +196,7 @@ async function follow(
   open: (signal: AbortSignal) => Promise<AsyncIterable<ChatEvent[]>>, again = true,
 ): Promise<void> {
   let reply = null as Message | null // the one in progress; finished replies move to messages
-  const turn: Following = { abort: new AbortController(), sent, open: false, left: false, away: false, stopping: false }
+  const turn: Following = { abort: new AbortController(), sent, open: false, left: false, away: false, stopping: false, stopped: false }
   turns.set(id, turn)
   const has = () => !!(reply?.content || reply?.tools.length)
   /** Whether the server saves it. A card about an app it couldn't reach doesn't make a reply. */
@@ -154,12 +205,14 @@ async function follow(
   const finish = (error: string | null) =>
     set(id, { messages: counts() ? [...messages, reply!] : fallback, phase: 'idle', error, speaker: null })
 
-  let dropped = false
+  let opened = 0
   try {
     const events = await open(turn.abort.signal)
     turn.open = true
+    opened = Date.now()
     if (turn.stopping) stop(id)
     if (turn.left) leave(id)
+    else if (hidden()) pause(id)
     let finished = false
     for await (const batch of events) {
       if (turns.get(id) !== turn) return
@@ -205,17 +258,22 @@ async function follow(
   } catch (e) {
     if (turns.get(id) !== turn) return
     if (!turn.open) throw e
-    dropped = true
   } finally {
     if (turns.get(id) === turn) turns.delete(id)
   }
   if (!sessions.has(id)) return
-  // The turn was stopped, or only the connection was lost. The server knows which.
+  // The turn was stopped, or only the connection was lost: a hosted Index ends each after some minutes. The server knows which.
+  if (!turn.stopped && (again || Date.now() - opened > 5000)) {
+    if (hidden()) return pause(id)
+    try {
+      return await follow(id, false, messages, fallback, (signal) => watchTurn(id, signal), false)
+    } catch { /* nothing is running, or it can't be reached */ }
+    if (!sessions.has(id)) return
+  }
   if (reply) {
     const tools = reply.tools.map((t): ToolRun => (t.status === 'waiting' || t.status === 'running' ? { ...t, status: 'stopped' } : t))
     reply = { ...reply, status: 'stopped', tools }
   }
   finish(null)
-  await load(id, true)
-  if (dropped && again) await watch(id, false) // after that, the next poll tries
+  await load(id, true) // if the turn does go on, the next poll follows it
 }

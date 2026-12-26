@@ -3,28 +3,32 @@
 import getpass
 import json
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from sqlite3 import Connection
 from typing import Annotated, Literal
 from uuid import uuid4
 from zoneinfo import available_timezones
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from keyring.errors import KeyringError
 from pydantic import BaseModel, Field, StringConstraints, field_validator
+from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from ..core.apps import AppError, Apps, delete_secret, save_secret
 from ..core.chat import TurnError
 from ..core.routines import Scheduler
 from ..core.runs import Runs
-from ..database.db import connect, migrate
+from ..database.db import connect, data_dir, migrate
 from ..providers import registry
 from ..providers.base import ProviderError
+from . import hosted as hosting
 from . import memory, review, routines, skills
 
 DIST = Path(__file__).parents[2] / "apps" / "frontend" / "dist"
@@ -32,6 +36,7 @@ CSP = (
     "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; "
     "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
+NO_STORE = {"Cache-Control": "no-store"}  # chats must not end up in the browser's cache on disk
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 Head = Literal["small", "capsule", "big", "block", "pebble", "drop", "dome", "loaf"]
@@ -173,17 +178,49 @@ def stream(events: AsyncIterator[dict]) -> StreamingResponse:
             async for event in events:
                 yield json.dumps(event) + "\n"
 
-    return StreamingResponse(lines(), media_type="application/x-ndjson")
+    return StreamingResponse(lines(), media_type="application/x-ndjson", headers=NO_STORE)
 
 
-def create_app(token: str) -> FastAPI:
+@dataclass(frozen=True)
+class Hosted:
+    """For an Index on a server of the user's, reached only through a gateway that signs the user in."""
+
+    hosts: list[str]  # the names this server is reached by
+    secret_key: str = field(repr=False)  # opens the file with the API keys; at least 32 characters
+
+
+class RequireToken:
+    """Refuses every request without the token, whatever it asks for, before reading its body."""
+
+    def __init__(self, app, token: str):
+        self.app, self.token = app, token.encode()
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "lifespan":
+            sent = Headers(scope=scope).get("x-index-token", "")
+            if not secrets.compare_digest(sent.encode("latin-1"), self.token):
+                return await JSONResponse({"detail": "Not authorized"}, 401)(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hosted | None = None) -> FastAPI:
+    """`quit` ends the program. Pass it when closing the window doesn't, and the interface offers it."""
+    if hosted:
+        from ..core import keys  # a local Index uses the OS credential store
+
+        keys.install(data_dir() / "keys.bin", hosted.secret_key)
     migrate()
+    if hosted:  # commands are off until the user allows them, also if the data comes from a local Index
+        with connect() as db:
+            db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('execution', '\"never\"')")
+            db.execute("UPDATE settings SET value = '\"never\"' WHERE key = 'execution' AND value = '\"always\"'")
 
-    def authorize(x_index_token: Annotated[str, Header()] = "") -> None:
+    def authorize(response: Response, x_index_token: Annotated[str, Header()] = "") -> None:
         if not secrets.compare_digest(x_index_token.encode(), token.encode()):
             raise HTTPException(401, "Not authorized")
+        response.headers.update(NO_STORE)
 
-    apps = Apps()
+    apps = Apps(hosted=bool(hosted))
     runs = Runs(apps)
     scheduler = Scheduler(runs)
 
@@ -197,11 +234,27 @@ def create_app(token: str) -> FastAPI:
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.scheduler = scheduler
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])  # blocks DNS rebinding
-    api = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", *(hosted.hosts if hosted else [])])  # blocks DNS rebinding
+    if hosted:
+        app.add_middleware(RequireToken, token=token)
+
+    @app.exception_handler(RequestValidationError)
+    def invalid(_, e: RequestValidationError) -> Response:
+        """FastAPI's own answer, without the rejected input: it may be a key, or text that can't be encoded."""
+        detail = [{k: x[k] for k in ("type", "loc", "msg")} for x in e.errors()]
+        return Response(json.dumps({"detail": detail}), 422, media_type="application/json")
+
+    api = APIRouter(prefix="/api", dependencies=[Depends(authorize), Depends(hosting.seen)])
 
     @api.get("/health")
     def health() -> dict:
+        return {"ok": True, "can_quit": quit is not None, "hosted": bool(hosted)}
+
+    @api.post("/quit")
+    def quit_index(after: BackgroundTasks) -> dict:
+        if not quit:
+            raise HTTPException(404, "Not found")
+        after.add_task(quit)  # once the answer is sent
         return {"ok": True}
 
     # Providers
@@ -419,6 +472,8 @@ def create_app(token: str) -> FastAPI:
 
     @api.get("/search")
     def search(q: str) -> list[dict]:
+        if "\0" in q:  # it would end the query early
+            raise HTTPException(400, "The search has a character that can't be searched for")
         terms = q.split()[:20]
         if not terms:
             return []
@@ -544,13 +599,15 @@ def create_app(token: str) -> FastAPI:
 
     @api.patch("/settings")
     def set_settings(s: Settings) -> None:
+        if hosted and s.execution == "always":
+            raise HTTPException(400, "A hosted Index always asks before it runs a command")
         with connect() as db:
             for key, value in s.model_dump(exclude_unset=True).items():
                 if value is None and key != "primary_agent_id":  # the only setting that can be cleared
                     continue
                 db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, json.dumps(value)))
 
-    for module in (memory, review, routines, skills):
+    for module in (hosting, memory, review, routines, skills):
         api.include_router(module.router)
     app.include_router(api)
 
@@ -560,7 +617,7 @@ def create_app(token: str) -> FastAPI:
         @app.get("/")
         def index() -> FileResponse:
             return FileResponse(
-                DIST / "index.html", headers={"Content-Security-Policy": CSP, "Cache-Control": "no-store"}
+                DIST / "index.html", headers={"Content-Security-Policy": CSP, **NO_STORE}
             )
 
     return app

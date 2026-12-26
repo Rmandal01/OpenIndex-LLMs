@@ -25,6 +25,10 @@ CloseApplications=yes
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"
 
+; Files a new version no longer has would otherwise stay behind.
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "..\build\app\Index\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 

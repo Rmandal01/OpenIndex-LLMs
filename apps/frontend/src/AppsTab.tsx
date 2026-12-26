@@ -1,6 +1,6 @@
 import { Monitor, RefreshCw } from 'lucide-react'
-import { useState } from 'react'
-import { api, type App } from './api'
+import { useEffect, useState } from 'react'
+import { api, hosted, type App, type Settings } from './api'
 import { Tile } from './Tile'
 import { ConfirmButton } from './ui'
 
@@ -16,7 +16,10 @@ interface Preset {
   custom?: boolean
 }
 
+const HERE = hosted ? "Index's machine" : 'this computer'
+
 // Each remote address was checked to answer as an MCP server that asks for sign-in.
+// The two that download a server name its version, so a bad new release can't reach users by itself.
 const PRESETS: Preset[] = [
   { name: 'Notion', description: 'Pages and databases in your workspace', transport: 'http', url: 'https://mcp.notion.com/mcp', auth: 'oauth' },
   { name: 'Linear', description: 'Issues, projects and cycles', transport: 'http', url: 'https://mcp.linear.app/mcp', auth: 'oauth' },
@@ -25,9 +28,9 @@ const PRESETS: Preset[] = [
   { name: 'Vercel', description: 'Projects, deployments and logs', transport: 'http', url: 'https://mcp.vercel.com', auth: 'oauth' },
   { name: 'GitHub', description: 'Repositories, issues and pull requests. Needs a personal access token', transport: 'http', url: 'https://api.githubcopilot.com/mcp/', auth: 'token' },
   { name: 'Stripe', description: 'Payments, customers and invoices. Needs a secret or restricted key', transport: 'http', url: 'https://mcp.stripe.com', auth: 'token' },
-  { name: 'Files', description: 'Read and write files in one folder on this computer. Needs Node.js', transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem'], folder: true },
-  { name: 'Web pages', description: 'Fetch web pages and read them as text. Needs uv', transport: 'stdio', command: 'uvx', args: ['mcp-server-fetch'] },
-  { name: 'Custom', description: 'Any MCP server: a command that runs on this computer, or a URL', transport: 'stdio', custom: true },
+  { name: 'Files', description: `Read and write files in one folder on ${HERE}. Needs Node.js`, transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem@2.4.3'], folder: true },
+  { name: 'Web pages', description: 'Fetch web pages and read them as text. Needs uv', transport: 'stdio', command: 'uvx', args: ['mcp-server-fetch==2026.12.11'] },
+  { name: 'Custom', description: `Any MCP server: a command that runs on ${HERE}, or a URL`, transport: 'stdio', custom: true },
 ]
 
 /** Splits a command line into words. Double quotes keep spaces together; backslashes are kept as they are. */
@@ -44,12 +47,16 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
   const [form, setForm] = useState<Form | null>(null)
   const [busy, setBusy] = useState<string | null>(null) // the id (or 'new') of the app being connected
   const [error, setError] = useState<string | null>(null)
+  const [commands, setCommands] = useState(!hosted) // a hosted Index runs local apps only if commands are allowed
+  useEffect(() => { if (hosted) api.get<Settings>('/settings').then((s) => setCommands(s.execution === 'ask'), () => {}) }, [])
+  // A hosted Index can't open the browser sign-in page.
+  const presets = PRESETS.filter((p) => !hosted || p.custom || (p.auth !== 'oauth' && (p.transport === 'http' || commands)))
   const matches = (p: { name: string; description?: string }) => `${p.name} ${p.description ?? ''}`.toLowerCase().includes(query)
 
   const start = (p: Preset) => {
     setError(null)
     setForm({
-      preset: p, name: p.custom ? '' : p.name, transport: p.transport, command: p.command ? [p.command, ...(p.args ?? [])].join(' ') : '',
+      preset: p, name: p.custom ? '' : p.name, transport: p.custom && !commands ? 'http' : p.transport, command: p.command ? [p.command, ...(p.args ?? [])].join(' ') : '',
       env: '', url: p.url ?? '', auth: p.auth ?? 'none', token: '', folder: '',
     })
   }
@@ -86,18 +93,19 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
     <div className="overflow-y-auto px-8 pb-8">
       <p className="mb-5 text-muted">
         Apps give agents tools: reading your issues, searching your files, fetching pages. Choose which apps each agent can use on its page. Agents ask before each tool call.
+        {hosted && ` Apps that sign in through a browser can't be connected here.${commands ? '' : ' Apps that run a command need commands turned on in Settings, which we don\'t recommend.'}`}
       </p>
 
       {apps.filter(matches).length > 0 && (
         <section className="mb-6">
           <h3 className="mb-2 font-semibold">Connected</h3>
-          <div className="grid gap-x-8 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-x-8 sm:grid-cols-2">
             {apps.filter(matches).map((a) => (
               <div key={a.id} className="py-2.5">
                 <div className="flex items-center gap-3">
                   <Tile name={a.name} url={a.url} />
                   <span className="min-w-0 flex-1">
-                    <span className="flex items-center gap-1.5">{a.name}{a.transport === 'stdio' && <Monitor size={12} className="text-muted" aria-label="Runs on this computer" />}</span>
+                    <span className="flex items-center gap-1.5">{a.name}{a.transport === 'stdio' && <Monitor size={12} className="text-muted" aria-label={`Runs on ${HERE}`} />}</span>
                     <span className="block truncate text-xs text-muted" title={a.error ?? undefined}>
                       {busy === a.id ? (a.auth === 'oauth' ? 'Finish signing in in your browser' : 'Connecting')
                         : a.state === 'connected' ? `${a.tools.length} ${a.tools.length === 1 ? 'tool' : 'tools'}` : a.state === 'error' ? `Not connected: ${a.error}` : 'Connects when an agent uses it'}
@@ -122,9 +130,9 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
 
       <section>
         <h3 className="mb-2 font-semibold">Apps</h3>
-        {PRESETS.filter(matches).length === 0 && <p className="py-4 text-muted">No app matches “{query}”.</p>}
-        <div className="grid gap-x-8 sm:grid-cols-2">
-          {PRESETS.filter(matches).map((p) => {
+        {presets.filter(matches).length === 0 && <p className="py-4 text-muted">No app matches “{query}”.</p>}
+        <div className="grid grid-cols-1 gap-x-8 sm:grid-cols-2">
+          {presets.filter(matches).map((p) => {
             const editing = form?.preset === p
             return (
               <div key={p.name} className={editing ? 'py-2.5 sm:col-span-2' : 'py-2.5'}>
@@ -139,12 +147,12 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
                     : !editing && <button className="btn !h-8 !px-3 text-xs" onClick={() => start(p)}>Connect</button>}
                 </div>
                 {editing && form && (
-                  <form className="mt-3 flex flex-col gap-2 pl-[52px]" onSubmit={(e) => { e.preventDefault(); void submit(form) }}>
+                  <form className="mt-3 flex flex-col gap-2 sm:pl-[52px]" onSubmit={(e) => { e.preventDefault(); void submit(form) }}>
                     {p.custom && (
                       <div className="grid gap-2 sm:grid-cols-2">
                         <input autoFocus required maxLength={80} className="field" placeholder="Name" aria-label="Name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
                         <select className="field" aria-label="How it connects" value={form.transport} onChange={(e) => setForm({ ...form, transport: e.target.value as App['transport'] })}>
-                          <option className="bg-raised" value="stdio">A command on this computer</option>
+                          {commands && <option className="bg-raised" value="stdio">A command on {HERE}</option>}
                           <option className="bg-raised" value="http">A URL</option>
                         </select>
                       </div>
@@ -155,11 +163,13 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
                           value={form.command} onChange={(e) => setForm({ ...form, command: e.target.value })} />
                         <textarea rows={2} className="field resize-none font-mono text-xs" aria-label="Environment variables" placeholder={'Environment variables, one per line (optional)\nAPI_KEY=...'}
                           value={form.env} onChange={(e) => setForm({ ...form, env: e.target.value })} />
-                        <p className="text-xs text-muted">This runs the command on your computer with your permissions. Only add servers you trust. Environment variables are kept in the system's credential store.</p>
+                        <p className="text-xs text-muted">{hosted
+                          ? "This runs the command on Index's private Vercel machine, where it can reach your chats and API keys. Only add servers you trust. Environment variables are kept encrypted there."
+                          : "This runs the command on your computer with your permissions. Only add servers you trust. Environment variables are kept in the system's credential store."}</p>
                       </>
                     )}
                     {p.folder && (
-                      <input autoFocus required className="field font-mono text-xs" placeholder="C:\Users\you\Documents" aria-label="Folder"
+                      <input autoFocus required className="field font-mono text-xs" placeholder={hosted ? '/home/index/files' : 'C:\\Users\\you\\Documents'} aria-label="Folder"
                         value={form.folder} onChange={(e) => setForm({ ...form, folder: e.target.value })} />
                     )}
                     {form.transport === 'http' && (
@@ -169,7 +179,7 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
                             <input required type="url" className="field" placeholder="https://example.com/mcp" aria-label="URL" value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} />
                             <select className="field sm:w-48" aria-label="Sign-in" value={form.auth} onChange={(e) => setForm({ ...form, auth: e.target.value as App['auth'] })}>
                               <option className="bg-raised" value="none">No sign-in</option>
-                              <option className="bg-raised" value="oauth">Sign in with browser</option>
+                              {!hosted && <option className="bg-raised" value="oauth">Sign in with browser</option>}
                               <option className="bg-raised" value="token">Token</option>
                             </select>
                           </>
