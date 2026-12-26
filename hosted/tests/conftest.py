@@ -4,6 +4,7 @@ import secrets
 import socket
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -14,6 +15,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from auth import hashed
 from cloud import Box, Stored
+from people import _save
 from gateway import create_app
 
 HOST = "index.example.com"
@@ -76,6 +78,19 @@ def fake_index(cloud: "FakeCloud", token: str) -> FastAPI:
             return JSONResponse({"detail": "disk full"}, 500)
         return Response(cloud.backup, media_type="application/vnd.sqlite3")
 
+    @app.get("/api/whoami")
+    def whoami():
+        return {"id": cloud.id}
+
+    @app.get("/api/apps")
+    def apps():
+        return [{"id": a, "url": None if a == "local" else f"https://{a}.{'example.com' if a == 'notion' else 'googleapis.com'}/mcp"} for a in cloud.apps]
+
+    @app.delete("/api/apps/{app}")
+    def disconnect(app: str):
+        cloud.apps.remove(app)
+        return {"access_left": cloud.access_left}
+
     @app.get("/api/stream")
     async def stream():
         async def lines():
@@ -112,12 +127,17 @@ def fake_index(cloud: "FakeCloud", token: str) -> FastAPI:
 
 
 class FakeCloud:
-    def __init__(self):
+    """A sandbox, and a part of the store. Friends' have the same store below a prefix of their own."""
+
+    def __init__(self, id="", owner=None):
+        self.id, self.owner, self.prefix = id, owner or self, f"person/{id}/" if id else ""
+        self.friends: dict[str, FakeCloud] = {}
+        self.apps, self.access_left, self.slept, self.destroyed = [], False, 0.0, False
         self.port = free_port()  # like a real sandbox, it keeps its address
         self.status, self.url, self.process = "stopped", f"http://127.0.0.1:{self.port}", None
         self.began, self.limit, self.started = time.time(), 3600, None
-        self.stored: dict[str, Stored] = {}
-        self.data: dict[str, bytes] = {}
+        self.stored: dict[str, Stored] = owner.stored if owner else {}
+        self.data: dict[str, bytes] = owner.data if owner else {}
         self.calls: list = []
         self.starts: list[dict] = []
         self.requests: list = []
@@ -126,6 +146,21 @@ class FakeCloud:
         self.used = 0
         self.sick, self.slow, self.broken = False, 0.0, False
         self.closed = threading.Event()
+
+    def person(self, id):
+        assert not self.id
+        return self.friends.setdefault(id, FakeCloud(id, self))
+
+    async def awake(self, since):
+        return self.slept + (time.time() - max(self.began, since) if self.status == "running" else 0)
+
+    async def destroy(self):
+        assert self.id
+        self.crash()
+        self.status, self.destroyed = "stopped", True
+
+    async def read(self, name):
+        return self.data[self.prefix + name]
 
     def use(self, headers):
         self.used += 1
@@ -138,6 +173,7 @@ class FakeCloud:
         return Box("running", self.url, self.began, self.began + self.limit)
 
     async def resume(self):
+        assert not self.destroyed
         self.calls.append("resume")
         await asyncio.sleep(self.slow)
         self.status, self.began = "running", time.time()
@@ -162,10 +198,14 @@ class FakeCloud:
         self.limit += seconds
 
     async def names(self, prefix):
-        return [s for n, s in sorted(self.stored.copy().items()) if n.startswith(prefix)]
+        return [
+            replace(s, name=n.removeprefix(self.prefix))
+            for n, s in sorted(self.stored.copy().items()) if n.startswith(self.prefix + prefix)
+        ]
 
     async def add(self, name, data):
         await asyncio.sleep(0)
+        name = self.prefix + name
         new = Stored(name, time.time(), secrets.token_hex(4))
         if self.stored.setdefault(name, new) is not new:  # in one step, because every gateway has its own thread
             return None
@@ -176,7 +216,7 @@ class FakeCloud:
         await self.add(name, b"".join([c async for c in chunks]))
 
     async def remove(self, names, tag=None):
-        for name in names:
+        for name in [self.prefix + name for name in names]:
             if name in self.stored and tag in (None, self.stored[name].tag):
                 del self.stored[name]
 
@@ -188,17 +228,19 @@ class FakeCloud:
         self.process = self.started = None
 
     def put(self, name, age=0.0):
+        name = self.prefix + name
         self.stored[name] = Stored(name, time.time() - age, secrets.token_hex(4))
 
     def having(self, prefix):
-        return [n for n in sorted(self.stored) if n.startswith(prefix)]
+        return [n.removeprefix(self.prefix) for n in sorted(self.stored) if n.startswith(self.prefix + prefix)]
 
 
 @pytest.fixture
 def cloud():
     cloud = FakeCloud()
     yield cloud
-    cloud.crash()
+    for x in (cloud, *cloud.friends.values()):
+        x.crash()
 
 
 @pytest.fixture
@@ -232,14 +274,25 @@ ORIGIN = {"Origin": f"https://{HOST}"}
 
 @pytest.fixture
 def signed_in(gateway):
-    def make():
-        client = gateway()
-        res = client.post("/login", data={"password": PASSWORD}, headers=ORIGIN)
+    def make(name="", password=PASSWORD, client=None):
+        client = client or gateway()
+        res = client.post("/login", data={"name": name, "password": password}, headers=ORIGIN)
         assert res.status_code == 303 and res.headers["location"] == "/"
         # The jar keeps Secure cookies from plain HTTP, which these tests use.
         client.headers["Cookie"] = res.headers["set-cookie"].split(";")[0]
         client.headers.update({**ORIGIN, "X-Index-Wake": "1"})
         return client
+
+    return make
+
+
+@pytest.fixture
+def invite(cloud):
+    """Makes a friend as people.py does, but without a real sandbox. Their password is their name and "!"."""
+    def make(name):
+        id = secrets.token_hex(8)
+        asyncio.run(_save(cloud, id, name, hashed(name + "!")))
+        return cloud.person(id)
 
     return make
 

@@ -75,6 +75,74 @@ def test_real_failures_are_not_hidden(store):
             asyncio.run(cloud.remove(["stuck"], tag))
 
 
+def test_a_friends_part_of_the_store_is_apart(store, monkeypatch):
+    owner = VercelCloud("index")
+    ann, bob = owner.person("a" * 16), owner.person("b" * 16)
+    assert (ann.name, ann.prefix) == (f"index-{'a' * 16}", f"person/{'a' * 16}/")
+
+    async def get_blob(name, access):
+        assert access == "private" and name in store
+        return SimpleNamespace(body=name.encode())
+
+    class Upload:
+        def __init__(self, name, **_):
+            self.name = name
+
+        async def __aenter__(self):
+            return self
+
+        async def upload_part(self, _):
+            pass
+
+        async def __aexit__(self, *_):
+            store[self.name] = "t"
+
+    blob = sys.modules["vercel"].blob
+    blob.get_blob, blob.multipart_upload_blob = get_blob, Upload
+
+    async def chunks():
+        yield b"x"
+
+    async def go():
+        for cloud in (owner, ann, bob):
+            assert await cloud.add("lock", b"-") and await cloud.add("lock", b"-") is None
+            await cloud.upload("backup/1", chunks())
+            assert [s.name for s in await cloud.names("backup/")] == ["backup/1"]
+            assert await cloud.read("lock") == cloud.prefix.encode() + b"lock"
+        assert [s.name for s in await ann.names("")] == ["lock", "backup/1"]
+        await ann.remove(["lock", "backup/1"])
+        assert not await ann.names("") and len(store) == 4
+        await bob.remove(["lock"], (await bob.names("lock"))[0].tag)
+        assert set(store) == {"lock", "backup/1", f"{bob.prefix}backup/1"}
+        with pytest.raises(ValueError):
+            await owner.destroy()
+
+    asyncio.run(go())
+
+
+def test_how_long_a_sandbox_was_awake(monkeypatch):
+    now = 1_000_000.0
+    monkeypatch.setattr("cloud.time.time", lambda: now)
+
+    def session(began, ended, status="stopped"):
+        return SimpleNamespace(started_at=began and began * 1000, stopped_at=ended and ended * 1000, status=status)
+
+    asked = []
+
+    async def query_sessions(**options):
+        asked.append(options)
+        for s in (
+            session(now - 100, None, "running"), session(None, None, "failed"), session(now - 300, None, "failed"),
+            session(now - 1000, now - 800), session(now - 5000, now - 1900), session(now - 9000, now - 6000),
+        ):
+            yield s
+
+    monkeypatch.setitem(sys.modules, "vercel", SimpleNamespace(sandbox=SimpleNamespace(query_sessions=query_sessions)))
+    assert asyncio.run(VercelCloud("x").awake(now - 2000)) == 100 + 200 + 100
+    assert asyncio.run(VercelCloud("x").awake(now - 1000)) == 100 + 200
+    assert asked[0] == {"name": "x", "sort_order": "desc"}
+
+
 def token(**claims):
     return "e30." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + ".x"
 

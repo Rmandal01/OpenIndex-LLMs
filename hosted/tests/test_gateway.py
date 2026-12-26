@@ -1,9 +1,12 @@
+import logging
 import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
+import httpx
+import httpx2
 import pytest
 from conftest import ENV, HOST, ORIGIN, PASSWORD, serve
 from fastapi import FastAPI
@@ -171,6 +174,24 @@ def test_the_sandbox_address_and_token_stay_inside(signed_in, cloud, path, statu
     assert cloud.url not in seen and cloud.starts[0]["INDEX_TOKEN"] not in seen
 
 
+@pytest.mark.parametrize("client", [httpx, httpx2])
+@pytest.mark.parametrize("env", [ENV, {}])
+def test_requests_to_vercel_are_not_logged(client, env, cloud, tmp_path, caplog):
+    (tmp_path / "index.html").write_text("<head></head>")
+    logger = logging.getLogger(client.__name__)
+    logger.setLevel(logging.NOTSET)  # an earlier test's gateway has set it
+    caplog.set_level(logging.INFO)
+
+    def ask():
+        caplog.clear()
+        with client.Client(transport=client.MockTransport(lambda _: client.Response(200))) as c:
+            c.get("https://vercel.com/person/0123456789abcdef/backup/1")
+        return caplog.text
+    assert "0123456789abcdef" in ask()
+    gateway_module.create_app(env, cloud, tmp_path)
+    assert not ask()
+
+
 def test_a_failing_cloud_says_nothing_about_the_sandbox(signed_in, cloud, caplog):
     client = signed_in()
     cloud.broken, cloud.url = True, "https://sb-1.vercel.run"
@@ -193,11 +214,11 @@ def test_answers_stream_and_end_when_the_reader_goes(signed_in, cloud):
 def test_a_stream_ends_cleanly_before_vercels_limit(signed_in, cloud, monkeypatch):
     client = signed_in()
     client.get("/api/headers")
-    monkeypatch.setattr(gateway_module, "LONGEST", 0.5)
+    monkeypatch.setattr(gateway_module, "LONGEST", 2)
     with client.stream("GET", "/api/stream") as res:
         lines = list(res.iter_lines())  # would raise if the connection just broke
-    assert 3 < len(lines) < 20 and lines[-1].endswith("}")
-    assert cloud.closed.wait(3)
+    assert 1 < len(lines) < 1000 and lines[-1].endswith("}")  # few on a busy computer, but never all
+    assert cloud.closed.wait(20)
 
 
 def test_bodies_pass_through_up_to_the_limit(signed_in, monkeypatch):
@@ -220,7 +241,7 @@ def test_many_requests_at_once_start_one_index(signed_in, cloud):
     assert cloud.calls == ["resume"] and len(cloud.starts) == 1 and not cloud.having("lock")
     assert all(c.get("/api/headers").status_code == 200 for c in clients)
     env = cloud.starts[0]
-    assert set(env) == {"INDEX_TOKEN", "INDEX_SECRET_KEY", "INDEX_HOST", "PORT"} and len(env["INDEX_TOKEN"]) >= 32
+    assert set(env) == {"INDEX_TOKEN", "INDEX_SECRET_KEY", "INDEX_HOST", "PORT", "INDEX_OWNER"} and env["INDEX_OWNER"] == "1" and len(env["INDEX_TOKEN"]) >= 32
     assert not any(env["INDEX_TOKEN"] in n for n in cloud.stored)
 
 

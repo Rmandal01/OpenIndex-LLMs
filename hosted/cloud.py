@@ -7,6 +7,9 @@ import asyncio
 import base64
 import json
 import os
+import shlex
+import sys
+import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -45,6 +48,11 @@ class Stored:
 
 
 class Cloud(Protocol):
+    """One person's sandbox and their part of the store. The owner's part is the whole store."""
+
+    def person(self, id: str) -> "Cloud":
+        """The same for a friend. Its names are all below `person/<id>/`, and nothing it is asked for reaches further."""
+
     def use(self, headers: Mapping[str, str]) -> None:
         """Takes the credentials that Vercel sends along with a request. Raises ValueError if they aren't this project's."""
 
@@ -63,7 +71,16 @@ class Cloud(Protocol):
 
     async def extend(self, seconds: int) -> None: ...
 
+    async def awake(self, since: float) -> float:
+        """For how many seconds the sandbox ran since then."""
+
+    async def destroy(self) -> None:
+        """Deletes a friend's sandbox with everything in it. Refuses to delete the owner's."""
+
     async def names(self, prefix: str) -> list[Stored]: ...
+
+    async def read(self, name: str) -> bytes:
+        """What is stored. Vercel may answer with an older version for a minute, so a name must never get new content."""
 
     async def add(self, name: str, data: bytes) -> str | None:
         """Stores something new and returns its tag, or None if the name is taken. Only one of two callers succeeds."""
@@ -73,6 +90,19 @@ class Cloud(Protocol):
 
     async def remove(self, names: Sequence[str], tag: str | None = None) -> None:
         """With a tag, only if the one stored still has it."""
+
+
+def owners_computer() -> "VercelCloud":
+    """The owner's sandbox and store, for the scripts. Ends with what to do if Vercel's access isn't there."""
+    if missing := [name for name in ("VERCEL_OIDC_TOKEN", "BLOB_STORE_ID") if not os.environ.get(name)]:
+        sys.exit(
+            f"{' and '.join(missing)} missing, so nothing was done. Run this in hosted/, through Vercel's command line:\n\n"
+            f"    vercel env run -- uv run python {shlex.join([os.path.basename(sys.argv[0]), *sys.argv[1:]])}\n\n"
+            "If BLOB_STORE_ID is still missing then, let this project's development use the store, which is needed once"
+            " (it must not add BLOB_READ_WRITE_TOKEN):\n\n"
+            "    vercel storage connect NAME_OF_THE_STORE --environment development"
+        )
+    return VercelCloud("index")
 
 
 @asynccontextmanager
@@ -88,8 +118,11 @@ async def ended_is_fine() -> AsyncIterator[None]:
 
 
 class VercelCloud:
-    def __init__(self, name: str):
-        self.name = name
+    def __init__(self, name: str, prefix: str = ""):
+        self.name, self.prefix = name, prefix
+
+    def person(self, id: str) -> "VercelCloud":
+        return VercelCloud(f"index-{id}", f"person/{id}/")
 
     def use(self, headers: Mapping[str, str]) -> None:
         from vercel.headers import set_headers
@@ -188,16 +221,52 @@ class VercelCloud:
         if session:
             await session.extend_execution_time_limit(seconds)
 
+    async def awake(self, since: float) -> float:
+        from vercel import sandbox
+
+        total = 0.0
+        async for session in sandbox.query_sessions(name=self.name, sort_order="desc"):
+            if not session.started_at:
+                continue
+            began = session.started_at / 1000
+            ended = session.stopped_at / 1000 if session.stopped_at else None
+            if ended is None:  # one that failed may never get an end
+                ended = time.time() if self._status(session) in ("running", "stopping", "snapshotting") else began
+            if began <= since:
+                return total + max(0.0, ended - since)
+            total += ended - began
+        return total
+
+    async def destroy(self) -> None:
+        if not self.prefix:
+            raise ValueError("this is the owner's sandbox")
+        from vercel import sandbox
+        from vercel.sandbox import SandboxApiError
+
+        try:
+            await (await sandbox.get_sandbox(name=self.name)).destroy(delete_orphan_snapshots=True)
+        except SandboxApiError as e:
+            if e.status_code != 404:
+                raise
+
     async def names(self, prefix: str) -> list[Stored]:
         from vercel import blob
 
-        return [Stored(b.pathname, b.uploaded_at.timestamp(), b.etag) async for b in blob.query_blobs(prefix=prefix)]
+        return [
+            Stored(b.pathname.removeprefix(self.prefix), b.uploaded_at.timestamp(), b.etag)
+            async for b in blob.query_blobs(prefix=self.prefix + prefix)
+        ]
+
+    async def read(self, name: str) -> bytes:
+        from vercel import blob
+
+        return (await blob.get_blob(self.prefix + name, access="private")).body
 
     async def add(self, name: str, data: bytes) -> str | None:
         from vercel import blob
 
         try:
-            return (await blob.put_blob(name, data, access="private", content_type="application/octet-stream")).etag
+            return (await blob.put_blob(self.prefix + name, data, access="private", content_type="application/octet-stream")).etag
         except blob.BlobError:  # Vercel has no error of its own for a name that is taken
             if any(s.name == name for s in await self.names(name)):
                 return None
@@ -206,7 +275,7 @@ class VercelCloud:
     async def upload(self, name: str, chunks: AsyncIterator[bytes]) -> None:
         from vercel import blob
 
-        async with blob.multipart_upload_blob(name, access="private", content_type="application/octet-stream") as upload:
+        async with blob.multipart_upload_blob(self.prefix + name, access="private", content_type="application/octet-stream") as upload:
             part = bytearray()
             async for chunk in chunks:
                 part += chunk
@@ -222,7 +291,7 @@ class VercelCloud:
         for i in range(0, len(names), 1000):
             some = list(names[i:i + 1000])
             try:
-                await blob.delete_blob(some, if_match=tag)
+                await blob.delete_blob([self.prefix + name for name in some], if_match=tag)
             except blob.BlobError:  # with a tag, Vercel also refuses a name that is already gone
                 if tag is None or any(s.name in some and s.tag == tag for s in await self.names(some[0])):
                     raise

@@ -7,7 +7,9 @@ import hmac
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Mapping
+import time
+from collections.abc import AsyncIterator, Coroutine, Mapping
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -18,7 +20,8 @@ from starlette.datastructures import Headers, MutableHeaders
 
 from auth import COOKIE, SESSION, WINDOW, Config, ConfigError, Tries, matches, session, signed_in
 from cloud import Cloud
-from lifecycle import Lifecycle, Server, Unavailable
+from lifecycle import CHECK, DAILY, DAY, OPEN, Lifecycle, Server, Spent, Unavailable
+from people import NOBODY, People, key
 
 log = logging.getLogger("gateway")
 
@@ -37,6 +40,7 @@ PAGE_CSP = (  # the same as in backend/api/app.py
     "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
 LOGIN_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+PRIVACY = Path(__file__).parent / "privacy.html"  # a whole page, without scripts
 LOGIN = """<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
@@ -52,13 +56,17 @@ LOGIN = """<!doctype html>
   button { background: light-dark(#1b1b1b, #ececec); color: light-dark(#fff, #161616); border-color: transparent; cursor: pointer }
   :focus-visible { outline: 2px solid light-dark(#1b1b1b, #ececec); outline-offset: 2px }
   p { margin: 0; font-size: .875rem; color: light-dark(#b3261e, #ff9d94) }
+  a { font-size: .875rem; color: inherit }
 </style>
 <form method="post" action="/login">
   <h1>Sign in to Index</h1>
+  <label for="name">Name, if you were invited</label>
+  <input id="name" name="name" autocomplete="username" autocapitalize="none" spellcheck="false" autofocus>
   <label for="password">Password</label>
-  <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
   <!--error-->
   <button>Sign in</button>
+  <!--privacy-->
 </form>
 </html>
 """
@@ -109,6 +117,26 @@ SIGNED_IN = f"""<!doctype html>
 """
 
 
+SPENT = """<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Index</title>
+<link rel="icon" href="data:,">
+<style>STYLE</style>
+<p>TEXT</p>
+</html>
+""".replace("STYLE", SIGNED_IN_STYLE)
+
+
+def spent() -> str:
+    hours = int((DAY - time.time() % DAY) // 3600) + 1
+    return (
+        f"You've used Index for {DAILY // 3600} hours today, which is the limit for invited people. "
+        f"You can use it again in {hours} hour{'s' * (hours > 1)}, and your routines wait until then."
+    )
+
+
 def _hash(text: str) -> str:
     return f"'sha256-{base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()}'"
 
@@ -130,9 +158,17 @@ def refuse(status: int, detail: str, retry: int | None = None) -> JSONResponse:
     return JSONResponse({"detail": detail}, status, headers={"Retry-After": str(retry)} if retry else None)
 
 
+def privacy_page() -> str | None:
+    text = PRIVACY.read_text(encoding="utf-8") if PRIVACY.exists() else "[["
+    return None if "[[" in text else text  # which marks what is still open in a draft
+
+
 def login_page(error: str = "", status: int = 200) -> HTMLResponse:
     text = f'<p role="alert">{error}</p>' if error else ""
-    return HTMLResponse(LOGIN.replace("<!--error-->", text), status, {"Content-Security-Policy": LOGIN_CSP})
+    page = LOGIN.replace("<!--error-->", text)
+    if privacy_page():
+        page = page.replace("<!--privacy-->", '<a href="/privacy">What happens with your data</a>')
+    return HTMLResponse(page, status, {"Content-Security-Policy": LOGIN_CSP})
 
 
 class Guard:
@@ -163,7 +199,12 @@ class Guard:
             app = refuse(403, "This request came from another site")
         else:
             app = self.app
-        await app(scope, receive, answer)
+        scope["afterwards"] = []
+        try:
+            await app(scope, receive, answer)
+        finally:
+            for do in scope["afterwards"]:
+                do()
 
 
 def load_page(dist: Path) -> tuple[str, dict[str, Path]]:
@@ -176,7 +217,8 @@ def load_page(dist: Path) -> tuple[str, dict[str, Path]]:
 
 def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    logging.getLogger("httpx").setLevel(logging.WARNING)  # its info lines hold the sandbox's address
+    for name in ("httpx", "httpx2"):  # the second is the vercel package's
+        logging.getLogger(name).setLevel(logging.WARNING)  # the info lines hold sandboxes' addresses, friends' ids and names of stored files
     try:
         config = Config.read(env)
         page, assets = load_page(dist)
@@ -188,11 +230,33 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
     http = httpx.AsyncClient(
         trust_env=False, follow_redirects=False, timeout=httpx.Timeout(10, read=None),
         limits=httpx.Limits(max_connections=None), headers={"User-Agent": "index-gateway", "Accept-Encoding": "identity"},
+        # One sandbox could set a cookie for the domain it shares with the others, and it would be sent to them.
+        cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
     )
-    index, tries = Lifecycle(config, cloud, http), Tries(config, cloud)
+    tries, people = Tries(config, cloud), People(cloud)
+    indexes = {"": Lifecycle(config, cloud, http)}  # by the person's id; the owner has none
 
-    def known(request: Request) -> bool:
-        return signed_in(config, request.cookies.get(COOKIE))
+    def index_of(id: str) -> Lifecycle:
+        if id not in indexes:
+            indexes[id] = Lifecycle(config.of(id, ""), cloud.person(id), http)
+        return indexes[id]
+
+    async def known(request: Request) -> Config | None:
+        """Whose session this is. Raises if a friend's record can't be read; the owner's sign-in needs none."""
+        cookie = request.cookies.get(COOKIE) or ""
+        mine = config
+        if cookie.count(".") == 2:
+            if not (person := await people.get(cookie.partition(".")[0])):
+                return None
+            mine = config.of(person.id, person.password_hash)
+        return mine if signed_in(mine, cookie) else None
+
+    async def still_known(request: Request) -> bool:
+        try:
+            return await known(request) is not None
+        except Exception as e:  # noqa: BLE001 - a friend who may have been removed
+            log.error("The people can't be read: %s", type(e).__name__)
+            return False
 
     async def body(request: Request, limit: int) -> AsyncIterator[bytes]:
         size = 0
@@ -205,8 +269,8 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
     # Sign-in
 
     @app.get("/login")
-    def show_login(request: Request) -> Response:
-        return RedirectResponse("/", 303) if known(request) else login_page()
+    async def show_login(request: Request) -> Response:
+        return RedirectResponse("/", 303) if await still_known(request) else login_page()
 
     @app.post("/login")
     async def login(request: Request) -> Response:
@@ -217,19 +281,30 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
         # Set by Vercel, which drops one that the client sends.
         address = request.headers.get("x-vercel-forwarded-for", "").split(",")[0].strip() or "unknown"
         try:
-            if not await tries.allowed(address):
+            account = key(form.get("name", [""])[0])  # empty for the owner
+            if not await tries.allowed(address, account):
                 full = login_page(f"Too many wrong passwords. Try again in {WINDOW // 60} minutes.", 429)
                 full.headers["Retry-After"] = str(WINDOW)
                 return full
-            if not await asyncio.to_thread(matches, form.get("password", [""])[0], config.password_hash):
-                return login_page("That password isn't right.", 401)
-            await tries.clear(address)
+            mine = config
+            if account:
+                person = await people.named(account) or NOBODY  # as slow for a name nobody has
+                mine = config.of(person.id, person.password_hash)
+            if not await asyncio.to_thread(matches, form.get("password", [""])[0], mine.password_hash):
+                return login_page("That name or password isn't right. Leave the name empty if this Index is your own.", 401)
+            await tries.clear(address, account)
         except Exception as e:  # noqa: BLE001 - without the count, no password may be tried
             log.error("Signing in failed: %s", type(e).__name__)
             return login_page("Signing in doesn't work right now. Try again in a minute.", 503)
         response = RedirectResponse("/", 303)
-        response.set_cookie(COOKIE, session(config), max_age=SESSION, path="/", secure=True, httponly=True, samesite="strict")
+        response.set_cookie(COOKIE, session(mine), max_age=SESSION, path="/", secure=True, httponly=True, samesite="strict")
         return response
+
+    @app.get("/privacy")
+    def privacy() -> Response:
+        if not (text := privacy_page()):
+            return refuse(404, "Not found")
+        return HTMLResponse(text, headers={"Content-Security-Policy": LOGIN_CSP})
 
     @app.post("/logout")
     def logout() -> Response:
@@ -244,13 +319,43 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
             return refuse(401, "Not authorized")
         try:
             cloud.use(request.headers)
-            await tries.tidy()
-            return JSONResponse({"did": await index.tick()})
-        except Unavailable:
-            return JSONResponse({"did": "waiting"})
-        except Exception as e:  # noqa: BLE001 - the next minute tries again; the message may hold the sandbox's address
-            log.error("The minute's check failed: %s", type(e).__name__)
+        except ValueError:
             return refuse(500, "The check failed")
+        # All at once, so nobody waits for another's Index. There are never more than people.MOST friends.
+        owner, _, others = await asyncio.gather(
+            checked("the owner", index_of("").tick()), checked("old tries", tries.tidy()), checked("the friends", check_friends()),
+        )
+        if owner == "failed":
+            return refuse(500, "The check failed")
+        return JSONResponse({"did": owner, "others": others}, 500 if "failed" in (others, *others) else 200)
+
+    async def checked[T](whose: str, check: Coroutine[None, None, T]) -> T | str:
+        try:
+            async with asyncio.timeout(CHECK + 60):
+                return await check
+        except Unavailable:
+            return "waiting"
+        except Exception as e:  # noqa: BLE001 - the next minute tries again; the message may hold the sandbox's address
+            log.error("The minute's check of %s failed: %s", whose, type(e).__name__)
+            return "failed"
+
+    async def check_friends() -> list[str]:
+        there = await people.look()
+        if not there.people and not there.leaving:
+            return []
+        stored: dict[str, list[str]] = {}
+        for s in await cloud.names("person/"):
+            _, id, name = s.name.split("/", 2)
+            stored.setdefault(id, []).append(name)
+        return await asyncio.gather(
+            *(checked(id, index_of(id).check(stored.get(id, []))) for id, person in there.people.items() if person),
+            *(checked(id, disconnect(id)) for id in there.leaving),
+        )
+
+    async def disconnect(id: str) -> str:
+        await index_of(id).disconnect()
+        await people.note_disconnected(id)
+        return "disconnected"
 
     @app.get("/oauth/{issuer}/callback")
     def after_sign_in(issuer: str) -> Response:
@@ -263,18 +368,39 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
     @app.api_route("/{path:path}", methods=METHODS)
     async def rest(request: Request) -> Response:
         path = request.scope["path"]
-        if not known(request):
+        try:
+            mine = await known(request)
+        except Exception as e:  # noqa: BLE001 - whether this friend may still sign in isn't known
+            log.error("The people can't be read: %s", type(e).__name__)
+            return refuse(503, "Index can't be reached right now", 10)
+        if not mine:
             return RedirectResponse("/login", 303) if path == "/" else refuse(401, "Not authorized")
+        index = index_of(mine.id)
         if path == "/api" or path.startswith("/api/"):
-            return await proxy(request)
+            if mine.id:
+                if index.open >= OPEN:
+                    return refuse(429, "Index is doing too much at once. Close some of its tabs or try again in a moment.")
+                index.open += 1
+                request.scope["afterwards"].append(lambda: setattr(index, "open", index.open - 1))
+            return await proxy(request, index)
         if request.method in ("GET", "HEAD"):
             if path == "/":
+                if mine.id and await used_up(request, index):
+                    return HTMLResponse(SPENT.replace("TEXT", spent()), 429, {"Content-Security-Policy": LOGIN_CSP})
                 return HTMLResponse(page, headers={"Content-Security-Policy": PAGE_CSP})
             if path in assets:
                 return FileResponse(assets[path], headers={"Cache-Control": "private, max-age=3600"})
         return refuse(404, "Not found")
 
-    async def proxy(request: Request) -> Response:
+    async def used_up(request: Request, index: Lifecycle) -> bool:
+        try:
+            cloud.use(request.headers)
+            return await index.over() >= 0
+        except Exception as e:  # noqa: BLE001 - the page itself says what doesn't work
+            log.error("The time a friend used can't be read: %s", type(e).__name__)
+            return False
+
+    async def proxy(request: Request, index: Lifecycle) -> Response:
         ends = asyncio.get_running_loop().time() + LONGEST
         path = request.scope.get("raw_path") or request.scope["path"].encode()
         query = request.scope.get("query_string", b"")
@@ -289,28 +415,30 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
             # Nor may the end of an app's sign-in: any site can open that page, and Index forgets sign-ins when it sleeps.
             wake = request.headers.get("x-index-wake") == "1" if reading else path != CALLBACK.encode()
             server = await index.ready(wake=wake)
+        except Spent:
+            return refuse(429, spent())
         except Unavailable as e:
             return refuse(503, "Index is waking up" if e.waking else "Index is asleep", 2)
         except Exception as e:  # noqa: BLE001 - the message may hold the sandbox's address
             log.error("Index can't be reached: %s", type(e).__name__)
             return refuse(503, "Index can't be reached right now", 10)
         try:
-            return await forward(request, server, path, query, ends)
+            return await forward(request, index, server, path, query, ends)
         except TooLarge:
             return refuse(413, "That is too long to send")
         except (httpx.ConnectError, httpx.ConnectTimeout):  # so it hasn't seen the request
             index.forget()
             return refuse(503, "Index is waking up", 2)
         except httpx.HTTPError:
-            return lost(reading)
+            return lost(index, reading)
 
-    def lost(reading: bool) -> Response:
+    def lost(index: Lifecycle, reading: bool) -> Response:
         index.forget()
         if reading:
             return refuse(503, "Index is waking up", 2)
         return refuse(502, "Index stopped before it answered. Check whether it worked before you try again.")
 
-    async def forward(request: Request, server: Server, path: bytes, query: bytes, ends: float) -> Response:
+    async def forward(request: Request, index: Lifecycle, server: Server, path: bytes, query: bytes, ends: float) -> Response:
         url = httpx.URL(server.url).copy_with(raw_path=path + (b"?" + query if query else b""))
         sent = {name: request.headers[name] for name in ("accept", "content-type") if name in request.headers}
         upstream = await http.send(
@@ -322,7 +450,7 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
         kind = upstream.headers.get("content-type", "").split(";")[0].strip().lower()
         if upstream.status_code != 200 or kind not in TYPES:
             try:
-                return await problem(request, upstream)
+                return await problem(request, index, upstream)
             finally:
                 await upstream.aclose()
 
@@ -332,11 +460,14 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
             try:
                 while (left := ends - loop.time()) > 0:
                     try:
-                        yield await asyncio.wait_for(anext(parts), left)
+                        part = await asyncio.wait_for(anext(parts), left)
                     except StopAsyncIteration:
                         return
                     except (TimeoutError, httpx.HTTPError):
                         break
+                    if index.config.id and not await still_known(request):  # removed, or with a new password
+                        break
+                    yield part
                 if kind != "application/x-ndjson":  # an event stream may end anywhere, but half a JSON answer is an error
                     raise ConnectionError("The answer was cut off")
             finally:
@@ -344,7 +475,7 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
 
         return StreamingResponse(answer(), media_type=kind)
 
-    async def problem(request: Request, upstream: httpx.Response) -> Response:
+    async def problem(request: Request, index: Lifecycle, upstream: httpx.Response) -> Response:
         """Index's own error, which is JSON with a `detail`. Any other is from Vercel, because Index doesn't run."""
         text = b""
         async for part in upstream.aiter_bytes():
@@ -362,7 +493,6 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
             return refuse(upstream.status_code, detail)
         if upstream.status_code == 500:
             return refuse(500, "Something went wrong in Index")
-        return lost(request.method == "GET")
+        return lost(index, request.method == "GET")
 
-    app.state.index = index
     return app
