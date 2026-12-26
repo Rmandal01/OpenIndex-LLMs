@@ -149,7 +149,8 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
         error={error} />
       {/* The card itself appears inside a long reply, so its question is also spoken from here. */}
       <p role="alert" className="sr-only">
-        {approval && `${approval.app}: ${approval.tool} needs your approval. The buttons are just before the message box.${approval.reason ? ` Auto review: ${approval.reason}` : ''}`}
+        {approval?.connect ? `${approval.connect.agent} asks to connect ${approval.connect.name}. The buttons are just before the message box.`
+          : approval && `${approval.app}: ${approval.tool} needs your approval. The buttons are just before the message box.${approval.reason ? ` Auto review: ${approval.reason}` : ''}`}
       </p>
       <p role="status" className="sr-only">
         {replied && !busy && !error && (messages.at(-1)?.role === 'assistant' && messages.at(-1)?.status === 'complete' ? 'Reply finished' : 'Reply stopped')}

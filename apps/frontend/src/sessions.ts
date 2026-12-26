@@ -39,7 +39,8 @@ export function useSession(id: string | null): Session | null {
   )
 }
 
-const hidden = () => typeof document !== 'undefined' && document.hidden
+let held = false
+const hidden = () => typeof document !== 'undefined' && document.hidden && !held
 const running = (id: string) => ['thinking', 'speaking'].includes(sessions.get(id)?.phase ?? '')
 
 /** Fetches the saved messages, showing the ones already here meanwhile. A running turn is left alone. `lost`: its stream just ended early. */
@@ -103,6 +104,12 @@ function pause(id: string) {
   turns.delete(id)
 }
 
+/** Keeps the open chat streaming while this tab is hidden behind the sign-in tab it has just opened, which needs the address from there. */
+export function hold(on: boolean) {
+  held = on
+  if (current && hidden() && turns.get(current)?.open) pause(current)
+}
+
 async function resume(id: string) {
   await watch(id)
   if (turns.has(id) || current !== id || !running(id)) return
@@ -113,7 +120,7 @@ async function resume(id: string) {
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (!current) return
-    if (document.hidden) {
+    if (hidden()) {
       if (turns.get(current)?.open) pause(current)
     } else if (missed) {
       missed = false

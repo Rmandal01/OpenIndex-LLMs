@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator
 from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from ..core.apps import GOOGLE_SCOPES, AppError, Apps, NeedsSignIn, SignIn, delete_secret, google_client, save_secret
+from ..core.apps import GOOGLE_SCOPES, AppError, Apps, SignIn, delete_secret, google_client, save_secret
 from ..core.chat import TurnError
 from ..core.routines import Scheduler
 from ..core.runs import Runs
@@ -105,6 +105,7 @@ class AppPatch(BaseModel):
 
 class Decision(BaseModel):
     decision: Literal["allow", "always", "deny"]
+    browser: Browser = ""  # when the call connects an app
 
 
 class ConversationIn(BaseModel):
@@ -564,10 +565,8 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
             "auth": a.auth if a.transport == "http" else "none",
         }
         try:
-            try:
-                await apps.add(row)
-            except NeedsSignIn:
-                return {"sign_in": await apps.sign_in(row, a.browser, new=True)}
+            if sign_in := await apps.open(row, a.browser, new=True):
+                return {"sign_in": sign_in}
         except AppError as e:
             delete_secret(aid)
             raise HTTPException(400, str(e)) from e
@@ -620,13 +619,8 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
         row = one("SELECT * FROM apps WHERE id = ?", aid)
         await apps.close(aid)
         try:
-            try:
-                if aid not in apps.challenges:  # an app that wants more rights would open, and refuse the same call again
-                    await apps.connect(aid)
-            except NeedsSignIn:
-                pass
-            if aid in apps.challenges:
-                return {"sign_in": await apps.sign_in(row, b.browser if b else "")}
+            if sign_in := await apps.open(row, b.browser if b else ""):
+                return {"sign_in": sign_in}
         except AppError as e:
             raise HTTPException(400, str(e)) from e
         return app_out(one("SELECT * FROM apps WHERE id = ?", aid))
@@ -661,7 +655,7 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
 
     @api.post("/approvals/{call_id}")
     def approve(call_id: str, d: Decision) -> None:
-        if not apps.answer(call_id, d.decision):
+        if not apps.answer(call_id, d.decision, d.browser):
             raise HTTPException(404, "This request is no longer waiting")
 
     # Settings

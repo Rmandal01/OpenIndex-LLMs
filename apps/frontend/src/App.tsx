@@ -5,6 +5,7 @@ import { api, GONE, hosted, type Agent, type App as AppInfo, type Conversation, 
 import { AgentsPage } from './Agents'
 import { AvatarRenderer } from './Avatar'
 import { ChatPage } from './Chat'
+import { Connecting } from './ConnectCard'
 import { ConnectDialog } from './ConnectDialog'
 import { GroupDialog } from './Groups'
 import { useModels } from './ModelPicker'
@@ -161,6 +162,8 @@ export function App({ initial }: { initial: Initial }) {
   const loadProviders = () => api.get<Provider[]>('/providers').then(setProviders)
   const loadApps = useCallback(() => api.get<AppInfo[]>('/apps').then(setApps), [])
   useEffect(() => { void loadApps() }, [loadApps])
+  // Without the new list, an agent's page could save the old one and turn the app off again.
+  const onConnected = useCallback(() => void Promise.all([loadApps(), refresh()]).catch(() => {}), [loadApps, refresh])
 
   /** Errors go back to the dialog, which shows them and closes itself on success. */
   const saveGroup = async ({ title, agent_ids }: { title: string; agent_ids: string[] }) => {
@@ -342,6 +345,7 @@ export function App({ initial }: { initial: Initial }) {
           </button>
         )}
         {view.page === 'chat' && (
+          <Connecting value={{ apps, open: connecting !== null, openApps: () => setConnecting('apps'), onConnected }}>
           <ChatPage
             key={view.id ?? `new-${view.agentId}`}
             id={view.id} title={conversation?.title ?? ''} conversation={conversation ?? null} inset={narrow || !sidebar}
@@ -351,6 +355,7 @@ export function App({ initial }: { initial: Initial }) {
             onAgent={newChat} onEditAgent={(id) => setView({ page: 'agents', id })} onEditGroup={() => setGrouping(conversation!)}
             onConnect={() => setConnecting('models')}
           />
+          </Connecting>
         )}
         {view.page === 'agents' && (
           <AgentsPage

@@ -266,6 +266,7 @@ class Apps:
         self.challenges: dict[str, Challenge | None] = {}  # of apps that wait for the user to sign in
         self.live: dict[str, Connection] = {}
         self.approvals: dict[str, asyncio.Future[str]] = {}
+        self.browsers: dict[str, str] = {}  # the browser that agreed to connect an app, by the call that asked
         self.locks: dict[str, asyncio.Lock] = {}
         self.opening: dict[str, asyncio.Task[Connection]] = {}
         self._oauth: BrowserAuth | None = None
@@ -326,6 +327,9 @@ class Apps:
             except TimeoutError:
                 c.error = "it didn't answer in time"
                 c.task.cancel()
+            except asyncio.CancelledError:  # nobody waits for it now, so a sign-in in the browser ends too
+                await self.close(app_id)
+                raise
             if not c.client:
                 if self._sign_in_ended(c.row, c.failure):
                     c.error = self._ask_to_sign_in(c.row, c.failure)
@@ -347,6 +351,18 @@ class Apps:
                 db.execute("DELETE FROM apps WHERE id = ?", (row["id"],))
             await self.close(row["id"])
             raise
+
+    async def open(self, row: dict, browser: str, new: bool = False) -> dict | None:
+        """Connects an app because the user asked for it, and saves it if it is `new`. If they have to sign in first,
+        returns what their page needs for that."""
+        with suppress(NeedsSignIn):
+            if new:
+                await self.add(row)
+            elif row["id"] not in self.challenges:  # an app that wants more rights would open, and refuse the same call again
+                await self.connect(row["id"])
+        if row["id"] in self.challenges:
+            return await self.sign_in(row, browser, new)
+        return None
 
     # Signing in to an app when hosted. The SDK makes `state` and the PKCE pair, checks them and the issuer, and
     # exchanges a code only once.
@@ -583,10 +599,12 @@ class Apps:
         finally:
             self.approvals.pop(call_id, None)
 
-    def answer(self, call_id: str, decision: str) -> bool:
+    def answer(self, call_id: str, decision: str, browser: str = "") -> bool:
         future = self.approvals.get(call_id)
         if not future or future.done():
             return False
+        if browser:
+            self.browsers[call_id] = browser
         future.set_result(decision)
         return True
 

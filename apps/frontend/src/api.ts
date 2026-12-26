@@ -45,6 +45,9 @@ export interface ToolRun {
   status: 'waiting' | 'running' | 'done' | 'error' | 'denied' | 'stopped'; result: string
   reason?: string // why it needs approval, from Auto review
   can_always_allow?: boolean // false: it asks every time. Missing in older chats
+  connect?: { name: string; agent: string; connected: boolean; always_allow?: string[] } // asks to connect an app; always_allow: tools that already run without asking
+  sign_in?: { id: string; url: string } // while a hosted Index waits for the user to sign in to that app
+  detail?: string // why connecting it failed, for the user
 }
 export interface Memory { id: string; agent_id: string | null; content: string; created_at: string } // no agent: shared by all
 export interface SkillDraft { name: string; description: string; instructions: string }

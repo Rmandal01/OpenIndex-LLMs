@@ -1,6 +1,7 @@
 import { Ban, Check, ChevronRight, CircleAlert, CornerDownRight, LoaderCircle, Wrench } from 'lucide-react'
 import { useId, useRef, useState } from 'react'
 import { api, type ToolRun } from './api'
+import { ConnectCard } from './ConnectCard'
 import { Markdown } from './Markdown'
 
 const LABEL: Record<ToolRun['status'], string> = {
@@ -98,7 +99,7 @@ export function ReplyBody({ text, tools }: { text: string; tools: ToolRun[] }) {
   tools.forEach((run, i) => {
     if (run.at > pos) parts.push(<Markdown key={`t${i}`} text={text.slice(pos, run.at)} />)
     pos = Math.max(pos, run.at)
-    parts.push(isHandoff(run) ? <Handoff key={run.id} run={run} /> : <ToolCard key={run.id} run={run} />)
+    parts.push(isHandoff(run) ? <Handoff key={run.id} run={run} /> : run.connect ? <ConnectCard key={run.id} run={run} /> : <ToolCard key={run.id} run={run} />)
   })
   if (pos < text.length) parts.push(<Markdown key="end" text={text.slice(pos)} />)
   return <>{parts}</>

@@ -14,6 +14,7 @@ class Chain:
     """Everything that follows from one message by the user or a routine. Its turns all share this object."""
 
     messages: int = 0  # sent between agents so far
+    not_connected: set[str] = field(default_factory=set)  # apps the user was asked to connect, and didn't
 
 
 @dataclass(frozen=True)

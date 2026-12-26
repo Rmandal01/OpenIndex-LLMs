@@ -186,6 +186,12 @@ class Runs:
         reply = live.reply
         return "waiting" if reply and any(t["status"] == "waiting" for t in reply["tools"]) else "working"
 
+    def user_is_there(self, conversation_id: str) -> bool:
+        """Whether the user asked for the reply in progress, by a message or Regenerate. A window may not show it at the
+        moment: a hidden tab doesn't follow, and shows what waits for an answer when the user comes back."""
+        live = self.live.get(conversation_id)
+        return bool(live and live.sent)
+
     async def watch(self, conversation_id: str) -> AsyncIterator[dict]:
         """A snapshot of the conversation, then the events of the turn in progress until it ends.
 

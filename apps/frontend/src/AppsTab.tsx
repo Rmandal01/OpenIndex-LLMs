@@ -1,6 +1,7 @@
 import { Monitor, RefreshCw } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { api, hosted, type App, type Settings } from './api'
+import { isSafe, newBrowser, openTab } from './signIn'
 import { Tile } from './Tile'
 import { ConfirmButton, CopyButton } from './ui'
 
@@ -64,7 +65,6 @@ const googleSetup = (c: GoogleClient) =>
 const focus = (el: HTMLElement | null) => el?.focus()
 const reveal = (el: HTMLElement | null) => el?.scrollIntoView({ block: 'nearest' }) // a long form can end below the visible part
 
-const BROWSER = 'app-sign-in' // in localStorage; the gateway's callback page reads and deletes it
 const INTERRUPTED = 'The sign-in was interrupted. Try again.' // what Index says if it was restarted meanwhile
 /** A hosted Index answers with this when the user has to sign in to the app first. */
 interface SignIn { id: string; url: string }
@@ -112,29 +112,21 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
     }
   }
 
+  /** When hosted, browser sign-in needs a tab, opened during the click. */
+  const tabFor = (app: { name: string; auth: App['auth'] }) => (hosted && app.auth === 'oauth' ? openTab(app.name) : null)
+
   /** Connects an app. When hosted, one with browser sign-in first needs the user to follow a link, and this waits until they're done there. */
-  const connect = async (app: { name: string; auth: App['auth'] }, path: string, body: object) => {
-    if (!hosted || app.auth !== 'oauth') return void (await api.post(path, body))
+  const connect = async (app: { name: string; auth: App['auth'] }, path: string, body: object, tab = tabFor(app)) => {
+    if (!tab) return void (await api.post(path, body))
     const { signal } = (waiting.current = new AbortController())
-    const browser = crypto.randomUUID() // the page the user returns to sends it back, to show it's the same browser
-    localStorage.setItem(BROWSER, browser)
-    // Opened during the click, because browsers block a tab that opens later. It stays empty until Index has the address.
-    let tab = window.open('', '_blank')
-    if (tab) {
-      tab.document.title = 'Index'
-      tab.document.body.textContent = `Opening the sign-in page of ${app.name}…`
-      tab.opener = null
-    }
     try {
-      const answer = await api.post<App | { sign_in: SignIn }>(path, { ...body, browser })
+      const answer = await api.post<App | { sign_in: SignIn }>(path, { ...body, browser: newBrowser() })
       if (!('sign_in' in answer)) return // still signed in
       const { id, url } = answer.sign_in
       if (signal.aborted) return void api.delete(`/apps/sign-in/${id}`).catch(() => {})
-      // The app's server chose this address, and a javascript: link would run in this page.
-      if (!URL.canParse(url) || new URL(url).protocol !== 'https:') throw new Error(`${app.name} gave a sign-in address that isn't safe to open`)
+      if (!isSafe(url)) throw new Error(`${app.name} gave a sign-in address that isn't safe to open`)
       setSignIn({ id, url })
-      if (tab && !tab.closed) tab.location.replace(url)
-      tab = null // it's the app's page now
+      tab.go(url)
       const end = Date.now() + 11 * 60_000 // Index gives up after 10
       while (Date.now() < end) {
         await new Promise((r) => { setTimeout(r, 2000); signal.addEventListener('abort', r) })
@@ -149,7 +141,7 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
       }
       throw new Error("The sign-in wasn't finished in time. Try again.")
     } finally {
-      tab?.close()
+      tab.close()
       setSignIn(null)
     }
   }
@@ -176,12 +168,14 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
       ? { name: f.name, transport: 'stdio', command: words[0] ?? '', args: words.slice(1), env }
       : { name: f.name, transport: 'http', url: f.url, auth: f.auth, token: f.token }
     const work = async () => {
+      const tab = tabFor(f) // before saving the client, which could take too long for the browser to still allow a tab
       if (f.setup) {
         const client = await api.put<GoogleClient>('/google-client', { client_id: f.clientId.trim(), client_secret: f.secret.trim() })
+          .catch((e: Error) => { tab?.close(); throw e })
         setForm((now) => (now?.preset === f.preset ? { ...now, client, setup: false, clientId: '', secret: '' } : now))
       }
       const old = f.preset.google && apps.find((a) => a.url === f.preset.url) // connected already: only its client was replaced
-      await (old ? connect(old, `/apps/${old.id}/connect`, {}) : connect(f, '/apps', body))
+      await (old ? connect(old, `/apps/${old.id}/connect`, {}, tab) : connect(f, '/apps', body, tab))
     }
     if (await run('new', work)) setForm((now) => (now?.preset === f.preset ? null : now)) // another may have been opened after Cancel
   }
