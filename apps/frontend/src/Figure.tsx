@@ -1,12 +1,18 @@
-import { useEffect, useMemo, useRef, type ComponentProps } from 'react'
-import { createVisi, Visi } from 'visi-react'
+import { useEffect, useMemo, useRef } from 'react'
+import { createVisi } from 'visi-react'
 import type { AgentDraft } from './api'
+import { graphics, LiveVisi, Picture } from './Avatar'
 
-export type Activity = 'idle' | 'listening' | 'thinking' | 'speaking'
+export type Activity = 'idle' | 'listening' | 'thinking' | 'speaking' | 'waiting' // waiting: for your approval
+type Look = Pick<AgentDraft, 'head' | 'body' | 'hue' | 'mood'>
+
+/** Index's own character, for chats without an agent. It is not an agent and isn't saved anywhere. */
+export const INDEX = { name: 'Index', head: 'dome', body: 'shrug', hue: 180, mood: 'warm' } satisfies Look & { name: string }
 
 /** An agent's face. It morphs when the character changes, and acts out what the agent is doing. */
-export function Figure({ agent, activity = 'idle', failed = false }: {
-  agent: Pick<AgentDraft, 'name' | 'head' | 'body' | 'hue' | 'mood'>; activity?: Activity; failed?: boolean
+export function Figure({ agent, activity = 'idle', failed = false, editing = false }: {
+  agent: Look & { name: string }; activity?: Activity; failed?: boolean
+  editing?: boolean // live on slow graphics too: starting once is quicker than a new picture for every change
 }) {
   const { head, body, hue, mood } = agent
   // Colours are fixed when a visi is created; everything else changes on the live one.
@@ -17,26 +23,20 @@ export function Figure({ agent, activity = 'idle', failed = false }: {
   useEffect(() => visi.character({ head, body }), [visi, head, body])
   useEffect(() => visi.setRestingMood(mood), [visi, mood])
   useEffect(() => {
-    ;({ idle: visi.idle, listening: visi.listen, thinking: visi.think, speaking: visi.speak })[activity]()
+    ;({ idle: visi.idle, listening: visi.listen, thinking: visi.think, speaking: visi.speak, waiting: visi.listen })[activity]()
     if (activity === 'idle' && previous.current === 'speaking' && !failed) visi.feel('warm', { hold: 2 })
+    if (activity === 'thinking' && previous.current !== 'thinking') visi.accent('soft-nod') // it got the message
+    if (activity === 'waiting') visi.feel('curious')
+    else if (previous.current === 'waiting') visi.feel(null)
     previous.current = activity
   }, [visi, activity, failed])
   useEffect(() => {
     if (failed) visi.feel('deflated', { hold: 5 })
   }, [visi, failed])
 
-  return <LiveVisi visi={visi} label={agent.name ? `${agent.name}, ${activity}` : 'Agent preview'} />
-}
-
-/**
- * visi's own cleanup leaves the WebGL context to the garbage collector, and Chrome only allows about 16
- * at once. Releasing it on unmount keeps morphing figures and drawing avatars from starving each other.
- */
-export function LiveVisi(props: ComponentProps<typeof Visi>) {
-  const box = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    const canvas = box.current?.querySelector('canvas')
-    return () => canvas?.getContext('webgl')?.getExtension('WEBGL_lose_context')?.loseContext()
-  }, [props.visi])
-  return <div ref={box} className="size-full"><Visi {...props} /></div>
+  const label = agent.name ? `${agent.name}, ${activity}` : 'Agent preview'
+  if (graphics() === 'none' || (graphics() === 'still' && !editing)) {
+    return <div role="img" aria-label={label} className={`size-full ${activity === 'thinking' || activity === 'speaking' ? 'waiting' : ''}`}><Picture look={agent} /></div>
+  }
+  return <LiveVisi visi={visi} label={label} />
 }

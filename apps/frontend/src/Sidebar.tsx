@@ -172,7 +172,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
         className={`group flex h-9 items-center rounded-lg pr-2 hover:bg-line ${openId === c.id ? 'bg-line' : ''}`}>
         <button className="flex h-full min-w-0 flex-1 items-center gap-2 pl-3 text-left" aria-current={openId === c.id ? 'page' : undefined}
           onClick={() => onView({ page: 'chat', id: c.id, agentId: null })}>
-          {members.length > 0 && <span className="flex flex-none -space-x-2.5">{members.map((a) => <Avatar key={a.id} agent={a} size={24} />)}</span>}
+          {members.length > 0 && <span className="flex flex-none -space-x-2.5">{members.map((a) => <Avatar key={a.id} agent={a} size={28} />)}</span>}
           <span className="min-w-0 flex-1 truncate">{label}</span>
           <Status activity={c.activity} />
         </button>
@@ -182,7 +182,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
     )
   }
 
-  const agentRow = (a: Agent, size = 40) => (
+  const agentRow = (a: Agent, size = 48) => (
     <div key={a.id} onContextMenu={(e) => setMenu(menuAt(e, agentMenu(a)))}
       className={`group flex items-center rounded-xl pr-2 hover:bg-line ${openAgentId === a.id ? 'bg-line' : ''}`}>
       <button onClick={() => onAgent(a)} aria-current={openAgentId === a.id ? 'page' : undefined}
@@ -229,7 +229,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
                 </select>
               </span>
             </div>
-            {primary && agentRow(primary, 48)}
+            {primary && agentRow(primary, 56)}
           </section>
         )}
 
@@ -239,7 +239,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
               <button key={a.id} onClick={() => onAgent(a)} onContextMenu={(e) => setMenu(menuAt(e, agentMenu(a)))}
                 aria-current={openAgentId === a.id ? 'page' : undefined}
                 className={`flex w-20 flex-col items-center gap-1 rounded-xl py-2 hover:bg-line ${openAgentId === a.id ? 'bg-line' : ''}`}>
-                <Avatar agent={a} size={56} unread={a.unread} />
+                <Avatar agent={a} size={64} unread={a.unread} />
                 <span className="w-full truncate px-1 text-center text-xs">{a.name}</span>
                 {a.label && <span className="w-full truncate px-1 text-center text-[11px] leading-tight text-muted">{a.label}</span>}
                 <Status activity={activityOf(a)} compact />
