@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -19,6 +20,8 @@ import uvicorn
 from .api.app import DIST, create_app
 from .database.db import data_dir
 
+PORT = 28765  # below the ranges systems pick random ports from
+
 
 def find_browser() -> str | None:
     """A Chromium browser that can show a page as a plain app window."""
@@ -30,7 +33,7 @@ def find_browser() -> str | None:
         apps = ("Google Chrome", "Microsoft Edge", "Chromium")
         paths = [Path(f"/Applications/{a}.app/Contents/MacOS/{a}") for a in apps]
     else:
-        names = ("google-chrome", "chromium", "chromium-browser", "microsoft-edge")
+        names = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge")
         return next((p for n in names if (p := shutil.which(n))), None)
     return next((str(p) for p in paths if p.exists()), None)
 
@@ -64,11 +67,24 @@ def running_url(lock: Path) -> str | None:
     try:
         info = json.loads(lock.read_text())
         base = f"http://127.0.0.1:{info['port']}"
-        if httpx.get(f"{base}/api/health", headers={"X-Index-Token": info["token"]}, timeout=2).status_code == 200:
+        if httpx.get(f"{base}/api/health", headers={"X-Index-Token": info["token"]}, timeout=2,
+                     trust_env=False).status_code == 200:  # never through a proxy, which would see the token
             return f"{base}/#{info['token']}"
     except (OSError, ValueError, KeyError, httpx.HTTPError):
         pass
     return None
+
+
+def bind() -> socket.socket:
+    """The same port each time if it's free: browsers remember notification permission per address, port included."""
+    sock = socket.socket()
+    if sys.platform != "win32":  # on Windows this option would let another program share the port
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # reopening right after closing
+    try:
+        sock.bind(("127.0.0.1", PORT))
+    except OSError:
+        sock.bind(("127.0.0.1", 0))
+    return sock
 
 
 def main() -> None:
@@ -91,8 +107,7 @@ def main() -> None:
         return
 
     token = secrets.token_urlsafe(32)
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
+    sock = bind()
     port = sock.getsockname()[1]
     server = uvicorn.Server(uvicorn.Config(create_app(token), log_level="warning", timeout_graceful_shutdown=3))
     thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
@@ -104,6 +119,8 @@ def main() -> None:
 
     lock.touch(mode=0o600)
     lock.write_text(json.dumps({"port": port, "token": token}))
+    window = None
+    signal.signal(signal.SIGTERM, signal.default_int_handler)  # end the same way as with Ctrl+C
     try:
         window = show(f"http://127.0.0.1:{port}/#{token}")
         if window:
@@ -115,6 +132,8 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        if window:  # left open after Ctrl+C, it would take over the next launch, which would then quit at once
+            window.terminate()
         lock.unlink(missing_ok=True)
         (data_dir() / "open.html").unlink(missing_ok=True)
         server.should_exit = True

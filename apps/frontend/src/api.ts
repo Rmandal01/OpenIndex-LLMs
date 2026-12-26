@@ -7,6 +7,8 @@ export interface ModelChoice extends Model { provider_id: string }
 export interface AgentDraft {
   name: string; instructions: string; head: HeadName; body: BodyName; hue: number; mood: FeelingName; pinned: boolean; group_name: string
   apps: string[] // ids of the apps it may use
+  provider_id: string | null; model: string // its model in group chats and background work; null means the chat's model
+  label: string // a short line under its name
 }
 export interface Agent extends AgentDraft {
   id: string
@@ -15,7 +17,11 @@ export interface Agent extends AgentDraft {
   unread: boolean
   hidden: boolean
 }
-export interface Conversation { id: string; title: string; agent_id: string | null; pinned: 0 | 1; updated_at: string; unread: 0 | 1; hidden: 0 | 1 }
+export interface Conversation {
+  id: string; title: string; agent_id: string | null; pinned: 0 | 1; updated_at: string; unread: 0 | 1; hidden: 0 | 1
+  agent_ids: string[] // the agents in a group chat, lead first; empty for other chats
+  activity: 'working' | 'waiting' | null // waiting: a tool needs approval
+}
 export interface Message {
   id: string
   role: 'user' | 'assistant'
@@ -26,12 +32,27 @@ export interface Message {
   input_tokens: number | null
   output_tokens: number | null
   tools: ToolRun[]
+  agent_id: string | null // who wrote it, in a group chat
+  agent_name: string | null
+  source: 'user' | 'routine' | 'agent' // who a 'user' message came from
+  source_name: string | null
+  seq?: number // once it is saved
 }
 /** One tool call made while writing a reply. `at` is where in the reply's text it happened. */
 export interface ToolRun {
   id: string; app: string; tool: string; args: Record<string, unknown>; at: number
+  name: string // what the model calls it; 'connect' when its app couldn't be reached
   status: 'waiting' | 'running' | 'done' | 'error' | 'denied' | 'stopped'; result: string
+  reason?: string // why it needs approval, from Auto review
 }
+export interface Memory { id: string; agent_id: string | null; content: string; created_at: string } // no agent: shared by all
+export interface SkillDraft { name: string; description: string; instructions: string }
+export interface Skill extends SkillDraft { id: string; updated_at: string }
+export type Schedule = { every_minutes: number } | { time: string; days: number[] } // days: 0 is Monday
+export interface RoutineDraft { agent_id: string; name: string; task: string; schedule: Schedule; timezone: string }
+export interface RoutineRun { id: string; status: 'running' | 'succeeded' | 'failed'; error: string | null; started_at: string; finished_at: string | null }
+export interface Routine extends RoutineDraft { id: string; paused: boolean; next_run_at: string; runs: RoutineRun[] } // runs: newest first
+export interface Rule { id: string; effect: 'allow' | 'ask'; content: string }
 /** An MCP server. */
 export interface App {
   id: string; name: string; transport: 'stdio' | 'http'; command: string; args: string[]; url: string
@@ -39,13 +60,19 @@ export interface App {
   state: 'connected' | 'idle' | 'error'; error?: string | null; tools: { name: string; description: string }[]
 }
 export interface SearchHit { id: string; title: string; snippet: string }
-export interface Settings { name: string; theme?: 'dark' | 'light'; last_model?: ModelChoice }
+export interface Settings {
+  name: string; theme?: 'dark' | 'light'; last_model?: ModelChoice
+  auto_review?: boolean // off unless turned on
+  execution?: 'ask' | 'always' | 'never' // commands on this computer; 'ask' unless changed
+  timezone?: string; notifications?: boolean; primary_agent_id?: string | null
+}
 
 export type ChatEvent =
-  | { type: 'start'; id: string; user_id: string | null; provider_name: string; model: string }
+  | { type: 'snapshot'; messages: Message[] } // first event of /watch: everything so far, with the reply being written last
+  | { type: 'start'; id: string; user_id: string | null; provider_name: string; model: string; agent_id: string | null; agent_name: string | null }
   | { type: 'delta'; text: string }
   | { type: 'tool'; run: ToolRun }
-  | { type: 'done'; input_tokens: number | null; output_tokens: number | null }
+  | { type: 'done'; input_tokens: number | null; output_tokens: number | null; more: boolean } // more: another agent replies next
   | { type: 'error'; message: string }
 
 // The launcher passes the access token in the URL fragment, which browsers never send to a server.
@@ -53,6 +80,8 @@ if (typeof location !== 'undefined' && location.hash.length > 1) {
   sessionStorage.setItem('token', location.hash.slice(1))
   history.replaceState(null, '', location.pathname + location.search)
 }
+
+const GONE = 'Index has stopped running. Close this window and open it again.'
 
 async function call(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
   let res: Response
@@ -65,7 +94,7 @@ async function call(method: string, path: string, body?: unknown, signal?: Abort
     })
   } catch (e) {
     if (signal?.aborted) throw e
-    throw new Error('Index has stopped running. Close this window and open it again.')
+    throw new Error(GONE)
   }
   if (res.ok) return res
   const detail = await res.json().then((d) => d.detail, () => null)
@@ -90,7 +119,7 @@ export async function* jsonLines<T>(stream: ReadableStream<Uint8Array>): AsyncGe
   const decoder = new TextDecoder()
   let buffer = ''
   for (;;) {
-    const { done, value } = await reader.read()
+    const { done, value } = await reader.read().catch(() => { throw new Error(GONE) }) // the browser only says "network error"
     if (done) return
     buffer += decoder.decode(value, { stream: true })
     const lines = buffer.split('\n')
@@ -102,9 +131,15 @@ export async function* jsonLines<T>(stream: ReadableStream<Uint8Array>): AsyncGe
 
 export async function chat(
   conversationId: string,
-  body: { provider_id: string; model: string; content?: string; from_id?: string },
+  body: { provider_id: string; model: string; content?: string; from_id?: string; seen: number },
   signal: AbortSignal,
 ) {
   const res = await call('POST', `/conversations/${conversationId}/chat`, body, signal)
+  return jsonLines<ChatEvent>(res.body!)
+}
+
+/** Follows the turn running in a conversation, whoever started it. Fails when none is running. */
+export async function watchTurn(conversationId: string, signal: AbortSignal) {
+  const res = await call('GET', `/conversations/${conversationId}/watch`, undefined, signal)
   return jsonLines<ChatEvent>(res.body!)
 }

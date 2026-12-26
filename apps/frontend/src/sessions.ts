@@ -1,17 +1,28 @@
 import { useSyncExternalStore } from 'react'
-import { api, chat, type Message, type ModelChoice, type ToolRun } from './api'
+import { api, chat, watchTurn, type ChatEvent, type Message, type ModelChoice, type ToolRun } from './api'
 
-/** The live state of one conversation. Kept outside React so replies keep streaming while you look at another page. */
+/** The live state of one conversation. Kept outside React; only the open chat is streamed, see leave(). */
 export interface Session {
   messages: Message[]
   phase: 'loading' | 'idle' | 'thinking' | 'speaking'
   error: string | null
+  speaker: string | null // the id of the agent replying now, in a group chat
+  refused: string | null // a message that wasn't saved, for the message box to take back
 }
 
 const sessions = new Map<string, Session>()
-const aborts = new Map<string, AbortController>()
+/** A turn this window is sending or watching. */
+interface Following {
+  abort: AbortController
+  sent: boolean
+  open: boolean // the server has answered: a sent message is saved
+  left: boolean // the user went to another page before it opened
+  away: boolean // the same, even if they came back since
+  stopping: boolean // the user pressed Stop before it opened
+}
+const turns = new Map<string, Following>()
 const listeners = new Set<() => void>()
-const EMPTY: Session = { messages: [], phase: 'loading', error: null }
+const EMPTY: Session = { messages: [], phase: 'loading', error: null, speaker: null, refused: null }
 
 function set(id: string, change: Partial<Session>) {
   sessions.set(id, { ...(sessions.get(id) ?? EMPTY), ...change })
@@ -25,66 +36,149 @@ export function useSession(id: string | null): Session | null {
   )
 }
 
-export async function load(id: string) {
-  if (sessions.has(id)) return
-  set(id, EMPTY)
+const running = (id: string) => ['thinking', 'speaking'].includes(sessions.get(id)?.phase ?? '')
+
+/** Fetches the saved messages, showing the ones already here meanwhile. A running turn is left alone. `lost`: its stream just ended early. */
+export async function load(id: string, lost = false) {
+  const turn = turns.get(id)
+  if (turn) turn.left = false
+  if (running(id)) return
+  if (!sessions.has(id)) set(id, EMPTY)
+  const shown = sessions.get(id)!
+  const first = shown.phase === 'loading' // and stays so until the messages arrive, so a failure is tried again
+  let messages: Message[]
   try {
-    const messages = await api.get<Message[]>(`/conversations/${id}/messages`)
-    set(id, { messages, phase: 'idle' })
+    messages = await api.get<Message[]>(`/conversations/${id}/messages`)
   } catch (e) {
-    sessions.delete(id)
-    set(id, { phase: 'idle', error: (e as Error).message })
+    if (sessions.get(id) === shown && (first || lost)) set(id, { error: (e as Error).message })
+    return
   }
+  if (sessions.get(id) !== shown) return // a turn started, or the chat was deleted, meanwhile
+  set(id, { messages, phase: 'idle', ...(first && { error: null }) })
+  const last = messages.at(-1)
+  // It may still be being answered, or have failed while nobody followed it: the server knows why.
+  if (!lost && !shown.error && (first || last?.role === 'user' || last?.status === 'error')) await watch(id)
 }
 
+/** The message box has taken the refused message back. */
+export const tookBack = (id: string) => set(id, { refused: null })
+
 export const startEmpty = (id: string) => set(id, { messages: [], phase: 'idle' })
-export const stop = (id: string) => aborts.get(id)?.abort()
+
+/** Stops the turn, whether this window sent it or it runs in the background. */
+export function stop(id: string) {
+  const turn = turns.get(id)
+  if (turn?.sent && !turn.open) {
+    turn.stopping = true
+    return
+  }
+  api.post(`/conversations/${id}/stop`, {}).catch((e: Error) => { if (sessions.has(id)) set(id, { error: e.message }) })
+}
+
+/**
+ * Stops following a chat that is no longer open; its turn goes on. Browsers allow about 6 connections to one address,
+ * so a stream for every working agent would leave none for anything else.
+ */
+export function leave(id: string) {
+  const turn = turns.get(id)
+  if (!turn) return
+  if (turn.open) forget(id)
+  else turn.left = turn.away = true // the answer may still be a refusal
+}
 
 export function forget(id: string) {
-  stop(id)
+  turns.get(id)?.abort.abort()
+  turns.delete(id)
   sessions.delete(id)
 }
 
 const message = (role: Message['role'], content: string): Message => ({
   id: crypto.randomUUID(), role, content, status: 'complete',
-  provider_name: null, model: null, input_tokens: null, output_tokens: null, tools: [],
+  provider_name: null, model: null, input_tokens: null, output_tokens: null, tools: [], agent_id: null, agent_name: null,
+  source: 'user', source_name: null,
 })
 
 /**
  * Runs one turn: a new message, an edit (content and from), a regeneration (from), or a retry (neither).
- * Resolves to false if the turn was refused before anything was saved.
+ * In a group chat several agents may reply in turn, each in a message of its own.
+ * Resolves to false if the turn was refused before anything was saved, or another one is running.
  */
 export async function send(id: string, model: ModelChoice, turn: { content?: string; from?: string }): Promise<boolean> {
+  if (running(id)) return false
+  turns.get(id)?.abort.abort() // a watch that has found no turn yet
   const before = sessions.get(id)?.messages ?? []
   const at = turn.from ? before.findIndex((m) => m.id === turn.from) : -1
   let messages = at >= 0 ? before.slice(0, at) : before
+  // The turn is refused if another one has arrived since, which it would delete unseen.
+  const seen = before.slice(messages.length).filter((m) => m.source !== 'user').length
   if (turn.content) messages = [...messages, message('user', turn.content)]
-  // What is really saved if the model never answers. A regeneration only replaces the old reply once it has a new one.
-  let fallback = turn.content ? messages : before
-  let reply: Message | null = null
-  let started = false
+  set(id, { messages, phase: 'thinking', error: null, speaker: null, refused: null })
+  let mine: Following | undefined
+  try {
+    // If the model never answers, a regeneration keeps the old reply.
+    await follow(id, true, messages, turn.content ? messages : before, (signal) => {
+      mine = turns.get(id)
+      return chat(id, { provider_id: model.provider_id, model: model.id, content: turn.content, from_id: turn.from, seen }, signal)
+    })
+    return true
+  } catch (e) {
+    // An edit goes back to its own form, unless that is gone too.
+    const refused = (!turn.from || mine?.away) && turn.content || null
+    if (sessions.has(id)) set(id, { messages: before, phase: 'idle', error: (e as Error).message, refused })
+    return false
+  }
+}
 
-  const abort = new AbortController()
-  aborts.set(id, abort)
-  set(id, { messages, phase: 'thinking', error: null })
+/** Shows the turn in progress, if there is one, until it ends. Does nothing if this window already follows one. */
+export async function watch(id: string, again = true): Promise<void> {
+  if (turns.has(id)) return
+  const shown = sessions.get(id)?.messages ?? []
+  await follow(id, false, shown, shown, (signal) => watchTurn(id, signal), again).catch(() => {}) // nothing is running
+}
+
+/**
+ * Applies a turn's events to the session until it ends, or the user leaves the chat. Rejects if it couldn't be opened.
+ * `fallback` is what is really saved if the model never answers. `again`: whether to reconnect if the connection drops.
+ */
+async function follow(
+  id: string, sent: boolean, messages: Message[], fallback: Message[],
+  open: (signal: AbortSignal) => Promise<AsyncIterable<ChatEvent[]>>, again = true,
+): Promise<void> {
+  let reply = null as Message | null // the one in progress; finished replies move to messages
+  const turn: Following = { abort: new AbortController(), sent, open: false, left: false, away: false, stopping: false }
+  turns.set(id, turn)
   const has = () => !!(reply?.content || reply?.tools.length)
+  /** Whether the server saves it. A card about an app it couldn't reach doesn't make a reply. */
+  const counts = () => !!(reply?.content || reply?.tools.some((t) => t.name !== 'connect'))
   const show = () => set(id, { messages: has() ? [...messages, reply!] : messages, phase: reply?.content ? 'speaking' : 'thinking' })
   const finish = (error: string | null) =>
-    set(id, { messages: has() ? [...messages, reply!] : started ? fallback : before, phase: 'idle', error })
+    set(id, { messages: counts() ? [...messages, reply!] : fallback, phase: 'idle', error, speaker: null })
 
+  let dropped = false
   try {
+    const events = await open(turn.abort.signal)
+    turn.open = true
+    if (turn.stopping) stop(id)
+    if (turn.left) leave(id)
     let finished = false
-    for await (const batch of await chat(
-      id, { provider_id: model.provider_id, model: model.id, content: turn.content, from_id: turn.from }, abort.signal,
-    )) {
+    for await (const batch of events) {
+      if (turns.get(id) !== turn) return
       for (const event of batch) {
-        if (event.type === 'start') {
-          started = true
+        if (event.type === 'snapshot') {
+          const last = event.messages.at(-1)
+          reply = last?.role === 'assistant' && last.seq === undefined ? last : null // a saved one is finished
+          fallback = messages = reply ? event.messages.slice(0, -1) : event.messages
+          set(id, { error: null, speaker: reply?.agent_id ?? null })
+        } else if (event.type === 'start') {
           if (event.user_id) {
             messages = [...messages.slice(0, -1), { ...messages.at(-1)!, id: event.user_id }]
             fallback = messages
           }
-          reply = { ...message('assistant', ''), id: event.id, provider_name: event.provider_name, model: event.model }
+          reply = {
+            ...message('assistant', ''), id: event.id, provider_name: event.provider_name, model: event.model,
+            agent_id: event.agent_id, agent_name: event.agent_name,
+          }
+          set(id, { speaker: event.agent_id })
         } else if (event.type === 'delta') {
           reply = { ...reply!, content: reply!.content + event.text }
         } else if (event.type === 'tool') {
@@ -93,23 +187,35 @@ export async function send(id: string, model: ModelChoice, turn: { content?: str
           reply = { ...reply!, tools }
         } else if (event.type === 'done') {
           reply = { ...reply!, input_tokens: event.input_tokens, output_tokens: event.output_tokens }
-          finished = true
-          finish(null)
+          if (counts()) fallback = messages = [...messages, reply]
+          reply = null
+          if (!event.more) {
+            finished = true
+            finish(null)
+          }
         } else {
-          reply = { ...reply!, status: 'error' }
+          if (reply) reply = { ...reply, status: 'error' }
           finished = true
           finish(event.message)
         }
       }
       if (!finished) show()
     }
-    if (!finished) throw new Error('The reply was cut off')
+    if (finished) return
   } catch (e) {
-    if (reply) reply = { ...reply, status: 'stopped' }
-    if (abort.signal.aborted) started = true // the message was already on its way
-    if (sessions.has(id)) finish(abort.signal.aborted ? null : (e as Error).message)
+    if (turns.get(id) !== turn) return
+    if (!turn.open) throw e
+    dropped = true
   } finally {
-    if (aborts.get(id) === abort) aborts.delete(id)
+    if (turns.get(id) === turn) turns.delete(id)
   }
-  return started
+  if (!sessions.has(id)) return
+  // The turn was stopped, or only the connection was lost. The server knows which.
+  if (reply) {
+    const tools = reply.tools.map((t): ToolRun => (t.status === 'waiting' || t.status === 'running' ? { ...t, status: 'stopped' } : t))
+    reply = { ...reply, status: 'stopped', tools }
+  }
+  finish(null)
+  await load(id, true)
+  if (dropped && again) await watch(id, false) // after that, the next poll tries
 }

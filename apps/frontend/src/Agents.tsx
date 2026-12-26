@@ -1,10 +1,11 @@
 import { useState, type ReactNode } from 'react'
 import { BODY_NAMES, FEELING_NAMES, HEAD_NAMES } from 'visi-react'
-import { api, type Agent, type AgentDraft, type App } from './api'
+import { api, type Agent, type AgentDraft, type App, type Provider } from './api'
 import { Figure } from './Figure'
+import { ModelPicker, type ModelLists } from './ModelPicker'
 import { ConfirmButton } from './ui'
 
-const BLANK: AgentDraft = { name: '', instructions: '', head: 'capsule', body: 'slight', hue: 0, mood: 'neutral', pinned: false, group_name: '', apps: [] }
+const BLANK: AgentDraft = { name: '', instructions: '', head: 'capsule', body: 'slight', hue: 0, mood: 'neutral', pinned: false, group_name: '', apps: [], provider_id: null, model: '', label: '' }
 const HUES = [0, 45, 90, 135, 180, 225, 270, 315]
 const FIELDS = Object.keys(BLANK) as (keyof AgentDraft)[]
 
@@ -16,7 +17,7 @@ function Choice<T extends string | number>({ label, options, value, onChange, re
       <legend className="mb-2 text-muted">{label}</legend>
       <div className="flex flex-wrap gap-1.5">
         {options.map((o) => (
-          <label key={o} className="cursor-pointer rounded-full border border-line px-3 py-1 capitalize hover:bg-line has-checked:border-fg has-checked:bg-fg has-checked:text-bg has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-muted">
+          <label key={o} className="relative cursor-pointer rounded-full border border-line px-3 py-1 capitalize hover:bg-line has-checked:border-fg has-checked:bg-fg has-checked:text-bg has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-muted">
             <input type="radio" name={label} className="sr-only" checked={value === o} onChange={() => onChange(o)} />
             {render ? render(o) : o}
           </label>
@@ -26,20 +27,23 @@ function Choice<T extends string | number>({ label, options, value, onChange, re
   )
 }
 
-export function AgentsPage({ agents, apps, id, onChat, onChange, onConnectApps }: {
-  agents: Agent[]; apps: App[]; id: string | null; onChat: (id: string) => void; onChange: (openId: string | null) => Promise<void>
-  onConnectApps: () => void
+export function AgentsPage({ agents, apps, providers, models, id, onChat, onChange, onConnect, onConnectApps }: {
+  agents: Agent[]; apps: App[]; providers: Provider[]; models: ModelLists; id: string | null; onChat: (id: string) => void; onChange: (openId: string | null) => Promise<void>
+  onConnect: () => void; onConnectApps: () => void
 }) {
   const saved = agents.find((a) => a.id === id)
-  const [draft, setDraft] = useState<AgentDraft>(saved ?? BLANK)
+  // Only what you changed: the agent itself can change meanwhile, for example when you pin it in the sidebar.
+  const [edits, setEdits] = useState<Partial<AgentDraft>>({})
+  const draft: AgentDraft = { ...(saved ?? BLANK), ...edits }
   const [error, setError] = useState<string | null>(null)
-  const change = (patch: Partial<AgentDraft>) => setDraft((d) => ({ ...d, ...patch }))
+  const change = (patch: Partial<AgentDraft>) => setEdits((e) => ({ ...e, ...patch }))
   const changed = FIELDS.some((f) => String(draft[f]) !== String((saved ?? BLANK)[f]))
 
   const act = async (work: () => Promise<string | null>) => {
     setError(null)
     try {
       await onChange(await work())
+      setEdits({})
     } catch (e) {
       setError((e as Error).message)
     }
@@ -51,9 +55,13 @@ export function AgentsPage({ agents, apps, id, onChat, onChange, onConnectApps }
       <div className="mx-auto flex max-w-5xl flex-col gap-8 pb-12 pt-14">
         <form className="grid items-start gap-10 lg:grid-cols-2" onSubmit={(e) => { e.preventDefault(); void save() }}>
           <div className="mx-auto aspect-square w-full max-w-md lg:sticky lg:top-8"><Figure agent={draft} /></div>
-          <div className="flex flex-col gap-6">
+          <div className="flex min-w-0 flex-col gap-6">
             <input required pattern=".*\S.*" title="Give your agent a name" maxLength={80} value={draft.name} onChange={(e) => change({ name: e.target.value })} placeholder="Name your agent" aria-label="Name"
               className="w-full border-b border-line bg-transparent pb-3 text-2xl font-semibold tracking-tight placeholder:text-muted focus:border-muted" />
+            <label>
+              <span className="mb-2 block text-muted">Label</span>
+              <input maxLength={80} value={draft.label} onChange={(e) => change({ label: e.target.value })} placeholder="A few words under its name, such as its job" className="field" />
+            </label>
             <label>
               <span className="mb-2 block text-muted">Instructions</span>
               <textarea rows={5} maxLength={50000} value={draft.instructions} onChange={(e) => change({ instructions: e.target.value })}
@@ -77,6 +85,21 @@ export function AgentsPage({ agents, apps, id, onChat, onChange, onConnectApps }
                 Pin to the top of the sidebar
               </label>
             </div>
+            <div role="group" aria-labelledby="group-model" className="flex flex-wrap items-center gap-2">
+              <span className="mr-auto min-w-48 flex-1">
+                <span id="group-model" className="block text-muted">Model for group chats and background work</span>
+                <span className="block text-xs text-muted">Background work is routines and messages from other agents.</span>
+                {draft.provider_id
+                  ? <button type="button" className="text-xs underline hover:text-fg" onClick={() => change({ provider_id: null, model: '' })}>Use the model picked in the chat</button>
+                  : <span className="text-xs text-muted">Uses the model picked in the chat, or the last one you picked for background work</span>}
+              </span>
+              <ModelPicker providers={providers} models={models} onConnect={onConnect}
+                value={draft.provider_id ? {
+                  provider_id: draft.provider_id, id: draft.model,
+                  name: models[draft.provider_id]?.models.find((m) => m.id === draft.model)?.name ?? draft.model,
+                } : null}
+                onChange={(m) => change({ provider_id: m.provider_id, model: m.id })} />
+            </div>
             <fieldset>
               <legend className="mb-2 text-muted">Apps it can use</legend>
               {apps.length === 0
@@ -91,17 +114,19 @@ export function AgentsPage({ agents, apps, id, onChat, onChange, onConnectApps }
                         {a.state === 'connected' && <span className="text-xs text-muted">{a.tools.length} {a.tools.length === 1 ? 'tool' : 'tools'}</span>}
                       </label>
                     ))}
-                    <p className="text-xs text-muted">It asks before each tool call unless you chose "Always allow" for that tool.</p>
+                    <p className="text-xs text-muted">It asks before each tool call unless you chose "Always allow" for that tool or Auto review lets it through.</p>
                   </div>
                 )}
             </fieldset>
             {error && <p role="alert">{error}</p>}
             <div className="flex items-center gap-2">
               <button className={`btn ${!saved || changed ? 'btn-primary' : ''}`} disabled={!!saved && !changed}>{saved ? 'Save changes' : 'Create agent'}</button>
-              {saved && <button type="button" className={`btn ${changed ? '' : 'btn-primary'}`} onClick={() => onChat(saved.id)}>Chat with {saved.name}</button>}
+              {saved && <button type="button" className={`btn min-w-0 ${changed ? '' : 'btn-primary'}`} onClick={() => onChat(saved.id)}><span className="truncate">Chat with {saved.name}</span></button>}
               {saved && (
-                <ConfirmButton label="Delete agent" confirm="Delete? Its chats are kept" className="btn ml-auto"
-                  onConfirm={() => act(async () => { await api.delete(`/agents/${saved.id}`); return null })}>Delete</ConfirmButton>
+                <span className="ml-auto flex-none">{/* so it stays under the pointer when it asks */}
+                  <ConfirmButton label="Delete agent" confirm="Delete? Its chats are kept" className="btn"
+                    onConfirm={() => act(async () => { await api.delete(`/agents/${saved.id}`); return null })}>Delete</ConfirmButton>
+                </span>
               )}
             </div>
           </div>

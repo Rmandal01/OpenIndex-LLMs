@@ -12,7 +12,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import keyring
-from mcp import Client
+from keyring.errors import KeyringError
+from mcp import Client, ConnectionClosedError
 from mcp.client.oauth import BearerAuth, BrowserAuth, FileOAuthStore
 from mcp.client.stdio import StdioServerParameters
 
@@ -21,6 +22,7 @@ from ..providers.base import Tool
 
 SERVICE = "Index"
 CONNECT_TIMEOUT = 330  # long enough to sign in through the browser (the SDK waits up to 300 s)
+REPLY_WAIT = 20  # how long a reply waits for its apps to open
 CALL_TIMEOUT = 300
 MAX_RESULT = 20_000  # characters of a tool result kept for the model and the transcript
 
@@ -62,6 +64,10 @@ def _reason(e: BaseException) -> str:
     return str(e) or type(e).__name__
 
 
+def cut(text: str) -> str:
+    return text if len(text) <= MAX_RESULT else text[:MAX_RESULT] + "\n[result cut off]"
+
+
 def _text(result: Any) -> str:
     parts = []
     for c in result.content or []:
@@ -73,8 +79,7 @@ def _text(result: Any) -> str:
             parts.append(f"[{getattr(c, 'type', 'content')} not shown]")
     if not parts and result.structured_content is not None:
         parts.append(json.dumps(result.structured_content))
-    text = "\n".join(parts)
-    return text if len(text) <= MAX_RESULT else text[:MAX_RESULT] + "\n[result cut off]"
+    return cut("\n".join(parts))
 
 
 @dataclass
@@ -108,9 +113,10 @@ class Connection:
                 self.ready.set()
                 await self.stop.wait()
         except BaseException as e:  # noqa: BLE001 - every failure becomes a message for the user
-            self.error = _reason(e)
             if isinstance(e, asyncio.CancelledError):
+                self.error = self.error or "it was closed while starting"
                 raise
+            self.error = _reason(e)
         finally:
             self.client = None
             self.ready.set()
@@ -121,6 +127,7 @@ class Apps:
         self.live: dict[str, Connection] = {}
         self.approvals: dict[str, asyncio.Future[str]] = {}
         self.locks: dict[str, asyncio.Lock] = {}
+        self.opening: dict[str, asyncio.Task[Connection]] = {}
         self._oauth: BrowserAuth | None = None
 
     def status(self, app_id: str) -> dict:
@@ -140,15 +147,18 @@ class Apps:
             if not row:
                 raise AppError("This app was removed")
             if row["auth"] == "oauth":
-                self._oauth = self._oauth or _oauth()
+                try:
+                    self._oauth = self._oauth or _oauth()
+                except KeyringError as e:
+                    raise AppError(f"Couldn't connect to {row['name']}: the system's credential store refused. {e}") from None
             c = Connection(dict(row))
             c.task = asyncio.create_task(c.run(self._oauth))
             self.live[app_id] = c
             try:
                 await asyncio.wait_for(c.ready.wait(), CONNECT_TIMEOUT)
             except TimeoutError:
-                c.task.cancel()
                 c.error = "it didn't answer in time"
+                c.task.cancel()
             if not c.client:
                 raise AppError(f"Couldn't connect to {row['name']}: {c.error}")
             return c
@@ -157,6 +167,8 @@ class Apps:
         if c := self.live.pop(app_id, None):
             c.stop.set()
             if c.task:
+                if not c.client:  # still opening, so it isn't waiting for `stop`
+                    c.task.cancel()
                 await asyncio.wait([c.task], timeout=5)
 
     async def close_all(self) -> None:
@@ -166,11 +178,40 @@ class Apps:
         self._oauth = self._oauth or _oauth()
         await self._oauth.for_server(url).delete_tokens()
 
-    async def tools_for(self, app_ids: list[str]) -> tuple[list[Tool], dict[str, tuple[str, str, str]]]:
-        """The tools of these apps, named so the model can tell them apart, and a map back to (app id, app name, tool)."""
-        tools, route = [], {}
+    async def _open(self, app_ids: list[str]) -> dict[str, Connection | str]:
+        """Opens these apps together, for a reply. One that can't be used gives the reason instead.
+
+        A slow app keeps opening after the wait, so a later reply can use it.
+        """
         for app_id in app_ids:
-            c = await self.connect(app_id)
+            if app_id not in self.opening or self.opening[app_id].done():
+                self.opening[app_id] = asyncio.create_task(self.connect(app_id))
+        tasks = {app_id: self.opening[app_id] for app_id in app_ids}
+        await asyncio.wait(tasks.values(), timeout=REPLY_WAIT)
+        opened: dict[str, Connection | str] = {}
+        for app_id, task in tasks.items():
+            if not task.done():
+                opened[app_id] = "It is still starting, or waiting for you to sign in. Send another message to try again."
+            elif isinstance(e := task.exception(), AppError):
+                opened[app_id] = str(e)
+            else:
+                opened[app_id] = task.result()
+        return opened
+
+    async def tools_for(
+        self, app_ids: list[str]
+    ) -> tuple[list[Tool], dict[str, tuple[str, str, str]], list[tuple[str, str]]]:
+        """The tools of these apps, named so the model can tell them apart, a map back to (app id, app name, tool),
+        and the (name, reason) of each app that couldn't be opened."""
+        if not app_ids:
+            return [], {}, []
+        tools, route, missing = [], {}, []
+        with connect() as db:
+            names = dict(db.execute("SELECT id, name FROM apps").fetchall())
+        for app_id, c in (await self._open(app_ids)).items():
+            if isinstance(c, str):
+                missing.append((names.get(app_id, "App"), c))
+                continue
             prefix = re.sub(r"[^a-zA-Z0-9]+", "_", c.row["name"]).strip("_")[:20] or "app"
             for t in c.tools:
                 name = re.sub(r"[^a-zA-Z0-9_-]", "_", f"{prefix}__{t.name}")[:64]
@@ -178,7 +219,7 @@ class Apps:
                     name = name[:60] + secrets.token_hex(2)
                 route[name] = (app_id, c.row["name"], t.name)
                 tools.append(Tool(name, t.description or "", t.input_schema or {"type": "object", "properties": {}}))
-        return tools, route
+        return tools, route, missing
 
     def allowed(self, app_id: str, tool: str) -> bool:
         c = self.live.get(app_id)
@@ -224,6 +265,10 @@ class Apps:
             return str(e), True
         except TimeoutError:
             return "The tool didn't finish within 5 minutes", True
+        except ConnectionClosedError as e:
+            if self.live.get(app_id) is c:  # it ended by itself, so the next call opens it again
+                await self.close(app_id)
+            return f"The tool failed: {_reason(e)}", True
         except Exception as e:  # noqa: BLE001 - a failed tool is reported to the model, not raised
             return f"The tool failed: {_reason(e)}", True
         return _text(result), bool(result.is_error)
