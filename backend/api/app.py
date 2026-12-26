@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator
 from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from ..core.apps import AppError, Apps, delete_secret, save_secret
+from ..core.apps import AppError, Apps, NeedsSignIn, SignIn, delete_secret, save_secret
 from ..core.chat import TurnError
 from ..core.routines import Scheduler
 from ..core.runs import Runs
@@ -69,6 +69,7 @@ class AgentIn(BaseModel):
 
 
 Arg = Annotated[str, StringConstraints(max_length=2000)]
+Browser = Annotated[str, StringConstraints(max_length=100)]  # ties a hosted app's sign-in to the browser it began in
 
 
 class AppIn(BaseModel):
@@ -80,6 +81,17 @@ class AppIn(BaseModel):
     url: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] = ""
     auth: Literal["none", "token", "oauth"] = "none"
     token: Annotated[str, StringConstraints(strip_whitespace=True, max_length=5000)] = ""
+    browser: Browser = ""
+
+
+class ConnectIn(BaseModel):
+    browser: Browser = ""
+
+
+class SignInCallback(BaseModel):
+    browser: Browser
+    path: Annotated[str, StringConstraints(max_length=200, pattern=r"^/oauth/[0-9a-f]{32}/callback$")]
+    query: Annotated[str, StringConstraints(max_length=20_000)]
 
 
 class AppPatch(BaseModel):
@@ -220,7 +232,7 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
             raise HTTPException(401, "Not authorized")
         response.headers.update(NO_STORE)
 
-    apps = Apps(hosted=bool(hosted))
+    apps = Apps(hosted.hosts[0] if hosted else None)
     runs = Runs(apps)
     scheduler = Scheduler(runs)
 
@@ -539,25 +551,54 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
             save_secret(aid, keys)
         except KeyringError as e:
             raise HTTPException(500, "Your system's credential store refused the secret, so nothing was saved") from e
-        run(
-            "INSERT INTO apps (id, name, transport, command, args, url, auth) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            aid, a.name, a.transport, a.command if a.transport == "stdio" else "", json.dumps(a.args if a.transport == "stdio" else []),
-            url, a.auth if a.transport == "http" else "none",
-        )
+        row = {
+            "id": aid, "name": a.name, "transport": a.transport, "command": a.command if a.transport == "stdio" else "",
+            "args": json.dumps(a.args if a.transport == "stdio" else []), "url": url,
+            "auth": a.auth if a.transport == "http" else "none",
+        }
         try:
-            await apps.connect(aid)
+            try:
+                await apps.add(row)
+            except NeedsSignIn:
+                return {"sign_in": await apps.sign_in(row, a.browser, new=True)}
         except AppError as e:
-            run("DELETE FROM apps WHERE id = ?", aid)
             delete_secret(aid)
             raise HTTPException(400, str(e)) from e
         return app_out(one("SELECT * FROM apps WHERE id = ?", aid))
 
+    # Signing in to an app when hosted: the page opens the address it gets from `sign_in`, and then asks how it went
+
+    def sign_in_out(s: SignIn | None) -> dict:
+        if not s:
+            raise HTTPException(404, "The sign-in was interrupted. Try again.")
+        return {"state": s.state, "error": s.error}
+
+    @api.post("/apps/sign-in/callback")
+    async def finish_sign_in(b: SignInCallback) -> dict:
+        """From the gateway's page that the app sent the user back to."""
+        return sign_in_out(await apps.finish_sign_in(b.browser, b.path, b.query))
+
+    @api.get("/apps/sign-in/{sid}")
+    def get_sign_in(sid: str) -> dict:
+        return sign_in_out(apps.signing_in(sid))
+
+    @api.delete("/apps/sign-in/{sid}")
+    async def cancel_sign_in(sid: str) -> None:
+        if s := apps.signing_in(sid):
+            apps.cancel_sign_ins(lambda x: x is s)
+
     @api.post("/apps/{aid}/connect")
-    async def reconnect_app(aid: str) -> dict:
-        one("SELECT id FROM apps WHERE id = ?", aid)
+    async def reconnect_app(aid: str, b: ConnectIn | None = None) -> dict:
+        row = one("SELECT * FROM apps WHERE id = ?", aid)
         await apps.close(aid)
         try:
-            await apps.connect(aid)
+            try:
+                if aid not in apps.challenges:  # an app that wants more rights would open, and refuse the same call again
+                    await apps.connect(aid)
+            except NeedsSignIn:
+                pass
+            if aid in apps.challenges:
+                return {"sign_in": await apps.sign_in(row, b.browser if b else "")}
         except AppError as e:
             raise HTTPException(400, str(e)) from e
         return app_out(one("SELECT * FROM apps WHERE id = ?", aid))
@@ -572,6 +613,8 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
     @api.delete("/apps/{aid}")
     async def delete_app(aid: str) -> None:
         row = one("SELECT * FROM apps WHERE id = ?", aid)
+        apps.cancel_sign_ins(lambda s: s.row["id"] == aid)
+        apps.challenges.pop(aid, None)
         await apps.close(aid)
         if row["auth"] == "oauth":
             try:

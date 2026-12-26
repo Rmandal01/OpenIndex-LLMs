@@ -1,6 +1,8 @@
 """The public side of a hosted Index: signs the user in, serves the page, and passes /api on to Index in its sandbox."""
 
 import asyncio
+import base64
+import hashlib
 import hmac
 import json
 import logging
@@ -25,6 +27,7 @@ MAX_BODY = 4_500_000  # Vercel's own limit
 # Exactly what Index's routes look like. Without dots, percent signs and double slashes there is nothing to normalise.
 PATH = re.compile(rb"/api(/[A-Za-z0-9_-]+)+")
 QUERY = re.compile(rb"[!\"$-~]*")  # printable, and no #
+CALLBACK = "/api/apps/sign-in/callback"
 PRIVATE = ("backup", "idle", "quit")  # for the gateway itself
 TYPES = ("application/json", "application/x-ndjson")
 METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]
@@ -61,6 +64,64 @@ LOGIN = """<!doctype html>
 """
 
 
+# Where an app's sign-in page sends the user back to, with a code in the address. This request comes from another site,
+# so it carries no session. The page does nothing with the code but hand it to Index from here, where it has one.
+SIGNED_IN_SCRIPT = """
+const say = (text) => { document.querySelector('p').textContent = text }
+const { pathname: path, search } = location
+history.replaceState(null, '', path)
+const browser = localStorage.getItem('app-sign-in') ?? ''
+localStorage.removeItem('app-sign-in')
+const send = async (until) => {
+  const res = await fetch('CALLBACK', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ browser, path, query: search.slice(1) }),
+  })
+  const { state, detail } = await res.json()
+  if (res.status === 503 && detail !== 'Index is asleep' && Date.now() < until) {
+    await new Promise((done) => setTimeout(done, 1000 * (Number(res.headers.get('Retry-After')) || 2)))
+    return send(until)
+  }
+  if (res.status === 401) return say('Sign in to Index, then connect the app again.')
+  say({
+    connected: 'The app is connected. You can close this tab.',
+    cancelled: "The app wasn't connected. You can close this tab.",
+  }[state] ?? "Signing in didn't work. Go back to Index and try again.")
+}
+send(Date.now() + 60000).catch(() => say("Index can't be reached. Go back to Index and try again."))
+""".replace("CALLBACK", CALLBACK)
+SIGNED_IN_STYLE = """
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: light-dark(#fff, #161616); color: light-dark(#1b1b1b, #ececec) }
+  p { margin: 1.5rem }
+"""
+SIGNED_IN = f"""<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Index</title>
+<link rel="icon" href="data:,">
+<style>{SIGNED_IN_STYLE}</style>
+<p role="status">Connecting the app</p>
+<noscript>Turn on JavaScript for this page, then connect the app again.</noscript>
+<script>{SIGNED_IN_SCRIPT}</script>
+</html>
+"""
+
+
+def _hash(text: str) -> str:
+    return f"'sha256-{base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()}'"
+
+
+SIGNED_IN_HEADERS = {
+    "Content-Security-Policy": (
+        f"default-src 'none'; script-src {_hash(SIGNED_IN_SCRIPT)}; style-src {_hash(SIGNED_IN_STYLE)}; connect-src 'self'; "
+        "img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    ),
+    "Referrer-Policy": "no-referrer",  # the address holds the code
+}
+
+
 class TooLarge(Exception):
     pass
 
@@ -89,7 +150,7 @@ class Guard:
                 headers = MutableHeaders(scope=message)
                 headers["Strict-Transport-Security"] = "max-age=31536000"
                 headers["X-Content-Type-Options"] = "nosniff"
-                headers["Referrer-Policy"] = "same-origin"  # with no-referrer, the login form would send "Origin: null"
+                headers.setdefault("Referrer-Policy", "same-origin")  # with no-referrer, the login form would send "Origin: null"
                 headers.setdefault("Cache-Control", "no-store")
             await send(message)
 
@@ -191,6 +252,12 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
             log.error("The minute's check failed: %s", type(e).__name__)
             return refuse(500, "The check failed")
 
+    @app.get("/oauth/{issuer}/callback")
+    def after_sign_in(issuer: str) -> Response:
+        if not re.fullmatch(r"[0-9a-f]{32}", issuer):
+            return refuse(404, "Not found")
+        return HTMLResponse(SIGNED_IN, headers=SIGNED_IN_HEADERS)
+
     # Everything else needs a session
 
     @app.api_route("/{path:path}", methods=METHODS)
@@ -219,7 +286,9 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
         try:
             cloud.use(request.headers)  # only now that the user is known: the SDK keeps what it is given for later requests
             # An open page asks for news every few seconds. That alone must not wake Index, or it would never sleep.
-            server = await index.ready(wake=not reading or request.headers.get("x-index-wake") == "1")
+            # Nor may the end of an app's sign-in: any site can open that page, and Index forgets sign-ins when it sleeps.
+            wake = request.headers.get("x-index-wake") == "1" if reading else path != CALLBACK.encode()
+            server = await index.ready(wake=wake)
         except Unavailable as e:
             return refuse(503, "Index is waking up" if e.waking else "Index is asleep", 2)
         except Exception as e:  # noqa: BLE001 - the message may hold the sandbox's address

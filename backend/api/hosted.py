@@ -25,7 +25,9 @@ def seen(request: Request) -> None:
 @router.get("/idle")
 async def idle(request: Request) -> dict:
     state = request.app.state
-    busy = bool(state.scheduler.runs.live or state.scheduler.runs.background)  # waiting for an approval is a turn too
+    runs = state.scheduler.runs
+    # Waiting for an approval is a turn too. A sign-in to an app would be lost if Index stopped, and waits 10 minutes at most.
+    busy = bool(runs.live or runs.background or runs.apps.any_signing_in())
     if busy or not hasattr(state, "active_at"):
         state.active_at = time.monotonic()
     with connect() as db:

@@ -310,6 +310,39 @@ def test_a_program_in_the_place_of_index_gets_nothing(signed_in, cloud, tick):
         process.stop()
 
 
+# Where an app's sign-in page sends the user back to
+
+CALLBACK = f"/oauth/{'a1' * 16}/callback"
+
+
+def test_the_page_after_an_apps_sign_in_is_always_the_same_and_does_nothing_itself(gateway, signed_in, cloud):
+    evil = "?code=c0de&state=<script>alert(1)</script>&error=<script>&error_description=<b>x"
+    pages = [client.get(CALLBACK + query) for client in (gateway(), signed_in()) for query in ("", evil)]
+    assert {p.status_code for p in pages} == {200} and len({p.text for p in pages}) == 1
+    page = pages[1]
+    assert "set-cookie" not in page.headers and page.headers["cache-control"] == "no-store"
+    assert page.headers["referrer-policy"] == "no-referrer" and page.headers["x-content-type-options"] == "nosniff"
+    csp = page.headers["content-security-policy"]
+    assert "default-src 'none'" in csp and "frame-ancestors 'none'" in csp and "unsafe" not in csp
+    assert not cloud.calls and not cloud.starts and not cloud.requests and not cloud.used
+    for path in ("/oauth/x/callback", f"/oauth/{'A1' * 16}/callback", CALLBACK + "/", CALLBACK + "/x", "/oauth/callback"):
+        assert gateway().get(path).status_code in (307, 401, 404)
+    assert gateway().get(CALLBACK, headers={"Host": "evil.example.com"}).status_code == 421
+
+
+def test_only_the_signed_in_page_can_hand_over_the_code_and_it_never_wakes_index(gateway, signed_in, cloud):
+    path = gateway_module.CALLBACK
+    assert gateway().post(path, json={}, headers=ORIGIN).status_code == 401
+    client = signed_in()
+    for origin in ("https://evil.example.com", "null"):
+        assert client.post(path, json={}, headers={"Origin": origin}).status_code == 403
+    assert client.post(path, json={}).json() == {"detail": "Index is asleep"} and not cloud.calls
+    client.get("/api/headers")
+    cloud.requests.clear()
+    client.post(path, json={})
+    assert [(r.method, r.path) for r in cloud.requests][-1] == ("POST", path.encode())
+
+
 # Every minute
 
 

@@ -95,7 +95,8 @@ You can run a private Index on your own Vercel account and use it from any devic
 - **Your data is on Vercel.** Chats are on a private machine in your Vercel account. API keys are kept there in an encrypted file.
 - **It sleeps.** After about 10 minutes without use it stops, unless a reply is running or a routine is due soon. Opening it takes about 5 to 7 seconds then. It wakes up by itself for routines.
 - **It costs money.** You need a Vercel Pro plan. Vercel charges for the time the machine is awake, even when it does nothing, and for storage. Frequent routines keep it awake. Your model providers charge separately.
-- **Some apps don't work.** Apps that sign in through the browser, such as Notion and Linear, can't be connected. Apps that use a token, such as GitHub and Stripe, can. Models running on your own computer can't be reached.
+- **Apps connect a little differently.** For apps such as Notion and Linear, **Connect** gives you a link to the app's own sign-in page. You have 10 minutes to sign in there. The sign-in is kept in an encrypted file on the machine. Removing the app in Index deletes it, and also asks the service to end it if the service supports that. Backups don't include sign-ins, so after restoring one on a new machine you sign in to each app again. Files, Web pages and other apps that run a command need commands turned on (see below).
+- **Models on your own computer** can't be reached from there.
 - **Signing out only signs out that browser.** If you think someone copied your session, change the password; that signs out every device. To do that, run `hosted/auth.py` again, replace only `INDEX_PASSWORD_HASH`, and deploy again.
 - **Erasing isn't immediate everywhere.** After you delete chats, up to 7 backups and 3 machine snapshots can still hold them.
 
