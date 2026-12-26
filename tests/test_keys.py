@@ -10,7 +10,6 @@ from keyring.errors import KeyringError
 
 from backend.api.app import DIST, Hosted, create_app
 from backend.core import keys
-from backend.database.db import connect
 
 HOST = "sb-x.vercel.run"
 SECRET = "s" * 32
@@ -81,19 +80,6 @@ def test_it_does_not_start_over_keys_it_cannot_read(folder, change):
 def test_a_short_secret_is_refused(folder):
     with pytest.raises(ValueError):
         hosted("short")
-
-
-def test_browser_sign_in_is_refused_when_hosted(folder):
-    client = hosted()
-    body = {"name": "Notes", "transport": "http", "url": "https://x.test/mcp", "auth": "oauth"}
-    res = client.post("/api/apps", json=body)
-    assert res.status_code == 400 and "sign in" in res.json()["detail"]
-    assert client.get("/api/apps").json() == []
-    with connect() as db:  # as from a backup of a local Index
-        db.execute("INSERT INTO apps (id, name, transport, url, auth) VALUES ('a', 'Notes', 'http', 'https://x.test', 'oauth')")
-    res = client.post("/api/apps/a/connect")
-    assert res.status_code == 400 and "sign in" in res.json()["detail"]
-    assert client.delete("/api/apps/a").status_code == 200
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="uses /proc")

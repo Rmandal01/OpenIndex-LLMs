@@ -8,13 +8,27 @@ import asyncio
 import json
 import re
 import secrets
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import keyring
 from keyring.errors import KeyringError
 from mcp import Client, ConnectionClosedError
-from mcp.client.oauth import BearerAuth, BrowserAuth, FileOAuthStore
+from mcp.client.oauth import (
+    AuthorizationFailedError,
+    AuthorizationRequiredError,
+    BearerAuth,
+    BrowserAuth,
+    Challenge,
+    FileOAuthStore,
+    OAuthApp,
+    OAuthError,
+    PreRegistrationRequiredError,
+    UserAuth,
+)
 from mcp.client.stdio import StdioServerParameters
 
 from ..database.db import connect, data_dir
@@ -24,11 +38,18 @@ SERVICE = "Index"
 CONNECT_TIMEOUT = 330  # long enough to sign in through the browser (the SDK waits up to 300 s)
 REPLY_WAIT = 20  # how long a reply waits for its apps to open
 CALL_TIMEOUT = 300
+SIGN_IN_TIMEOUT = 600  # for the user, at the app's own sign-in page
+SIGN_IN_KEPT = 300  # how long the page can still ask how a sign-in ended
+USER = "local"  # the SDK keeps sign-ins per user, and Index has one
 MAX_RESULT = 20_000  # characters of a tool result kept for the model and the transcript
 
 
 class AppError(Exception):
     """A failure with a message that is safe to show the user."""
+
+
+class NeedsSignIn(AppError):
+    """Only the user can go on, at the app's own sign-in page."""
 
 
 def secret(app_id: str) -> dict:
@@ -46,19 +67,29 @@ def delete_secret(app_id: str) -> None:
         keyring.delete_password(SERVICE, f"app:{app_id}")
 
 
-def _oauth() -> BrowserAuth:
-    """Browser sign-in. Tokens are kept in a file encrypted with a key from the OS credential store."""
+def _oauth_store() -> FileOAuthStore:
+    """Where sign-ins are kept: a file encrypted with a key from the OS credential store."""
     key = keyring.get_password(SERVICE, "oauth-key")
     if not key:
         key = secrets.token_hex(32)
         keyring.set_password(SERVICE, "oauth-key", key)
-    return BrowserAuth("Index", store=FileOAuthStore(data_dir() / "oauth", encryption_key=key))
+    return FileOAuthStore(data_dir() / "oauth", encryption_key=key)
+
+
+def _oauth() -> BrowserAuth:
+    """Sign-in through this computer's browser."""
+    return BrowserAuth("Index", store=_oauth_store())
+
+
+def _innermost(e: BaseException) -> BaseException:
+    """The SDK often wraps exceptions in groups."""
+    while isinstance(e, BaseExceptionGroup) and e.exceptions:
+        e = e.exceptions[0]
+    return e
 
 
 def _reason(e: BaseException) -> str:
-    """The innermost useful message from an exception, which the SDK often wraps in groups."""
-    while isinstance(e, BaseExceptionGroup) and e.exceptions:
-        e = e.exceptions[0]
+    e = _innermost(e)
     if isinstance(e, FileNotFoundError):
         return "the command wasn't found. Check that it is installed."
     return str(e) or type(e).__name__
@@ -88,11 +119,12 @@ class Connection:
     tools: list[Any] = field(default_factory=list)
     client: Client | None = None
     error: str | None = None
+    failure: BaseException | None = None
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
 
-    def _client(self, oauth: BrowserAuth | None) -> Client:
+    def _client(self, oauth: BrowserAuth | UserAuth | None) -> Client:
         row, keys = self.row, secret(self.row["id"])
         if row["transport"] == "stdio":
             params = StdioServerParameters(command=row["command"], args=json.loads(row["args"]), env=keys.get("env"))
@@ -100,7 +132,7 @@ class Connection:
         auth = BearerAuth(keys.get("token", "")) if row["auth"] == "token" else oauth if row["auth"] == "oauth" else None
         return Client(row["url"], auth=auth)
 
-    async def run(self, oauth: BrowserAuth | None) -> None:
+    async def run(self, oauth: BrowserAuth | UserAuth | None) -> None:
         try:
             async with self._client(oauth) as client:
                 tools, cursor = [], None
@@ -116,20 +148,52 @@ class Connection:
             if isinstance(e, asyncio.CancelledError):
                 self.error = self.error or "it was closed while starting"
                 raise
-            self.error = _reason(e)
+            self.error, self.failure = _reason(e), _innermost(e)
         finally:
             self.client = None
             self.ready.set()
 
 
+@dataclass
+class SignIn:
+    """The user signing in to an app of a hosted Index. The app's own page sends them back to the gateway."""
+
+    row: dict  # the app, which is saved only once it is connected if it is `new`
+    new: bool
+    browser: str = field(repr=False)  # a random value that only the browser it was started in has
+    id: str = field(default_factory=lambda: secrets.token_urlsafe(16))
+    ends: float = field(default_factory=lambda: time.monotonic() + SIGN_IN_TIMEOUT)
+    state: str = "waiting"  # then "connected", "failed" or "cancelled"
+    error: str | None = None
+    task: asyncio.Task | None = None  # set once the user is back
+
+    def end(self, state: str, error: str | None = None) -> None:
+        if self.state == "waiting":
+            self.state, self.error = state, error
+
+
 class Apps:
-    def __init__(self, hosted: bool = False) -> None:
-        self.hosted = hosted  # on a server, so without the user's browser, and more careful about running programs
+    def __init__(self, host: str | None = None) -> None:
+        self.hosted = host is not None  # on a server, so without the user's browser, and more careful about running programs
+        self.origin = f"https://{host}"
+        self.sign_ins: dict[str, SignIn] = {}  # by the `state` that the app's sign-in page sends back
+        self.challenges: dict[str, Challenge | None] = {}  # of apps that wait for the user to sign in
         self.live: dict[str, Connection] = {}
         self.approvals: dict[str, asyncio.Future[str]] = {}
         self.locks: dict[str, asyncio.Lock] = {}
         self.opening: dict[str, asyncio.Task[Connection]] = {}
         self._oauth: BrowserAuth | None = None
+        self._oauth_app: OAuthApp | None = None
+
+    def _auth(self, url: str) -> BrowserAuth | UserAuth:
+        if not self.hosted:
+            self._oauth = self._oauth or _oauth()
+            return self._oauth
+        # Without a handler, a chat or routine that finds a sign-in expired gets an error. Only `sign_in` starts one.
+        self._oauth_app = self._oauth_app or OAuthApp(
+            "Index", store=_oauth_store(), redirect_uri=self.origin + "/oauth/{issuer_hash}/callback",
+        )
+        return self._oauth_app.auth(url, user_id=USER)
 
     def status(self, app_id: str) -> dict:
         c = self.live.get(app_id)
@@ -143,7 +207,7 @@ class Apps:
 
         async with self.locks.setdefault(app_id, asyncio.Lock()):
             c = self.live.get(app_id)
-            if c and c.client and not c.task.done():
+            if c and c.client and not c.task.done() and not c.stop.is_set():
                 return c
             with connect() as db:
                 row = db.execute("SELECT * FROM apps WHERE id = ?", (app_id,)).fetchone()
@@ -151,15 +215,14 @@ class Apps:
                 raise AppError("This app was removed")
             if self.hosted and row["transport"] == "stdio" and execution() == "never":
                 raise AppError(f"{row['name']} runs a program on the server. Allow commands in Settings first.")
+            auth = None
             if row["auth"] == "oauth":
-                if self.hosted:
-                    raise AppError(f"{row['name']} needs you to sign in with a browser, which a hosted Index can't do yet.")
                 try:
-                    self._oauth = self._oauth or _oauth()
+                    auth = self._auth(row["url"])
                 except KeyringError as e:
                     raise AppError(f"Couldn't connect to {row['name']}: the system's credential store refused. {e}") from None
             c = Connection(dict(row))
-            c.task = asyncio.create_task(c.run(self._oauth))
+            c.task = asyncio.create_task(c.run(auth))
             self.live[app_id] = c
             try:
                 await asyncio.wait_for(c.ready.wait(), CONNECT_TIMEOUT)
@@ -167,8 +230,128 @@ class Apps:
                 c.error = "it didn't answer in time"
                 c.task.cancel()
             if not c.client:
+                if self._sign_in_ended(c.row, c.failure):
+                    c.error = self._ask_to_sign_in(c.row, c.failure)
+                    raise NeedsSignIn(c.error)
                 raise AppError(f"Couldn't connect to {row['name']}: {c.error}")
             return c
+
+    async def add(self, row: dict) -> None:
+        """Saves a new app, unless it can't be opened."""
+        with connect() as db:
+            db.execute(
+                "INSERT INTO apps (id, name, transport, command, args, url, auth) "
+                "VALUES (:id, :name, :transport, :command, :args, :url, :auth)", row,
+            )
+        try:
+            await self.connect(row["id"])
+        except BaseException:
+            with connect() as db:
+                db.execute("DELETE FROM apps WHERE id = ?", (row["id"],))
+            await self.close(row["id"])
+            raise
+
+    # Signing in to an app when hosted. The SDK makes `state` and the PKCE pair, checks them and the issuer, and
+    # exchanges a code only once.
+
+    def _sign_in_ended(self, row: dict, e: BaseException | None) -> bool:
+        return self.hosted and row["auth"] == "oauth" and isinstance(e, AuthorizationRequiredError)  # a wrong token raises it too
+
+    def _ask_to_sign_in(self, row: dict, e: AuthorizationRequiredError) -> str:
+        self.challenges[row["id"]] = e.challenge
+        return f"Sign in to {row['name']} again, under Apps."
+
+    async def sign_in(self, row: dict, browser: str, new: bool = False) -> dict:
+        """Starts a sign-in, and returns what the user's page needs for it. Only the user may cause this."""
+        if len(browser) < 20:
+            raise AppError(f"Reload the page, then sign in to {row['name']}.")
+        now = time.monotonic()
+        self.sign_ins = {k: s for k, s in self.sign_ins.items() if now < s.ends + SIGN_IN_KEPT}
+        self.cancel_sign_ins(lambda s: s.row["id"] == row["id"])
+        s = SignIn(row, new, browser)
+        try:
+            request = await self._auth(row["url"]).start_authorization(self.challenges.get(row["id"]), session_id=browser)
+        except OAuthError as e:
+            if isinstance(e, PreRegistrationRequiredError) or e.reason == "registration_refused":
+                # Only the error's code, which the SDK checks. The rest of the answer could say anything.
+                code = f" ({e.error_code})" if e.error_code else ""
+                raise AppError(
+                    f"{row['name']} refused to register Index{code}. It may only accept programs or addresses that it has approved."
+                ) from None
+            raise AppError(f"Couldn't start signing in to {row['name']}: {e}") from None
+        url = urlsplit(request.url)
+        if url.scheme != "https" or not url.hostname:  # the app chose it, and the user's browser is about to open it
+            raise AppError(f"Couldn't start signing in to {row['name']}: the address of its sign-in page isn't safe")
+        self.sign_ins[request.state] = s
+        return {"id": s.id, "url": request.url}
+
+    def signing_in(self, sign_in_id: str) -> SignIn | None:
+        for s in self.sign_ins.values():
+            if s.id == sign_in_id:
+                if not s.task and time.monotonic() > s.ends:
+                    s.end("failed", f"You didn't finish signing in within {SIGN_IN_TIMEOUT // 60} minutes.")
+                return s
+        return None
+
+    def any_signing_in(self) -> bool:
+        now = time.monotonic()
+        return any(s.state == "waiting" and (s.task or now < s.ends) for s in self.sign_ins.values())
+
+    def cancel_sign_ins(self, which: Callable[[SignIn], bool]) -> None:
+        for s in self.sign_ins.values():
+            if s.state == "waiting" and which(s):
+                s.end("cancelled")
+                if s.task:
+                    s.task.cancel()
+
+    async def finish_sign_in(self, browser: str, path: str, query: str) -> SignIn | None:
+        """Goes on once the app's page has sent the user back. None if this isn't the answer to a waiting sign-in."""
+        s = self.sign_ins.get(parse_qs(query).get("state", [""])[0])
+        if not s or not secrets.compare_digest(s.browser.encode(), browser.encode()):
+            return None
+        self.signing_in(s.id)  # it may have taken too long
+        if s.state == "waiting" and not s.task:
+            s.task = asyncio.create_task(self._finish(s, f"{self.origin}{path}?{query}"))
+        if s.task:
+            await asyncio.wait([s.task])
+        return s
+
+    async def _finish(self, s: SignIn, callback_url: str) -> None:
+        name, app_id = s.row["name"], s.row["id"]
+        done = False
+        try:
+            await self._oauth_app.finish_authorization(callback_url, user_id=USER, session_id=s.browser)
+            self.challenges.pop(app_id, None)
+            if s.new:
+                await self.add(s.row)
+            else:
+                await self.close(app_id)
+                await self.connect(app_id)
+            done = True
+            s.end("connected")
+        except AuthorizationFailedError as e:
+            if e.reason == "access_denied":
+                s.end("cancelled")
+            else:
+                s.end("failed", f"Signing in to {name} didn't work: {e}")
+        except (AppError, OAuthError) as e:
+            s.end("failed", str(e))
+        except Exception as e:  # noqa: BLE001 - its message may hold the code
+            s.end("failed", f"Signing in to {name} didn't work ({type(e).__name__}).")
+        finally:
+            if s.new and not done:
+                await self._forget(s.row)
+
+    async def _forget(self, row: dict) -> None:
+        """Signs out of an app that wasn't saved, unless another one uses the same sign-in."""
+        self.challenges.pop(row["id"], None)
+        with connect() as db:
+            used = db.execute("SELECT 1 FROM apps WHERE url = ? AND auth = 'oauth'", (row["url"],)).fetchone()
+        if not used:
+            try:
+                await self.sign_out(row["url"])
+            except Exception:  # noqa: BLE001 - there may be nothing to sign out of
+                pass
 
     async def close(self, app_id: str) -> None:
         if c := self.live.pop(app_id, None):
@@ -182,8 +365,8 @@ class Apps:
         await asyncio.gather(*(self.close(i) for i in list(self.live)))
 
     async def sign_out(self, url: str) -> None:
-        self._oauth = self._oauth or _oauth()
-        await self._oauth.for_server(url).delete_tokens()
+        auth = self._auth(url)
+        await (auth.for_server(url) if isinstance(auth, BrowserAuth) else auth).delete_tokens()
 
     async def _open(self, app_ids: list[str]) -> dict[str, Connection | str]:
         """Opens these apps together, for a reply. One that can't be used gives the reason instead.
@@ -279,5 +462,11 @@ class Apps:
                 await self.close(app_id)
             return f"The tool failed: {_reason(e)}", True
         except Exception as e:  # noqa: BLE001 - a failed tool is reported to the model, not raised
+            if self._sign_in_ended(c.row, needed := _innermost(e)):
+                message = self._ask_to_sign_in(c.row, needed)
+                if needed.reason != "insufficient_scope":  # then its other tools still work
+                    c.error = message
+                    c.stop.set()
+                return message, True
             return f"The tool failed: {_reason(e)}", True
         return _text(result), bool(result.is_error)

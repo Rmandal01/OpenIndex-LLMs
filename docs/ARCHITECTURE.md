@@ -33,7 +33,7 @@ tests              pytest (backend) and Vitest (apps/frontend/src/*.test.ts)
 - **After a crash** the gateway stops the sandbox and starts Index in a freshly resumed one, never in the one that was running. A program left behind there could otherwise read the secrets while Index starts, or take its place on the port. For the same reason, Index is started below a root shell and not with `sudo -u`; see `LAUNCH` in `hosted/cloud.py`.
 - **Keys.** A server has no OS credential store, so `core/keys.py` keeps them in one AES-GCM encrypted file. The secret that opens it is only in the environment Index starts with, and never on the machine's disk.
 - **Commands.** `execution` starts as `never`, and `always` is refused. Local apps need `ask`. A command runs as the same user as Index, so it can reach whatever Index can; turning this on gives up that protection.
-- **Browser sign-in** needs a browser on the machine Index runs on, so those apps are refused and hidden.
+- **Browser sign-in.** The machine has no browser, so the user's own one is used. `POST /api/apps` or `/api/apps/{id}/connect` answers with a `sign_in` address, which the page shows as a link with its host (https only). The app sends the user back to `/oauth/<issuer>/callback` on the gateway. That request comes from another site and may have no session cookie. The page there is fixed: its script takes the code out of the address and posts it to Index from the gateway's own origin, with the session. Index accepts it only with the sign-in's single-use `state`, PKCE, and a random value that the browser which started it kept in `localStorage`. Meanwhile the page polls `GET /api/apps/sign-in/{id}`. A sign-in ends after 10 minutes, is lost if Index restarts, and keeps the sandbox awake while it waits. A new app is saved only once it is connected.
 
 ### Packaging
 
@@ -155,7 +155,7 @@ It is a model's judgement and can be wrong. It saves questions; it isn't a secur
 
 ## Apps (MCP)
 
-An app is an MCP server, connected through the official `mcp` SDK. It is either a command run on this computer (stdio) or a URL (Streamable HTTP) with no sign-in, a token, or browser sign-in (OAuth with dynamic client registration and a loopback redirect, from the SDK's `BrowserAuth`). Environment values and tokens go to the OS credential store. OAuth tokens are kept in `oauth/` in the data folder, encrypted with a key held in the credential store.
+An app is an MCP server, connected through the official `mcp` SDK. It is either a command run on this computer (stdio) or a URL (Streamable HTTP) with no sign-in, a token, or browser sign-in (OAuth with dynamic client registration and a loopback redirect, from the SDK's `BrowserAuth`; the [hosted version](#hosted-version) does this differently). Environment values and tokens go to the OS credential store. OAuth tokens are kept in `oauth/` in the data folder, encrypted with a key held in the credential store.
 
 Each open app is held by its own background task (`core/apps.py`), because the SDK's client must be entered and left in one task. Apps connect when added, then lazily when an agent first needs them, and close when Index quits. Adding an app that can't connect saves nothing. If one of an agent's apps can't be opened within 20 seconds, the agent replies without it and the reply shows a failed `connect` card with the reason.
 
