@@ -1,6 +1,6 @@
 import { Check, CircleAlert, LoaderCircle, Plus } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
-import { api, type Agent, type Routine, type RoutineDraft, type RoutineRun, type Schedule, type Settings } from './api'
+import { api, hosted, type Agent, type Routine, type RoutineDraft, type RoutineRun, type Schedule, type Settings } from './api'
 import { Avatar } from './Avatar'
 import { scheduleText } from './format'
 import { ConfirmButton } from './ui'
@@ -39,10 +39,10 @@ export function RoutinesPage({ agents, onOpen }: { agents: Agent[]; onOpen: (age
     <div className="flex-1 overflow-y-auto px-6">
       <div className="mx-auto flex max-w-3xl flex-col gap-6 pb-12 pt-14">
         <div className="flex flex-wrap items-start gap-x-6 gap-y-3">
-          <div className="min-w-32 flex-1">
-            <h1 className="text-2xl font-semibold tracking-tight">Routines</h1>
-            <p className="mt-1 text-muted">Work an agent does on a schedule. Each run posts into your chat with that agent. Routines only run while Index is running. If Index was closed at the time, a missed routine runs once when you next open it.</p>
-            <p className="mt-1 text-muted">Test runs a routine now and does the real work: anything it sends or changes is really sent or changed.</p>
+          <div className="contents sm:block sm:flex-1">
+            <h1 className="flex-1 text-2xl font-semibold tracking-tight">Routines</h1>
+            <p className="text-muted max-sm:order-1 max-sm:w-full sm:mt-1">Work an agent does on a schedule. Each run posts into your chat with that agent. {hosted ? 'Index wakes up for them.' : 'Routines only run while Index is running. If Index was closed at the time, a missed routine runs once when you next open it.'}</p>
+            <p className="text-muted max-sm:order-1 max-sm:w-full sm:mt-1">Test runs a routine now and does the real work: anything it sends or changes is really sent or changed.</p>
           </div>
           <button className="btn btn-primary flex-none" disabled={editing === 'new' || !agents.length} onClick={() => setEditing('new')}><Plus size={16} />New routine</button>
         </div>

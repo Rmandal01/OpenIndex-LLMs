@@ -2,7 +2,7 @@
 
 Your intelligence, indexed.
 
-Index is a private desktop workspace for AI models. Bring your own API key for any provider, chat with any of its models, switch models mid-conversation, and give agents a face. Everything you write stays in a database on your computer; messages go only to the model providers and apps you connect.
+Index is a private desktop workspace for AI models. Bring your own API key for any provider, chat with any of its models, switch models mid-conversation, and give agents a face. Everything you write stays in a database on your computer; messages go only to the model providers and apps you connect. Index runs in its own window or in a tab of your browser. You can also [host a private copy](#host-your-own) and reach it from any device.
 
 ## What works today
 
@@ -15,7 +15,7 @@ Index is a private desktop workspace for AI models. Bring your own API key for a
 - **Group chats.** Put 2–6 agents in one chat. Type @ to choose who answers; otherwise the group's lead does. Agents answer one at a time and can hand work to each other, up to 8 replies per message. Each can use its own model and its own apps. Tools you always allow also run without asking when an agent is working on a task another agent handed it.
 - **Memory.** Agents save lasting preferences, rules and facts, for themselves or for all agents, and use them in later chats. Click an agent's name in a chat to see its memories and delete any of them.
 - **Skills.** Reusable instructions that all agents share. Write them on the Skills page or approve one an agent wants to save, and type @ in a message to point an agent to one.
-- **Routines.** Agents do work on a schedule, at a time of day or every few minutes, and post the result in their chat. The Routines page has the run history, with the reason for each failure. **Routines only run while Index is open.** If Index was closed at the time, a missed routine runs once when you open it again.
+- **Routines.** Agents do work on a schedule, at a time of day or every few minutes, and post the result in their chat. The Routines page has the run history, with the reason for each failure. **Routines only run while Index is running.** If Index was closed at the time, a missed routine runs once when you open it again.
 - **Agents that message each other.** An agent can write to another agent, which works on it in its own chat and can write back.
 - **Commands on this computer.** Agents can run commands, and read and write files in a workspace folder. **Commands run on your own computer with your access, not in a sandbox:** they start in the workspace folder but can read, change or delete anything you can. You approve each command and file change unless you choose otherwise in Settings, where you can also turn all of this off.
 - **Auto review.** Off by default. When it's on, the agent's own model checks actions that would need your approval against what you asked for and your rules, and asks you only when it isn't sure. It can make mistakes. It never approves commands or file changes. See [Privacy](#privacy) for what it sends.
@@ -44,6 +44,21 @@ uv run python -m backend
 
 Index opens in its own window. Click your name at the bottom left, choose **Connect models**, add a provider, pick a model, and start a chat.
 
+### Use it in your browser
+
+```sh
+uv run python -m backend --browser
+```
+
+This opens Index in a tab of your default browser, with the same data and features. If Index is already running, it only opens another tab.
+
+- **Closing the tab doesn't quit.** Index keeps running, and so do its routines. To quit, click your name at the bottom left and choose **Quit Index**, or press Ctrl+C in the terminal.
+- **Coming back.** While Index runs, you can bookmark <http://127.0.0.1:28765/> and open it in the same browser. After a restart, an old tab or bookmark says "Index was restarted" until you open Index with the command above again. If another program is using port 28765, Index picks a different port each time, and bookmarks won't work.
+- **Only on this computer.** The address answers only here, not on your network or the internet. Index can read your chats, use your API keys and run commands you allow, so other devices must not reach it. For those, [host your own](#host-your-own).
+- **Install it as an app.** Chrome and Edge can install it from the address bar. That gives it a window and an icon, but doesn't start Index: run the command first.
+- **Some shortcuts differ**, because browsers keep Ctrl+N, Ctrl+Shift+N and Ctrl+1 to 9 for themselves. On Windows and Linux, use Alt+N for a new agent, Alt+Shift+N for a new group and Alt+1 to 9 to open an agent. An installed app uses the Ctrl keys. Ctrl+/ lists the right ones.
+- **Tab titles** show the agent or page, not the names of chats and groups, because browsers keep titles in their history.
+
 ### Build the Windows installer
 
 Also needs [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`).
@@ -70,7 +85,27 @@ uv run pytest
 npm --prefix apps/frontend test
 ```
 
+## Host your own
+
+You can run a private Index on your own Vercel account and use it from any device. It is for one person: you sign in with one password, and there are no other accounts.
+
+**How it differs from Index on your computer**
+
+- **Its data is separate.** Chats, agents, keys and settings don't sync with the Index on your computer.
+- **Your data is on Vercel.** Chats are on a private machine in your Vercel account. API keys are kept there in an encrypted file.
+- **It sleeps.** After about 10 minutes without use it stops, unless a reply is running or a routine is due soon. Opening it takes about 5 to 7 seconds then. It wakes up by itself for routines.
+- **It costs money.** You need a Vercel Pro plan. Vercel charges for the time the machine is awake, even when it does nothing, and for storage. Frequent routines keep it awake. Your model providers charge separately.
+- **Some apps don't work.** Apps that sign in through the browser, such as Notion and Linear, can't be connected. Apps that use a token, such as GitHub and Stripe, can. Models running on your own computer can't be reached.
+- **Signing out only signs out that browser.** If you think someone copied your session, change the password; that signs out every device. To do that, run `hosted/auth.py` again, replace only `INDEX_PASSWORD_HASH`, and deploy again.
+- **Erasing isn't immediate everywhere.** After you delete chats, up to 7 backups and 3 machine snapshots can still hold them.
+
+**Leave commands off.** Commands and apps that run on the machine are off by default there, and we recommend leaving them off. If you turn on commands or local apps, a harmful one can read your chats, pretend to be Index, and see what you type, including new API keys. Turning them off again may not undo that.
+
+The code is in [`hosted/`](hosted). `hosted/provision.py` creates the machine or updates the code on it; chats survive sleeping and updates. `hosted/auth.py` makes the password and the secrets, and prints them once. Keep the password in a password manager. `INDEX_SECRET_KEY` must stay the same, or the saved API keys can't be read. Vercel doesn't show it again, so if it is lost, enter your API keys again. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#hosted-version) explains the design.
+
 ## Privacy
+
+This is about Index on your computer. [Host your own](#host-your-own) says what is different there.
 
 - Conversations, agents and settings live in `index.sqlite` in your local app data folder: `%LOCALAPPDATA%\Index` on Windows, `~/Library/Application Support/Index` on macOS, `~/.local/share/index` on Linux. Deleted conversations are overwritten, not just unlinked.
 - API keys are stored only in your system's credential store (Windows Credential Manager, macOS Keychain, or Secret Service on Linux), never in the database or in logs.

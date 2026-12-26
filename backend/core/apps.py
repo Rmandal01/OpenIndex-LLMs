@@ -123,7 +123,8 @@ class Connection:
 
 
 class Apps:
-    def __init__(self) -> None:
+    def __init__(self, hosted: bool = False) -> None:
+        self.hosted = hosted  # on a server, so without the user's browser, and more careful about running programs
         self.live: dict[str, Connection] = {}
         self.approvals: dict[str, asyncio.Future[str]] = {}
         self.locks: dict[str, asyncio.Lock] = {}
@@ -138,6 +139,8 @@ class Apps:
 
     async def connect(self, app_id: str) -> Connection:
         """Opens the app if it isn't open. Raises AppError if it can't be reached."""
+        from .computer import execution  # it imports this module
+
         async with self.locks.setdefault(app_id, asyncio.Lock()):
             c = self.live.get(app_id)
             if c and c.client and not c.task.done():
@@ -146,7 +149,11 @@ class Apps:
                 row = db.execute("SELECT * FROM apps WHERE id = ?", (app_id,)).fetchone()
             if not row:
                 raise AppError("This app was removed")
+            if self.hosted and row["transport"] == "stdio" and execution() == "never":
+                raise AppError(f"{row['name']} runs a program on the server. Allow commands in Settings first.")
             if row["auth"] == "oauth":
+                if self.hosted:
+                    raise AppError(f"{row['name']} needs you to sign in with a browser, which a hosted Index can't do yet.")
                 try:
                     self._oauth = self._oauth or _oauth()
                 except KeyringError as e:
@@ -213,6 +220,8 @@ class Apps:
                 missing.append((names.get(app_id, "App"), c))
                 continue
             prefix = re.sub(r"[^a-zA-Z0-9]+", "_", c.row["name"]).strip("_")[:20] or "app"
+            if prefix[0].isdigit():  # Gemini refuses names that start with a digit
+                prefix = f"app_{prefix}"
             for t in c.tools:
                 name = re.sub(r"[^a-zA-Z0-9_-]", "_", f"{prefix}__{t.name}")[:64]
                 while name in route:

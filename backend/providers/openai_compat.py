@@ -12,6 +12,7 @@ from .base import Message, Model, ProviderError, Tool, ToolCall, Usage
 TIMEOUT = httpx.Timeout(30, read=600)  # reasoning models can be silent for minutes
 # ponytail: name heuristic, since /models does not say what a model is for. Any hidden model can still be typed by ID.
 NOT_CHAT = ("embed", "whisper", "tts", "dall-e", "moderation", "realtime", "transcribe", "sora", "image", "audio")
+REASONING = "reasoning_content"  # DeepSeek answers 400 if this isn't sent back with the tool calls it led to
 
 
 def _wire(m: Message) -> dict:
@@ -20,10 +21,12 @@ def _wire(m: Message) -> dict:
     if m.calls:
         calls = [
             {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": json.dumps(c.args)},
-             **({"extra_content": c.extra} if c.extra else {})}
+             **({"extra_content": c.extra} if c.extra and REASONING not in c.extra else {})}
             for c in m.calls
         ]
-        return {"role": "assistant", "content": m.content or None, "tool_calls": calls}
+        reasoning = next((c.extra[REASONING] for c in m.calls if c.extra and REASONING in c.extra), None)
+        return {"role": "assistant", "content": m.content or None, "tool_calls": calls,
+                **({REASONING: reasoning} if reasoning else {})}
     return {"role": m.role, "content": m.content}
 
 
@@ -110,6 +113,8 @@ class OpenAICompatible:
     async def _parse(self, res: httpx.Response) -> AsyncIterator[str | Usage | ToolCall]:
         usage: Usage | None = None
         finish: str | None = None
+        reasoning = ""
+        keep_reasoning = urlsplit(self.base_url).hostname == "api.deepseek.com"
         calls: dict[int, dict] = {}  # tool calls arrive in pieces: an id and name, then the arguments in fragments
         async for line in res.aiter_lines():
             if not line.startswith("data:"):
@@ -135,6 +140,8 @@ class OpenAICompatible:
                     call["name"] = call["name"] or fn.get("name") or ""
                     call["args"] += fn.get("arguments") or ""
                     call["extra"] = call["extra"] or piece.get("extra_content")
+                if keep_reasoning:
+                    reasoning += delta.get(REASONING) or ""
                 text = delta.get("content")
                 if isinstance(text, list):  # Mistral's reasoning models send typed parts
                     text = "".join(p.get("text", "") for p in text if p.get("type") == "text")
@@ -157,5 +164,6 @@ class OpenAICompatible:
             except ValueError:
                 args = {}  # the tool will report the missing arguments, and the model can try again
             yield ToolCall(
-                call["id"] or f"call_{uuid.uuid4().hex[:12]}", call["name"], args if isinstance(args, dict) else {}, call["extra"]
+                call["id"] or f"call_{uuid.uuid4().hex[:12]}", call["name"], args if isinstance(args, dict) else {},
+                {REASONING: reasoning} if reasoning else call["extra"],
             )

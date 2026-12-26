@@ -22,7 +22,7 @@ export function Details({ agent, onEdit, onClose }: { agent: Agent; onEdit: () =
     const opener = document.activeElement as HTMLElement | null
     const box = panel.current!
     close.current!.focus()
-    return () => { if (box.contains(document.activeElement)) opener?.focus() }
+    return () => { if (box.contains(document.activeElement)) queueMicrotask(() => opener?.focus()) } // later, as a covered chat can't take the focus yet
   }, [])
 
   const refresh = useCallback(() => Promise.all([
@@ -43,7 +43,7 @@ export function Details({ agent, onEdit, onClose }: { agent: Agent; onEdit: () =
   }
 
   return (
-    <aside ref={panel} aria-label={`Details of ${agent.name}`} className="flex w-80 flex-none flex-col overflow-y-auto border-l border-line px-5 pb-6"
+    <aside ref={panel} aria-label={`Details of ${agent.name}`} className="flex w-80 flex-none flex-col overflow-y-auto border-l border-line px-5 pb-6 max-md:absolute max-md:inset-0 max-md:w-full max-md:border-0 max-md:bg-bg"
       onKeyDown={(e) => {
         if (e.key !== 'Escape') return
         e.preventDefault() // keeps Esc from stopping a reply

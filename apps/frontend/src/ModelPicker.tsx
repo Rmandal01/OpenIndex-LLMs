@@ -56,7 +56,7 @@ export function ModelPicker({ providers, models, value, onChange, onConnect }: {
   }
 
   return (
-    <div ref={box} className="relative" onKeyDown={open ? onKeyDown : undefined}>
+    <div ref={box} className="relative max-sm:static" onKeyDown={open ? onKeyDown : undefined}>
       <button
         type="button" aria-expanded={open} onClick={() => setOpen(!open)}
         title={provider ? `${provider.name}: ${provider.local ? 'runs on this computer' : 'messages are sent to the cloud'}` : undefined}
@@ -67,7 +67,7 @@ export function ModelPicker({ providers, models, value, onChange, onConnect }: {
         <ChevronDown size={14} className="flex-none text-muted" />
       </button>
       {open && (
-        <div className="absolute bottom-11 right-0 z-20 flex max-h-96 w-80 flex-col overflow-hidden rounded-2xl border border-line bg-raised shadow-xl">
+        <div className="absolute bottom-11 right-0 z-20 flex max-h-96 w-80 max-sm:bottom-14 max-sm:max-w-full flex-col overflow-hidden rounded-2xl border border-line bg-raised shadow-xl">
           <input
             autoFocus data-stop value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search models" aria-label="Search models"
             className="border-b border-line bg-transparent px-4 py-3 placeholder:text-muted"

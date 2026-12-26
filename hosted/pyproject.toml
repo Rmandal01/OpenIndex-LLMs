@@ -1,0 +1,23 @@
+[project]
+name = "index-gateway"
+version = "0.1.0"
+description = "Signs the user in to their hosted Index and passes requests on to it"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi",
+    "httpx",
+    "vercel~=0.13.8",
+]
+
+[dependency-groups]
+dev = ["pytest", "uvicorn"]
+
+[tool.uv]
+package = false
+
+[tool.vercel]
+entrypoint = "main:app"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

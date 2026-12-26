@@ -6,7 +6,9 @@ import sys
 import httpx
 import httpx2  # the anthropic SDK's own version of httpx
 import pytest
+from fastapi.testclient import TestClient
 
+from backend.api.app import create_app
 from backend.core import chat
 from backend.core.apps import Apps, Connection
 from backend.database.db import connect
@@ -365,6 +367,45 @@ def test_gemini_signature_is_sent_back_with_the_tool_call():
     asyncio.run(go())
     assert sent[1][1]["tool_calls"][0]["extra_content"] == extra
 
+
+@pytest.mark.parametrize("host, kept", [("api.deepseek.com", True), ("x.test", False)])
+def test_deepseek_reasoning_is_sent_back_with_the_tool_calls(host, kept):
+    sent = []
+    chunks = [
+        {"delta": {"reasoning_content": "Let me "}}, {"delta": {"reasoning_content": "add."}},
+        {"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "add", "arguments": "{}"}}]}, "finish_reason": "tool_calls"},
+    ]
+    body = "".join(f"data: {json.dumps({'choices': [c]})}\n\n" for c in chunks)
+
+    def handler(request):
+        sent.append(json.loads(request.content)["messages"])
+        return httpx.Response(200, text=body)
+
+    async def go():
+        provider = OpenAICompatible("X", f"https://{host}", "k", httpx.MockTransport(handler))
+        (call,) = [p async for p in provider.stream("m", "", [Message("user", "hi")])]
+        history = [Message("user", "hi"), Message("assistant", "", (call,)), Message("tool", "ok", call_id="c1")]
+        [_ async for _ in provider.stream("m", "", history)]
+
+    asyncio.run(go())
+    assert sent[1][1].get("reasoning_content") == ("Let me add." if kept else None)
+    assert "extra_content" not in sent[1][1]["tool_calls"][0]
+
+
+def test_tool_names_never_start_with_a_digit(client, calculator):
+    with connect() as db:
+        db.execute("UPDATE apps SET name = '1Calc'")
+
+    async def go():
+        apps = Apps()
+        try:
+            return (await apps.tools_for(["calc"]))[0]
+        finally:
+            await apps.close_all()
+
+    assert [t.name for t in asyncio.run(go())] == ["app_1Calc__add"]
+
+
 @pytest.mark.parametrize("info, limit", [
     (httpx2.Response(404, json={"error": "no such route"}), 8192),
     (httpx2.Response(405), 8192),
@@ -572,3 +613,32 @@ def test_half_characters_from_a_model_do_not_break_the_chat(client, monkeypatch)
     assert events[-1]["type"] == "done"
     saved = client.get(f"/api/conversations/{cid}/messages").json()[-1]
     assert saved["content"] == "Hi ?\n\nok \U0001f600" and saved["tools"][0]["args"] == {"a?": ["?", 1]}
+
+
+def test_quit_is_offered_only_when_there_is_something_to_quit(client):
+    assert client.get("/api/health").json() == {"ok": True, "can_quit": False, "hosted": False}
+    assert client.post("/api/quit").status_code == 404
+
+    stopped = []
+    app = TestClient(create_app("t2", lambda: stopped.append(1)), base_url="http://127.0.0.1")
+    assert app.post("/api/quit").status_code == 401 and not stopped
+    app.headers["X-Index-Token"] = "t2"
+    assert app.get("/api/health").json() == {"ok": True, "can_quit": True, "hosted": False} and not stopped
+    res = app.post("/api/quit")
+    assert (res.status_code, res.json(), stopped) == (200, {"ok": True}, [1])
+
+
+def test_text_that_cannot_be_encoded_is_refused(client):
+    for body in (b'{"name": "\\ud800", "head": "dome", "body": "square"}',
+                 b'{"name": "x", "transport": "stdio", "env": {"\\ud800": "x"}}'):
+        path = "/api/apps" if b"env" in body else "/api/agents"
+        res = client.post(path, content=body, headers={"Content-Type": "application/json"})
+        assert res.status_code == 422 and res.json()["detail"][0]["msg"]
+    assert client.get("/api/search", params={"q": "a\0b"}).status_code == 400
+
+
+def test_browsers_are_told_not_to_keep_answers(client, reply):
+    cid = new_chat(client)
+    chatting = client.post(f"/api/conversations/{cid}/chat", json={"provider_id": "p", "model": "m", "content": "hi"})
+    for res in (chatting, client.get(f"/api/conversations/{cid}/messages")):
+        assert (res.status_code, res.headers.get("cache-control")) == (200, "no-store")

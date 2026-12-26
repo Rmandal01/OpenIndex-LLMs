@@ -1,12 +1,17 @@
 import { Cloud, Monitor } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { api, type Agent, type Conversation, type Provider, type Rule, type Settings } from './api'
+import { api, hosted, type Agent, type Conversation, type Provider, type Rule, type Settings } from './api'
 import { Avatar } from './Avatar'
 import { ConfirmButton } from './ui'
 
-const SHORTCUTS = [
-  ['Search and commands', 'Ctrl+K'], ['New chat', 'Ctrl+Shift+O'], ['New agent', 'Ctrl+N'], ['New group', 'Ctrl+Shift+N'],
-  ['Open an agent by its place in the sidebar', 'Ctrl+1 to 9'], ['Previous or next in the sidebar', 'Alt+Up / Alt+Down'],
+/** Whether this is an ordinary browser tab and not an app window. */
+export const inTab = () => matchMedia('(display-mode: browser)').matches
+/** Whether some shortcuts use Alt instead of Ctrl. Not on a Mac: browsers there use Cmd, and Option types letters. */
+export const tabKeys = () => inTab() && !/Mac/.test(navigator.platform)
+
+const shortcuts = () => [
+  ['Search and commands', 'Ctrl+K'], ['New chat', 'Ctrl+Shift+O'], ['New agent', tabKeys() ? 'Alt+N' : 'Ctrl+N'], ['New group', tabKeys() ? 'Alt+Shift+N' : 'Ctrl+Shift+N'],
+  ['Open an agent by its place in the sidebar', tabKeys() ? 'Alt+1 to 9' : 'Ctrl+1 to 9'], ['Previous or next in the sidebar', 'Alt+Up / Alt+Down'],
   ['Go to the message box', 'Ctrl+I'], ['Keyboard shortcuts', 'Ctrl+/'], ['Show or hide the sidebar', 'Ctrl+B'],
   ['Settings', 'Ctrl+,'], ['Stop a reply', 'Esc'], ['New line in a message', 'Shift+Enter'], ['Options for a chat or agent', 'Right-click'],
 ]
@@ -14,7 +19,7 @@ const SHORTCUTS = [
 function ShortcutList() {
   return (
     <dl className="divide-y divide-line">
-      {SHORTCUTS.map(([label, keys]) => (
+      {shortcuts().map(([label, keys]) => (
         <div key={label} className="flex justify-between gap-6 py-2"><dt className="text-muted">{label}</dt><dd className="flex-none">{keys}</dd></div>
       ))}
     </dl>
@@ -34,6 +39,27 @@ export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
           <button className="btn" onClick={close}>Close</button>
         </div>
         <ShortcutList />
+      </div>
+    </dialog>
+  )
+}
+
+/** Says what quitting, or signing out of a hosted Index, would interrupt, and asks. */
+export function LeaveDialog({ reasons, onLeave, onClose }: { reasons: string[]; onLeave: () => Promise<void>; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [problem, setProblem] = useState<string | null>(null)
+  useEffect(() => dialog.current?.showModal(), [])
+  return (
+    <dialog ref={dialog} role="alertdialog" aria-labelledby="leave-title" aria-describedby="leave-text" onClose={onClose}
+      className="m-auto w-full max-w-md rounded-3xl border border-line bg-raised text-fg shadow-2xl">
+      <div className="px-8 py-7">
+        <h2 id="leave-title" className="text-lg font-semibold">{hosted ? 'Sign out?' : 'Quit Index?'}</h2>
+        <div id="leave-text" className="mt-2 text-muted">{reasons.map((r) => <p key={r}>{r}</p>)}</div>
+        {problem && <p role="alert" className="mt-2">{problem}</p>}
+        <div className="mt-6 flex justify-end gap-2">
+          <button autoFocus className="btn" onClick={() => dialog.current?.close()}>Cancel</button>
+          <button className="btn" onClick={() => onLeave().catch((e: Error) => setProblem(e.message))}>{hosted ? 'Sign out' : 'Quit Index'}</button>
+        </div>
       </div>
     </dialog>
   )
@@ -155,7 +181,7 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
             <input className="field" maxLength={60} required value={draft} onChange={(e) => setDraft(e.target.value)} aria-label="Your name" />
             <button className="btn" disabled={!draft.trim() || draft.trim() === settings.name}>Save</button>
           </form>
-          <p className="mt-2 text-muted">Shown in the sidebar. It stays on this computer.</p>
+          <p className="mt-2 text-muted">Shown in the sidebar.{!hosted && ' It stays on this computer.'}</p>
           {failed('name')}
         </section>
 
@@ -163,7 +189,9 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
           <div className="mb-3 flex items-center justify-between gap-4">
             <div>
               <h2 className="font-semibold">Models</h2>
-              <p className="text-muted">Keys are kept in your system's credential store. Messages go straight from this computer to the provider you pick.</p>
+              <p className="text-muted">{hosted
+                ? 'Your chats and keys are on your private Vercel machine, where keys are kept encrypted. Messages go from there to the provider you pick.'
+                : "Keys are kept in your system's credential store. Messages go straight from this computer to the provider you pick."}</p>
             </div>
             <button className="btn btn-primary" onClick={onConnect}>Connect models</button>
           </div>
@@ -210,9 +238,11 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
         </section>
 
         <fieldset>
-          <legend className="font-semibold">Commands on this computer</legend>
-          <p className="mb-3 text-muted">Lets agents run commands and work with files in their workspace folder. A command can reach the whole computer, not only that folder.</p>
-          {EXECUTION.map(([value, label, detail]) => (
+          <legend className="font-semibold">{hosted ? "Commands on Index's machine" : 'Commands on this computer'}</legend>
+          <p className="mb-3 text-muted">Lets agents run commands and work with files in their workspace folder. {hosted
+            ? 'If you turn on commands or local apps, a harmful one can read your chats, pretend to be Index, and see what you type, including new API keys. Turning them off again may not undo that.'
+            : 'A command can reach the whole computer, not only that folder.'}</p>
+          {EXECUTION.filter(([value]) => !hosted || value !== 'always').map(([value, label, detail]) => (
             <label key={value} className="flex cursor-pointer items-start gap-3 py-1.5">
               <input type="radio" name="execution" className="mt-0.5 size-4 flex-none accent-current" checked={execution === value}
                 onChange={() => (value === 'always' ? setConfirming(true) : save('execution', { execution: value }))} />
@@ -226,7 +256,7 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
           <div className="flex items-center justify-between gap-6">
             <div>
               <h2 className="font-semibold">Auto review</h2>
-              <p className="text-muted">The agent's model checks each app action and asks you only when it seems needed. It can make mistakes. It never approves commands on this computer.</p>
+              <p className="text-muted">The agent's model checks each app action and asks you only when it seems needed. It can make mistakes. It never approves commands{!hosted && ' on this computer'}.</p>
             </div>
             <button className="btn" role="switch" aria-checked={!!settings.auto_review} aria-label="Auto review" onClick={() => save('review', { auto_review: !settings.auto_review })}>{settings.auto_review ? 'On' : 'Off'}</button>
           </div>
@@ -275,7 +305,9 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
         <section className="flex items-center justify-between gap-6">
           <div>
             <h2 className="font-semibold">Delete all conversations</h2>
-            <p className="text-muted">Permanently erases every conversation from this computer. Agents and providers stay.</p>
+            <p className="text-muted">{hosted
+              ? 'Permanently erases every conversation from Index. Up to 7 backups and 3 machine snapshots can still hold old chats. Agents and providers stay.'
+              : 'Permanently erases every conversation from this computer. Agents and providers stay.'}</p>
           </div>
           <ConfirmButton label="Delete all conversations" confirm="Delete everything?" className="btn" onConfirm={onDeleteAll}>Delete all</ConfirmButton>
         </section>
