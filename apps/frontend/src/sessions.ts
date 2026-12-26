@@ -41,6 +41,8 @@ export function useSession(id: string | null): Session | null {
 
 let held = false
 const hidden = () => typeof document !== 'undefined' && document.hidden && !held
+/** Whether its request can be dropped. A sent message can't until the server has it; a watch that is never answered can. */
+const droppable = (turn?: Following) => !!turn && (turn.open || !turn.sent)
 const running = (id: string) => ['thinking', 'speaking'].includes(sessions.get(id)?.phase ?? '')
 
 /** Fetches the saved messages, showing the ones already here meanwhile. A running turn is left alone. `lost`: its stream just ended early. */
@@ -93,7 +95,7 @@ export function leave(id: string) {
   if (current === id) current = null
   const turn = turns.get(id)
   if (!turn) return
-  if (turn.open) forget(id)
+  if (droppable(turn)) forget(id)
   else turn.left = turn.away = true // the answer may still be a refusal
 }
 
@@ -107,7 +109,7 @@ function pause(id: string) {
 /** Keeps the open chat streaming while this tab is hidden behind the sign-in tab it has just opened, which needs the address from there. */
 export function hold(on: boolean) {
   held = on
-  if (current && hidden() && turns.get(current)?.open) pause(current)
+  if (current && hidden() && droppable(turns.get(current))) pause(current)
 }
 
 async function resume(id: string) {
@@ -121,7 +123,7 @@ if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (!current) return
     if (hidden()) {
-      if (turns.get(current)?.open) pause(current)
+      if (droppable(turns.get(current))) pause(current)
     } else if (missed) {
       missed = false
       void resume(current)

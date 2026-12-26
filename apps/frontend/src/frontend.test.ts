@@ -511,6 +511,49 @@ test('a hidden tab drops its stream, and picks the reply up when shown', async (
   vi.unstubAllGlobals()
 })
 
+test('a watch that is never answered is dropped by leaving the chat or hiding the tab, a message being sent is not', async () => {
+  let change!: () => void
+  const page = { hidden: false, querySelector: () => null, addEventListener: (_: string, f: () => void) => { change = f } }
+  vi.stubGlobal('document', page)
+  vi.resetModules()
+  const s = await import('./sessions')
+  const { api, chat, watchTurn } = await import('./api')
+  const show = (hidden: boolean) => { page.hidden = hidden; change() }
+  vi.spyOn(api, 'get').mockImplementation(async () => [saved('u1', 'user', 'Go')] as never)
+  const signals: AbortSignal[] = []
+  const hang = async (_id: string, signal: AbortSignal) => { // like fetch, it only ends when it is aborted
+    signals.push(signal)
+    return new Promise<never>((_, no) => signal.addEventListener('abort', () => no(new DOMException('', 'AbortError'))))
+  }
+  const answer = async (_id: string, signal: AbortSignal) => play([[{ type: 'snapshot', messages: [saved('u1', 'user', 'Go'), saved('r1', 'assistant', 'Hello')] }], [done()]], signal)
+  const answered = () => vi.waitFor(() => expect(s.useSession('hangs')).toMatchObject({ phase: 'idle', error: null, messages: [{ content: 'Go' }, { content: 'Hello' }] }))
+
+  vi.mocked(watchTurn).mockImplementationOnce(hang).mockImplementationOnce(answer)
+  void s.load('hangs')
+  await vi.waitFor(() => expect(signals).toHaveLength(1))
+  show(true)
+  expect(signals[0].aborted).toBe(true)
+  show(false)
+  await answered()
+
+  s.leave('hangs')
+  vi.mocked(watchTurn).mockImplementationOnce(hang).mockImplementationOnce(answer)
+  void s.load('hangs')
+  await vi.waitFor(() => expect(signals).toHaveLength(2))
+  s.leave('hangs')
+  expect(signals[1].aborted).toBe(true)
+  void s.load('hangs')
+  await answered()
+
+  vi.mocked(chat).mockImplementationOnce((id, _body, signal) => hang(id, signal))
+  void s.send('hangs', MODEL, { content: 'More' })
+  await vi.waitFor(() => expect(signals).toHaveLength(3))
+  show(true)
+  s.leave('hangs')
+  expect(signals[2].aborted).toBe(false)
+  vi.unstubAllGlobals()
+})
+
 test('hosted: no token, a wait while it wakes up, and only the user wakes it', async () => {
   vi.useFakeTimers()
   const act: Record<string, () => void> = {}
