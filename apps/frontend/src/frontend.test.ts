@@ -294,6 +294,63 @@ test('a message whose answer got lost is not sent twice', async () => {
   vi.useRealTimers()
 })
 
+test('messages written quickly are handed over one after another, in order', async () => {
+  startEmpty('quick')
+  const { post } = server(() => session('quick').messages)
+  const answers: (() => void)[] = []
+  post.mockReset().mockImplementation(() => new Promise((resolve) => { answers.push(() => resolve(null)) }))
+  const got = () => post.mock.calls.map(([, body]) => (body as { content: string }).content)
+  let end = () => {}
+  const held = new Promise<void>((resolve) => { end = resolve })
+  vi.mocked(chat).mockImplementationOnce(async (_id, _body, signal) => (async function* () {
+    yield* play([[start('r1', null, 'u1'), delta('One')]], signal)
+    await held
+    yield* play([[done()]], signal)
+  })())
+  const first = send('quick', MODEL, { content: 'Go' })
+  const rest = ['A', 'B', 'C'].map((content) => send('quick', MODEL, { content }))
+  for (const [i, all] of ['A', 'AB', 'ABC'].entries()) {
+    await vi.waitFor(() => expect(got().join('')).toBe(all))
+    await new Promise((resolve) => setTimeout(resolve))
+    expect(got().join('')).toBe(all) // the next one waits for the answer
+    answers[i]()
+  }
+  expect(await Promise.all(rest)).toEqual([true, true, true])
+  end()
+  await first
+  expect(shown('quick')).toBe('Go One A B C |')
+})
+
+test('a message that fails or is never answered lets the next one go', async () => {
+  vi.useFakeTimers()
+  startEmpty('stuck')
+  const { post } = server(() => session('stuck').messages)
+  const got: string[] = []
+  post.mockReset().mockImplementation(async (_path, body) => {
+    const { content } = body as { content: string }
+    got.push(content)
+    if (content === 'Refused') throw Object.assign(new Error('Too long'), { status: 422 })
+    if (content === 'Silent') await new Promise(() => {})
+    return null as never
+  })
+  let end = () => {}
+  const held = new Promise<void>((resolve) => { end = resolve })
+  vi.mocked(chat).mockImplementationOnce(async (_id, _body, signal) => (async function* () {
+    yield* play([[start('r1', null, 'u1'), delta('One')]], signal)
+    await held
+    yield* play([[done()]], signal)
+  })())
+  const first = send('stuck', MODEL, { content: 'Go' })
+  const rest = ['Refused', 'Silent', 'Fine'].map((content) => send('stuck', MODEL, { content }).catch((e: Error) => e.message))
+  await vi.advanceTimersByTimeAsync(60000)
+  expect(got).toEqual(['Refused', 'Silent', 'Silent', 'Silent', 'Fine'])
+  expect(await Promise.all(rest)).toEqual(['Too long', expect.stringContaining('Index'), true])
+  expect(session('stuck')).toMatchObject({ refused: 'Silent', doubt: 'unclear', pending: [{ content: 'Fine' }] })
+  end()
+  await first
+  vi.useRealTimers()
+})
+
 test('an unread message is not taken for lost while the turn may still run', async () => {
   for (const activity of ['working', null] as const) {
     const id = `flicker-${activity}`

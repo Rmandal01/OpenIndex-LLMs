@@ -1,11 +1,12 @@
 import { useState, type ReactNode } from 'react'
 import { BODY_NAMES, FEELING_NAMES, HEAD_NAMES } from 'visi-react'
 import { api, type Agent, type AgentDraft, type App, type Provider } from './api'
+import { isGoogle } from './AppsTab'
 import { Figure, INDEX } from './Figure'
 import { ModelPicker, type ModelLists } from './ModelPicker'
 import { ConfirmButton } from './ui'
 
-const BLANK: AgentDraft = { name: '', instructions: '', head: 'capsule', body: 'slight', hue: 0, mood: 'neutral', pinned: false, group_name: '', apps: [], provider_id: null, model: '', label: '' }
+const BLANK: AgentDraft = { name: '', instructions: '', head: 'capsule', body: 'slight', hue: 0, mood: 'neutral', pinned: false, group_name: '', apps: [], apps_off: [], provider_id: null, model: '', label: '' }
 const HUES = [0, 45, 90, 135, 180, 225, 270, 315]
 const pick = <T,>(from: readonly T[]) => from[Math.floor(Math.random() * from.length)]
 
@@ -38,6 +39,39 @@ function Choice<T extends string | number>({ label, options, value, onChange, re
         ))}
       </div>
     </fieldset>
+  )
+}
+
+type Use = 'On' | 'When needed' | 'Off'
+
+/** Which apps the agent may use. "When needed" exists only for Google's apps, and only while agents work on their own. */
+export function AppChoices({ apps, on, off, actAlone, onChange }: {
+  apps: App[]; on: string[]; off: string[]; actAlone: boolean; onChange: (patch: Pick<AgentDraft, 'apps' | 'apps_off'>) => void
+}) {
+  const set = (id: string, use: Use) => {
+    const without = (ids: string[]) => ids.filter((x) => x !== id)
+    onChange({ apps: use === 'On' ? [...without(on), id] : without(on), apps_off: use === 'Off' ? [...without(off), id] : without(off) })
+  }
+  return (
+    <div className="divide-y divide-line rounded-2xl border border-line">
+      {apps.map((a) => {
+        const three = actAlone && isGoogle(a)
+        const use: Use = on.includes(a.id) ? 'On' : three && !off.includes(a.id) ? 'When needed' : 'Off'
+        return (
+          <div key={a.id} role="radiogroup" aria-label={a.name} className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 py-2 pl-4 pr-2 max-sm:pl-3 max-sm:pr-1">
+            <span className="min-w-0 [overflow-wrap:anywhere]">{a.name}</span>
+            <span className="ml-auto flex flex-none">
+              {(three ? ['On', 'When needed', 'Off'] as const : ['On', 'Off'] as const).map((u) => (
+                <label key={u} className={`relative cursor-pointer rounded-full px-3 py-1 text-muted hover:text-fg ${u === 'Off' ? 'has-checked:bg-line has-checked:text-fg has-checked:inset-ring has-checked:inset-ring-edge' : 'has-checked:bg-fg has-checked:text-bg'} has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-muted`}>
+                  <input type="radio" name={`app-${a.id}`} className="sr-only" checked={use === u} onChange={() => set(a.id, u)} />
+                  {u}
+                </label>
+              ))}
+            </span>
+          </div>
+        )
+      })}
+    </div>
   )
 }
 
@@ -122,14 +156,8 @@ export function AgentsPage({ agents, apps, providers, models, id, guest, actAlon
                 ? <p className="text-muted">No apps connected. <button type="button" className="underline hover:text-fg" onClick={onConnectApps}>Connect an app</button> to let agents read and act in other tools.</p>
                 : (
                   <div className="flex flex-col gap-2">
-                    {apps.map((a) => (
-                      <label key={a.id} className="flex items-center gap-2">
-                        <input type="checkbox" className="size-4 accent-current" checked={draft.apps.includes(a.id)}
-                          onChange={(e) => change({ apps: e.target.checked ? [...draft.apps, a.id] : draft.apps.filter((x) => x !== a.id) })} />
-                        {a.name}
-                        {a.state === 'connected' && <span className="text-xs text-muted">{a.tools.length} {a.tools.length === 1 ? 'tool' : 'tools'}</span>}
-                      </label>
-                    ))}
+                    <AppChoices apps={apps} on={draft.apps} off={draft.apps_off} actAlone={actAlone} onChange={change} />
+                    {actAlone && apps.some(isGoogle) && <p className="text-xs text-muted">"On" lets it use the app in every chat and routine. "When needed" lets it open the app by itself when a task needs it. Gmail and Google Calendar are stricter: it opens them by itself only for a task you started, and only if the chat hasn't read a web page, a file, mail or anything else from an app before. Otherwise it asks you, as it does for apps that are off. An agent that has saved memories may ask more often.</p>}
                     <p className="text-xs text-muted">It asks before each tool call unless you chose "Always allow" for that tool or Auto review lets it through. {actAlone ? 'In Google apps it also does some things on its own, as Settings explains.' : 'Changes in Google apps always ask.'}</p>
                   </div>
                 )}

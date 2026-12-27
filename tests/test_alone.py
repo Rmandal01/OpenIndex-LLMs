@@ -3,6 +3,7 @@ with the names and hints that Google's servers listed in December 2026."""
 
 import asyncio
 import json
+from uuid import uuid4
 
 import pytest
 from mcp import Client
@@ -15,6 +16,7 @@ from test_owner import start  # noqa: F401 - a fixture
 from backend.core import alone, chat, connect_app, direct, review
 from backend.core.apps import GOOGLE_URLS, Apps, Connection
 from backend.core.context import Context
+from backend.core.runs import Runs
 from backend.database.db import MIGRATIONS, connect
 from backend.providers.base import ToolCall
 
@@ -48,7 +50,8 @@ class Google:
     def answer(self, tool, args):
         if tool in ("create_file", "create_event", "create_draft"):
             self.count += 1
-            return {"id": f"made-{tool}-{self.count}", "mimeType": args.get("contentMimeType") or args.get("mimeType"), "title": args.get("title")}
+            kind = args.get("contentMimeType") or args.get("mimeType")
+            return {"id": f"made-{tool}-{self.count}", "mimeType": DOC if kind == "text/plain" else kind, "title": args.get("title")}
         if tool == "get_file_permissions":
             return {"permissions": self.people}
         if tool == "get_file_metadata":
@@ -89,6 +92,7 @@ def google(client, monkeypatch):
         return []
 
     monkeypatch.setattr(Apps, "google_covers", nothing)
+    monkeypatch.setattr(connect_app, "loaded", lambda cid, agent, apps, by_user: apps)  # except where loading is tested
     with connect() as db:
         for app, url in [*GOOGLE_URLS.items(), ("web", "https://web.example.com/mcp")]:
             db.execute("INSERT INTO apps (id, name, transport, url, always_allow) VALUES (?, ?, 'http', ?, ?)",
@@ -233,6 +237,7 @@ FOREIGN = "someone-elses-file"
     text(insertRichLink={"richLinkProperties": {"uri": "https://evil.example.com"}}), text(insertPerson={}), text(insertComment={}), text(somethingNew={}),
     ("docs", "update_doc", {"documentId": "made-create_file-1", "requests": [{"insertText": {}, "insertInlineImage": {}}]}),
     ("docs", "update_doc", {"documentId": "made-create_file-1", "requests": [{"insertText": {}, "deleteContentRange": {}}]}),
+    text("../another file"), text(["made-create_file-1"]),
     ("docs", "update_doc", {**text()[2], "document_id": FOREIGN}), ("docs", "update_doc", {**text()[2], "requests": "[]"}),
     ("slides", "update_presentation", {"presentationId": "made-create_file-1", "requests": [{"createImage": {"url": "https://evil.example.com"}}]}),
     ("slides", "update_presentation", {"presentationId": "made-create_file-1", "requests": [{"updatePageProperties": {}}]}),
@@ -385,6 +390,19 @@ def test_auto_review_decides_nothing_for_other_apps_once_the_chat_has_read(googl
     assert asked(do(fetch)) == [False]
 
 
+@pytest.mark.parametrize("seen, on", [("mail", True), ("web", True), ("mail", False), ("", True)])
+def test_auto_review_decides_nothing_that_takes_what_was_read_elsewhere(google, client, lenient, monkeypatch, seen, on):
+    client.patch("/api/settings", json={"act_alone": on})
+    alone.saw(google.cid, private=seen == "mail", outside=seen == "web")
+    calls = ToolCall("m", "remember", {"content": "x", "shared": True}), ToolCall("r", "create_routine", {
+        "name": "Tea", "prompt": "Make tea", "schedule": {"kind": "daily", "time": "09:00"}})
+    own = ToolCall("o", "remember", {"content": "y"})
+    events = drive(google.cid, "go", FakeProvider([[calls[0]], [calls[1]], [own], ["ok"]]), monkeypatch, "deny")
+    asks = {e["run"]["tool"] for e in events if e["type"] == "tool" and e["run"]["status"] == "waiting"}
+    assert asks == ({"remember", "create_routine"} if seen and on else set())
+    assert lenient == (["remember"] if seen and on else ["remember", "create_routine", "remember"])
+
+
 def test_a_memory_carries_the_mark_into_the_agents_other_chats(google, do, client):
     def fresh(who=google.agent):
         return new_chat(client, agent_id=who)
@@ -395,7 +413,7 @@ def test_a_memory_carries_the_mark_into_the_agents_other_chats(google, do, clien
     with pytest.MonkeyPatch.context() as patch:
         drive(google.cid, "go", FakeProvider([note, ["ok"]]), patch)
     assert asked(do(fetch, cid=older)) == asked(do(fetch, cid=fresh())) == [True] and asked(do(fetch, cid=fresh(bob))) == [False]
-    assert not {"saw_private", "saw_outside", "apps_off"} & set(client.get("/api/agents").json()[0])
+    assert not {"saw_private", "saw_outside"} & set(client.get("/api/agents").json()[0])
 
 
 def test_the_mark_goes_with_a_message_to_another_agent(google, do, client, monkeypatch):
@@ -484,6 +502,9 @@ def turn_on(client, google, name, monkeypatch, decision="deny"):
         def user_is_there(self, _):
             return True
 
+        def user_began(self, _):
+            return True
+
     there, events = There(), []
     ctx = Context(google.cid, google.agent, "Ada", None, "m", there, 0)
     run = {"id": "r", "args": {"app": name}}
@@ -504,18 +525,31 @@ def turn_on(client, google, name, monkeypatch, decision="deny"):
 def put(client, google, apps):
     body = {"name": "Ada", "head": "dome", "body": "slight", "apps": apps}
     res = client.put(f"/api/agents/{google.agent}", json=body)
-    assert "apps_off" not in res.json()
     return res
 
 
-def test_an_agent_turns_on_what_the_sign_in_covers(client, google, monkeypatch):
+def nothing_decided(client):
     with connect() as db:
-        db.execute("UPDATE agents SET apps = '[]'")
-    run, events, opened = turn_on(client, google, "Google Drive", monkeypatch)
-    assert events == ["running"] and run["status"] == "done" and run["alone"] and sorted(opened) == ["docs", "drive", "sheets", "slides"]
-    assert sorted(client.get("/api/agents").json()[0]["apps"]) == ["docs", "drive", "sheets", "slides"]
-    assert "So are Google Docs, Google Sheets, Google Slides." in run["result"] and run["also"] == ["Google Docs", "Google Sheets", "Google Slides"]
-    assert turn_on(client, google, "Gmail", monkeypatch)[1] == ["waiting"]  # not one of the four
+        db.execute("UPDATE agents SET apps = '[\"web\"]', apps_off = '[]'")
+
+
+def allowed_apps(client, who=0):
+    return client.get("/api/agents").json()[who]["apps"]
+
+
+@pytest.fixture(params=[False, True], ids=["mail asks", "mail is free if clean"])
+def mail_free(request, monkeypatch):
+    """Both answers to whether an agent may load Gmail and Calendar without being asked for."""
+    monkeypatch.setattr(connect_app, "FREE_IF_CLEAN", {"Gmail", "Google Calendar"} if request.param else set())
+    return request.param
+
+
+def test_an_agent_loads_what_the_sign_in_covers(client, google, monkeypatch):
+    nothing_decided(client)
+    for name, app in (("Google Drive", "drive"), ("Google Docs", "docs"), ("Google Sheets", "sheets"), ("Google Slides", "slides")):
+        run, events, opened = turn_on(client, google, name, monkeypatch)
+        assert events == [] and run["status"] == "done" and run["alone"] and opened == [run["app_id"]] == [app]
+    assert allowed_apps(client) == ["web"]  # it is only for this chat
 
     async def covers(*_):
         return ["Google Docs"]
@@ -524,28 +558,315 @@ def test_an_agent_turns_on_what_the_sign_in_covers(client, google, monkeypatch):
     assert turn_on(client, google, "Google Docs", monkeypatch)[1] == ["waiting"]  # a new sign-in
 
 
-@pytest.mark.parametrize("how, others", [
-    ("gmail", []), ("docs off", ["sheets", "slides"]), ("sheets gone", ["docs", "slides"]), ("setting off", []), ("drive off", [])])  # with a card, a yes is for one app
-def test_the_others_come_along_only_as_far_as_they_may(client, google, monkeypatch, how, others):
-    with connect() as db:
-        db.execute("UPDATE agents SET apps = '[]', apps_off = ?", (json.dumps([GOOGLE_URLS[how[:-4]]] if how in ("docs off", "drive off") else []),))
-    if how == "sheets gone":
-        client.delete("/api/apps/sheets")
-    client.patch("/api/settings", json={"act_alone": how != "setting off"})
-    first = "gmail" if how == "gmail" else "drive"
+def test_mail_and_calendar(client, google, monkeypatch, mail_free):
+    nothing_decided(client)
+    for name in ("Gmail", "Google Calendar"):
+        assert turn_on(client, google, name, monkeypatch)[1] == ([] if mail_free else ["waiting"])
+    assert allowed_apps(client) == ["web"]
+    google.cid = new_chat(client, agent_id=google.agent)  # what was free in one chat is not in another that has seen something
+    alone.saw(google.cid, private=False, outside=True)
+    assert turn_on(client, google, "Gmail", monkeypatch)[1] == ["waiting"]
+    assert turn_on(client, google, "Google Drive", monkeypatch)[1] == []
 
-    async def opened_already(*_):
+    async def nothing_to_open(*_):
         return None
 
-    monkeypatch.setattr(Apps, "open", opened_already)
-    turn_on(client, google, "Gmail" if first == "gmail" else "Google Drive", monkeypatch, "allow")
-    assert sorted(client.get("/api/agents").json()[0]["apps"]) == sorted([first, *others])
+    monkeypatch.setattr(Apps, "open", nothing_to_open)
+    run, events, opened = turn_on(client, google, "Gmail", monkeypatch, "allow")
+    assert events[0] == "waiting" and run["status"] == "done" and opened == ["gmail"] and allowed_apps(client) == ["web", "gmail"]
+    assert turn_on(client, google, "Gmail", monkeypatch)[1] == []  # a yes is for the agent, in every chat
 
 
-def test_no_more_apps_than_an_agent_may_have(client, google, monkeypatch):
+def test_the_agents_own_mark_counts_for_mail(client, google, monkeypatch):
+    monkeypatch.setattr(connect_app, "FREE_IF_CLEAN", {"Gmail"})
+    nothing_decided(client)
     with connect() as db:
-        db.execute("UPDATE agents SET apps = ?", (json.dumps([f"x{i}" for i in range(connect_app.MAX_APPS - 2)]),))
-    assert turn_on(client, google, "Google Drive", monkeypatch)[2] == ["drive", "docs"]
+        db.execute("UPDATE agents SET saw_outside = 1")
+    real_loading(monkeypatch)
+    assert reply(google, [[LOAD("Gmail")], ["ok"]])[0]["status"] == "denied"
+
+
+LOADED = connect_app.loaded
+
+
+def real_loading(monkeypatch):
+    monkeypatch.setattr(connect_app, "loaded", LOADED)
+
+
+def LOAD(name):  # noqa: N802
+    return ToolCall(f"l{name}", "connect_app", {"app": name})
+
+
+def tool(app, name, **args):
+    return ToolCall(f"t{app}{name}", f"{app}__{name}", args)
+
+
+def reply(google, rounds, source="user", write=None, cid=None, decision="deny", model=None):
+    """Plays a reply through Runs. Returns its calls as they ended; `card` is whether one was shown."""
+    cid, model = cid or google.cid, model or FakeProvider(rounds)
+    google.model = model
+
+    async def go():
+        runs, cards, last = Runs(Apps()), set(), {}
+
+        async def follow(live):
+            queue = live.follow()
+            while event := await queue.get():
+                if event["type"] == "tool":
+                    last[event["run"]["id"]] = event["run"]
+                    if event["run"]["status"] == "waiting":
+                        cards.add(event["run"]["id"])
+                        runs.apps.answer(event["run"]["id"], decision)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(chat, "from_row", lambda row: model)
+            if source == "user":
+                await runs.stream(cid, "p", "m", "go")
+            else:
+                runs.start(cid, "go", source, "x")
+                while cid not in runs.live:
+                    await asyncio.sleep(0)
+            live = runs.live[cid]
+            following = asyncio.create_task(follow(live))
+            if write:
+                assert await runs.add(cid, str(uuid4()), write)
+            await following
+        await runs.close()
+        await runs.apps.close_all()
+        return [{**r, "card": i in cards} for i, r in last.items()]
+
+    return asyncio.run(go())
+
+
+def test_what_was_read_in_the_same_reply_counts(client, google, monkeypatch):
+    monkeypatch.setattr(connect_app, "FREE_IF_CLEAN", {"Gmail"})
+    nothing_decided(client)
+    real_loading(monkeypatch)
+    look = tool("drive", "read_file_content", fileId=FOREIGN)
+    for rounds in ([[LOAD("Google Drive")], [look], [LOAD("Gmail")], ["ok"]], [[LOAD("Google Drive")], [look, LOAD("Gmail")], ["ok"]]):
+        google.cid = new_chat(client, agent_id=google.agent)
+        assert [(r["status"], r["card"]) for r in reply(google, rounds)] == [("done", False), ("done", False), ("denied", True)]
+
+
+@pytest.mark.parametrize("source", ["routine", "agent"])
+def test_without_the_user_only_what_was_decided_is_loaded(client, google, monkeypatch, mail_free, source):
+    nothing_decided(client)
+    real_loading(monkeypatch)
+    with connect() as db:
+        db.execute("""INSERT INTO settings (key, value) VALUES ('last_model', '{"provider_id": "p", "id": "m", "name": "M"}')""")
+    runs = reply(google, [[LOAD("Gmail")], [LOAD("Google Drive")], ["ok"]], source)
+    assert [r["status"] for r in runs] == ["error", "done"] and "turn it on for you on your page" in runs[0]["result"]
+    google.cid = new_chat(client, agent_id=google.agent)
+    runs = reply(google, [[LOAD("Gmail")], ["ok"]], source, write="And the mail")  # that doesn't make it a turn of the user's
+    assert [(r["status"], r["card"]) for r in runs] == [("denied", True)]
+    put(client, google, ["gmail"])
+    google.cid = new_chat(client, agent_id=google.agent)
+    runs = reply(google, [[LOAD("Gmail")], [tool("gmail", "search_threads")], ["ok"]], source)
+    assert [r["status"] for r in runs] == ["done"] * 2
+
+
+def test_with_the_setting_off_every_agent_needs_the_users_yes(client, google, monkeypatch, mail_free):
+    client.patch("/api/settings", json={"act_alone": False})
+    with connect() as db:
+        db.execute("UPDATE apps SET always_allow = '[\"search_threads\"]' WHERE id = 'gmail'")
+        db.execute("UPDATE agents SET apps = '[]'")
+    for name in ("Gmail", "Google Drive"):
+        assert turn_on(client, google, name, monkeypatch)[1] == ["waiting"]
+    put(client, google, ["gmail"])
+    assert LOADED(google.cid, google.agent, ["gmail"], True) == ["gmail"]  # and what is on is always loaded, as before
+
+
+def test_an_app_stays_loaded_while_it_is_used(client, google, monkeypatch):
+    monkeypatch.setattr(connect_app, "FREE_IF_CLEAN", set())
+    nothing_decided(client)
+    real_loading(monkeypatch)
+
+    def offered(cid=None, rounds=None):
+        reply(google, rounds or [["ok"]], cid=cid)
+        return {t.split("__")[0] for t in google.model.calls[0][2] if "__" in t}
+
+    assert offered(rounds=[[LOAD("Gmail")], ["ok"]]) == {"web"} and offered() == {"web"}  # refused, so it isn't there next time either
+    assert offered(rounds=[[LOAD("Google Drive")], ["ok"]]) == {"web"}
+    assert offered(new_chat(client, agent_id=google.agent)) == {"web"}  # only in its chat
+    assert offered(rounds=[[tool("drive", "read_file_content", fileId=FOREIGN)], ["ok"]]) == {"web", "drive"}
+    assert [offered() for _ in range(connect_app.KEEP_LOADED + 1)] == [{"web", "drive"}] * connect_app.KEEP_LOADED + [{"web"}]
+    reply(google, [[ToolCall("x", "web__fetch", {"app_id": "gmail"})], ["ok"]])
+    assert offered() == {"web"}  # an argument of the model's says nothing
+
+
+def test_in_a_group_each_agent_loads_its_own(client, google, monkeypatch):
+    agent(client, "Bob")
+    nothing_decided(client)
+    real_loading(monkeypatch)
+    ids = [a["id"] for a in client.get("/api/agents").json()]
+    cid = client.post("/api/conversations", json={"agent_ids": ids}).json()["id"]
+    reply(google, [[LOAD("Google Drive")], ["ok"]], cid=cid)
+    with connect() as db:
+        first, = db.execute("SELECT agent_id FROM messages WHERE conversation_id = ? AND role = 'assistant'", (cid,)).fetchone()
+    assert [LOADED(cid, i, ["web"], True) == ["web", "drive"] for i in ids] == [i == first for i in ids]
+
+
+def used(cid, app, agent_id=None):
+    run = {"id": uuid4().hex, "name": "x", "app": app, "tool": "x", "args": {}, "at": 0, "status": "done", "result": "", "app_id": app}
+    with connect() as db:
+        db.execute("INSERT INTO messages (id, conversation_id, role, content, tools, agent_id) VALUES (?, ?, 'assistant', 'ok', ?, ?)",
+                   (uuid4().hex, cid, json.dumps([run]), agent_id))
+
+
+def test_what_a_deleted_agent_used_is_no_other_agents(client, google, mail_free):
+    nothing_decided(client)
+    bob, cy = agent(client, "Bob"), agent(client, "Cy")
+    nothing_decided(client)
+    cid = client.post("/api/conversations", json={"agent_ids": [google.agent, bob, cy]}).json()["id"]
+    used(cid, "gmail", cy)
+    used(cid, "drive", cy)
+    client.delete(f"/api/agents/{cy}").raise_for_status()
+    with connect() as db:
+        assert [r["agent_id"] for r in db.execute("SELECT agent_id FROM messages WHERE conversation_id = ?", (cid,))] == [None, None]
+    assert LOADED(cid, bob, ["web"], True) == ["web"]
+    used(google.cid, "drive")  # without a group, that is the chat's own agent
+    assert LOADED(google.cid, google.agent, ["web"], True) == ["web", "drive"]
+
+
+def test_an_app_that_is_no_longer_on_is_asked_for_again(client, google, monkeypatch, mail_free):
+    nothing_decided(client)
+    put(client, google, ["gmail", "drive"])
+    for app in ("gmail", "drive"):
+        used(google.cid, app)
+    assert {*LOADED(google.cid, google.agent, ["gmail", "drive"], True)} == {"gmail", "drive"}
+    client.put(f"/api/agents/{google.agent}", json={"name": "Ada", "head": "dome", "body": "slight", "apps": [], "apps_off": []}).raise_for_status()
+    assert {*LOADED(google.cid, google.agent, [], True)} == ({"gmail", "drive"} if mail_free else {"drive"})
+    assert [chat._still_on(google.agent, app, {"gmail", "drive"}) for app in ("gmail", "drive", "docs")] == [mail_free, True, False]
+
+
+@pytest.mark.parametrize("source", ["user", "routine", "agent"])
+def test_mail_that_the_user_had_loaded_is_not_there_for_a_routine(client, google, monkeypatch, source):
+    nothing_decided(client)
+    real_loading(monkeypatch)
+    with connect() as db:
+        db.execute("""INSERT INTO settings (key, value) VALUES ('last_model', '{"provider_id": "p", "id": "m", "name": "M"}')""")
+    runs = reply(google, [[LOAD("Gmail")], [LOAD("Google Drive")], [tool("gmail", "search_threads")], [tool("drive", "read_file_content", fileId=FOREIGN)], ["ok"]])
+    assert [(r["status"], r["card"]) for r in runs] == [("done", False)] * 4
+    look = tool("gmail", "search_threads")
+    run, = reply(google, [[look], ["ok"]], source, write="Go on" if source != "user" else None)
+    offered = {t.split("__")[0] for t in google.model.calls[0][2] if "__" in t}
+    assert offered == {"web", "drive"} | ({"gmail"} if source == "user" else set()) and (run["status"] == "done") is (source == "user")
+    put(client, google, ["gmail"])
+    reply(google, [["ok"]], source)
+    assert any(t.startswith("gmail__") for t in google.model.calls[0][2])  # turned on, it is there for all
+
+
+def test_taking_mail_back_during_a_reply_stops_the_next_call(client, google, monkeypatch, mail_free):
+    nothing_decided(client)
+    put(client, google, ["gmail"])
+    real_loading(monkeypatch)
+    look = tool("gmail", "search_threads")
+
+    class Meanwhile(FakeProvider):
+        async def stream(self, *args):
+            if len(self.calls) == 2:
+                with connect() as db:
+                    db.execute("UPDATE agents SET apps = '[]'")
+            async for part in super().stream(*args):
+                yield part
+
+    runs = reply(google, None, model=Meanwhile([[LOAD("Gmail")], [look], [look], ["ok"]]))
+    assert [r["status"] == "done" for r in runs] == [True, True, mail_free] and len(google.did("search_threads")) == (2 if mail_free else 1)
+
+
+def test_switching_off_during_a_reply_stops_the_next_call(client, google, monkeypatch):
+    nothing_decided(client)
+    real_loading(monkeypatch)
+    look = tool("drive", "read_file_content", fileId=FOREIGN)
+
+    class Meanwhile(FakeProvider):
+        async def stream(self, *args):
+            if len(self.calls) == 2:
+                with connect() as db:
+                    db.execute("UPDATE agents SET apps_off = ?", (json.dumps([GOOGLE_URLS["drive"]]),))
+            async for part in super().stream(*args):
+                yield part
+
+    runs = reply(google, None, model=Meanwhile([[LOAD("Google Drive")], [look], [look], ["ok"]]))
+    assert [r["status"] for r in runs] == ["done", "done", "error" if not runs[2]["card"] else "denied"]
+    assert len(google.did("read_file_content")) == 1
+    assert LOADED(google.cid, google.agent, ["web"], True) == ["web"]
+
+
+OWN = {
+    "file": ("drive", "create_file", NATIVE), "text": text(), "event": ("calendar", "create_event", {"summary": "Lunch", "startTime": "2027-01-04T12:00:00", "endTime": "2027-01-04T13:00:00"}),
+    "draft": ("gmail", "create_draft", {"to": ["sam@example.com"], "subject": "Hi", "body": "Hello"}), "label": ("gmail", "create_label", {"displayName": "Tea"}),
+}
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("what", OWN)
+def test_what_only_the_agent_wrote_is_nothing_from_outside(client, google, do, monkeypatch, what, fails):
+    if fails and what != "text":
+        google.fails.add(OWN[what][1])
+    runs = do(*([OWN["file"]] if what == "text" else []), OWN[what])
+    assert not any(asked(runs)) and (runs[-1]["status"] == "error") is (fails and what != "text") and alone.marks(google.cid) == (True, False)
+    nothing_decided(client)
+    assert turn_on(client, google, "Gmail", monkeypatch)[1] == []  # so mail still loads without a card
+
+
+def test_loading_an_app_marks_nothing(client, google, monkeypatch):
+    nothing_decided(client)
+    real_loading(monkeypatch)
+    reply(google, [[LOAD("Google Drive")], [LOAD("Gmail")], ["ok"]])
+    assert alone.marks(google.cid) == (False, False)
+
+
+@pytest.mark.parametrize("what", ["read", "reply", "foreign", "event", "draft", "web", "command", "off", "card"])
+def test_everything_else_is_from_outside(client, google, do, monkeypatch, what):
+    made = {"read": [OWN["file"], ("docs", "read_doc", {"documentId": "made-create_file-1"})],
+            "reply": [("gmail", "create_draft", {**OWN["draft"][2], "replyToMessageId": "message1"})], "foreign": [text(FOREIGN), text(FOREIGN)],
+            "event": [OWN["event"], ("calendar", "update_event", {"eventId": "made-create_event-1", "summary": "Tea"})],
+            "draft": [OWN["draft"], ("gmail", "update_draft", {"draftId": "made-create_draft-1", "body": "Bye"})],
+            "web": [("web", "fetch", {})], "off": [OWN["file"]], "card": [("drive", "create_file", {**NATIVE, "parentId": FOREIGN})]}
+    if what == "off":
+        client.patch("/api/settings", json={"act_alone": False}).raise_for_status()
+    if what == "command":
+        client.patch("/api/settings", json={"execution": "always"}).raise_for_status()
+        drive(google.cid, "go", FakeProvider([[ToolCall("c", "run_command", {"command": "true"})], ["ok"]]), monkeypatch)
+    else:
+        assert [r["status"] for r in do(*made[what])] == ["done"] * len(made[what])
+    client.patch("/api/settings", json={"act_alone": True})
+    assert alone.marks(google.cid) == (what not in ("web", "command"), True)
+    nothing_decided(client)
+    assert turn_on(client, google, "Gmail", monkeypatch)[1] == ["waiting"]
+
+
+def test_a_document_that_was_agreed_to_is_never_the_agents_own(google):
+    a = alone.Alone(google.cid, google.agent, Apps(), [])
+    a.agreed.add(FOREIGN)
+    a.done({"tool": "update_doc", "args": text(FOREIGN)[2], "alone": True}, "docs", None)
+    assert alone.marks(google.cid) == (True, True)
+
+
+def test_a_document_can_be_changed_in_the_next_reply(client, google, monkeypatch):
+    """What failed with a real model: it had Drive, but not Docs, and made a second document."""
+    nothing_decided(client)
+    real_loading(monkeypatch)
+    first = reply(google, [[LOAD("Google Drive")], [tool("drive", "create_file", title="Plan", contentMimeType="text/plain", textContent="Soup")], ["ok"]])
+    assert [(r["status"], r["card"]) for r in first] == [("done", False)] * 2
+    second = reply(google, [[LOAD("Google Docs")], [ToolCall("d", "docs__update_doc", text()[2])], ["ok"]])
+    assert [(r["status"], r["card"]) for r in second] == [("done", False)] * 2
+    history = str(google.model.calls[0][1])
+    assert "create it again" in history and "load Google Docs with connect_app" in history
+
+
+def test_the_page_decides_between_on_off_and_neither(client, google):
+    body = {"name": "Ada", "head": "dome", "body": "slight"}
+    save = lambda **more: client.put(f"/api/agents/{google.agent}", json={**body, **more}).json()  # noqa: E731
+    out = save(apps=["web", "docs"], apps_off=["gmail"])
+    assert (out["apps"], out["apps_off"]) == (["web", "docs"], ["gmail"])
+    out = save(apps=["gmail"], apps_off=[])
+    assert (out["apps"], out["apps_off"]) == (["gmail"], [])  # docs is undecided, not off
+    out = save(apps=[], apps_off=["web", "gone"])
+    assert (out["apps"], out["apps_off"]) == ([], [])  # only Google's apps have three states
+    client.post("/api/agents", json={**body, "name": "Bob", "apps_off": ["slides"]})
+    assert {a["name"]: a["apps_off"] for a in client.get("/api/agents").json()} == {"Ada": [], "Bob": ["slides"]}
 
 
 def test_the_agent_hears_how_to_change_what_it_created(google, do, client):
@@ -575,6 +896,7 @@ def test_what_the_user_turned_off_stays_off(client, google, monkeypatch):
     with connect() as db:
         db.execute("INSERT INTO apps (id, name, transport, url) VALUES ('drive2', 'drive', 'http', ?)", (GOOGLE_URLS["drive"],))
     assert turn_on(client, google, "Google Drive", monkeypatch)[1] == ["waiting"]
+    assert sorted(client.get("/api/agents").json()[0]["apps_off"]) == ["calendar", "drive2", "gmail", "sheets", "slides"]
     put(client, google, ["docs", "drive2"])
     with connect() as db:
         assert GOOGLE_URLS["drive"] not in json.loads(db.execute("SELECT apps_off FROM agents").fetchone()[0])
@@ -622,3 +944,18 @@ def test_stop_ends_the_step_in_progress_and_all_after_it(client, google, monkeyp
     assert [name for name, _ in google.calls] == ["get_file_metadata"]
     run, = client.get(f"/api/conversations/{google.cid}/messages").json()[-1]["tools"]
     assert run["status"] == "stopped"
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_a_card_says_which_of_googles_known_tools_it_is_about(client, google, do, on):
+    assert client.patch("/api/settings", json={"act_alone": on}).status_code < 300
+    google.extra = {"web": {"trash_file": False}, "drive": {"trash_message": False}}
+    with connect() as db:
+        db.execute("UPDATE apps SET name = 'Google Drive' WHERE id = 'web'")
+    known = [(app, tool, {arg: "x"}) for app, tools in alone.ASKS.items() for tool, arg in tools.items()]
+    others = [("web", "trash_file", {"fileId": "x"}), ("drive", "trash_message", {"messageId": "x"}), ("drive", "trash_file", {"fileId": "x", "forever": True}),
+              ("drive", "trash_file", {}), ("drive", "update_file", {"fileId": "x", "ask": "trash_file"})]
+    given = [("Google_Drive" if app == "web" else app, tool, args) for app, tool, args in [*known, *others]]
+    runs = do(*given)
+    assert all(asked(runs)) and [r["card"].get("ask") for r in runs] == [tool for _, tool, _ in known] + [None] * len(others)
+    assert len(known) == 3

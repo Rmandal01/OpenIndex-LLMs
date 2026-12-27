@@ -26,7 +26,7 @@ class Live:
     """A turn in progress."""
 
     def __init__(self, sent: bool) -> None:
-        self.sent = sent  # by the user, from the window
+        self.sent = self.began = sent  # by the user, from the window. `sent` also becomes true if they write into it
         self.turn: Turn | None = None
         self.reply: dict | None = None  # the reply being written, in the shape of a saved message
         self.followers: set[asyncio.Queue[dict | None]] = set()  # None marks the end
@@ -238,6 +238,11 @@ class Runs:
         moment: a hidden tab doesn't follow, and shows what waits for an answer when the user comes back."""
         live = self.live.get(conversation_id)
         return bool(live and live.sent)
+
+    def user_began(self, conversation_id: str) -> bool:
+        """Whether the user's own message, or Regenerate, started the turn in progress."""
+        live = self.live.get(conversation_id)
+        return bool(live and live.began)
 
     async def watch(self, conversation_id: str) -> AsyncIterator[dict]:
         """A snapshot of the conversation, then the events of the turn in progress until it ends.

@@ -394,7 +394,7 @@ def test_denied_tool_is_reported_to_the_model(client, calculator, monkeypatch):
     fake = FakeProvider([[ToolCall("c1", "Calc__add", {"a": 2, "b": 3})], ["Okay, I won't."]])
     events = drive(cid, "2+3?", fake, monkeypatch, decision="deny")
     assert [e["run"]["status"] for e in events if e["type"] == "tool"] == ["waiting", "denied"]
-    assert fake.calls[1][1][-1].content == "The user declined to run this tool. Don't try this another way. Say what you didn't do."
+    assert fake.calls[1][1][-1].content == "Index asked them about this and they said no, so it wasn't run. Don't try this another way. Say what you didn't do."
 
 
 def test_deleting_an_app_removes_it_from_agents_and_secrets(client, keys):

@@ -243,7 +243,7 @@ def test_a_connect_card_is_closed_with_its_sign_in(client, agents, monkeypatch, 
     assert (first["status"], first["skipped"], "sign_in" in first) == ("stopped", True, False) and second["status"] == "denied" and "skipped" not in second
 
 
-@pytest.mark.parametrize("during", ["google_covers", "_by_itself", "open"])
+@pytest.mark.parametrize("during", ["google_covers", "_loads", "open"])
 def test_a_message_while_a_connect_card_or_sign_in_opens(client, agents, monkeypatch, during):  # noqa: F811
     cid, ended, shown = agents[1], [], []
     sign_in = SimpleNamespace(id="s", state="waiting", error=None, task=None, row={"id": "x"}, end=ended.append)
@@ -263,7 +263,7 @@ def test_a_message_while_a_connect_card_or_sign_in_opens(client, agents, monkeyp
 
         monkeypatch.setattr(r.apps, "google_covers", slowly("google_covers", []))
         monkeypatch.setattr(r.apps, "open", slowly("open", {"id": "s", "url": "https://example.com"}))
-        monkeypatch.setattr(connect_app, "_by_itself", slowly("_by_itself", during == "_by_itself"))
+        monkeypatch.setattr(connect_app, "_loads", slowly("_loads", during == "_loads"))
         monkeypatch.setattr(r.apps, "signing_in", lambda _: sign_in)
         Model(monkeypatch, [ToolCall("c", "connect_app", {"app": "Notion"})], ["ok"])
 
@@ -426,7 +426,7 @@ def test_an_empty_room_is_asked_once(client, agents, monkeypatch):  # noqa: F811
 
     go(test)
     first, second = [t["result"] for t in tools(client, cid)][:2]
-    assert first.startswith("Nobody answered the approval request") and second == chat.NOBODY_THERE
+    assert first.startswith("Index asked about this, but nobody answered in time") and second == chat.NOBODY_THERE
     assert [t["result"] for t in tools(client, cid)] == [first, second] * 2
 
 

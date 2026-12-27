@@ -178,18 +178,32 @@ function accept(messageId: string, saved: boolean) {
   if (saved) unread.delete(messageId)
 }
 
+const handed = new Map<string, Promise<unknown>>() // for each chat, until its last message was handed over
+
+/** Messages go one after another: sent at once, they could arrive in another order. One that fails lets the next one go. */
+function inOrder(id: string, m: Message): ReturnType<typeof handOver> {
+  const mine = (handed.get(id) ?? Promise.resolve()).then(() => handOver(id, m))
+  handed.set(id, mine)
+  return mine
+}
+
 /**
  * Hands a message to the turn that runs. If the answer gets lost, it asks again: the server counts the same id once.
  * Resolves to the error if there is no yes in the end.
  */
 async function handOver(id: string, m: Message): Promise<(Error & { status?: number }) | null> {
   for (const pause of [500, 2000, null]) {
+    let timer
     try {
-      await api.post(`/conversations/${id}/messages`, { id: m.id, content: m.content })
+      // One that is never answered must not hold up those behind it.
+      const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(GONE)), 15000) })
+      await Promise.race([api.post(`/conversations/${id}/messages`, { id: m.id, content: m.content }), late])
       return null
     } catch (e) {
       const { status } = e as { status?: number }
       if (pause === null || (status && status < 500)) return sending.has(m.id) ? e as Error : null
+    } finally {
+      clearTimeout(timer)
     }
     await new Promise((resolve) => setTimeout(resolve, pause))
     if (!sending.has(m.id)) return null // the turn, or the saved messages, had it meanwhile
@@ -211,7 +225,7 @@ async function interject(id: string, model: ModelChoice, content: string): Promi
     while (running(id)) {
       await until(() => !running(id) || turns.get(id)?.open !== false) // the server may not know of the turn yet
       if (!running(id)) break
-      const error = await handOver(id, m)
+      const error = await inOrder(id, m)
       if (!error) {
         const late = sending.has(m.id) && !running(id) && pending().includes(m) // the turn ended before this answer came
         accept(m.id, false)

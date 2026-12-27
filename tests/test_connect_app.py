@@ -179,7 +179,7 @@ def test_only_connect_is_a_yes_and_a_no_lasts_for_the_reply(index, talk, lamp, d
     assert reply.answer(decision).status_code == 200
     again = reply.end()
     first = reply.saved()[0]
-    assert first["status"] == "denied" and first["result"] == "The user chose not to connect Gmail."
+    assert first["status"] == "denied" and first["result"] == "Index asked them about connecting Gmail, and they said no."
     assert again["status"] == "error" and "Wait for their next message" in again["result"] and "connect" not in again
     assert not lamp.registered and index.get("/api/apps").json() == [] and apps_of(index, talk.agent) == []
     assert index.post(f"/api/approvals/{first['id']}", json={"decision": "allow", "browser": BROWSER}).status_code == 404  # it works once
@@ -494,7 +494,7 @@ def test_google_can_be_set_up_while_the_card_waits(start, google, monkeypatch): 
 
 
 def names(client):
-    ctx = SimpleNamespace(runs=client.app.state.scheduler.runs)
+    ctx = SimpleNamespace(runs=client.app.state.scheduler.runs, agent_id="a")
     return connect_app.tools(ctx)[0].schema["properties"]["app"]["enum"]
 
 
@@ -513,7 +513,7 @@ def test_the_agent_learns_that_a_new_document_needs_drive_too(index, talk, lamp,
     drive = FakeApp()
     monkeypatch.setitem(connect_app.APPS, "Google Docs", lamp.url)
     monkeypatch.setitem(connect_app.APPS, "Google Drive", drive.url)
-    assert "you need Google Drive as well" in connect_app.tools(None)[0].description
+    assert "you need Google Drive as well" in connect_app.tools(SimpleNamespace(runs=None, agent_id="a"))[0].description
     try:
         reply = talk([ask(app="Google Docs")], [ask(app="Google Drive")], [ask(app="Google Docs")], ["ok"])
         finish(index, lamp.agree(reply.sign_in()["url"]))

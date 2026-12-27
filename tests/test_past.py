@@ -205,6 +205,7 @@ def test_a_real_call_beside_it_is_made(client, calculator, monkeypatch):  # noqa
     fake = FakeProvider([[f"Now:\n{FAKE}", ADD], ["5"]])
     events = drive(calculator[0], "2+3?", fake, monkeypatch)
     assert len(fake.calls) == 2 and shown(events) == "Now:\n\n\n5" and events[-1]["type"] == "done" and FAKE not in str(fake.calls)
+    assert [e["run"]["status"] for e in events if e["type"] == "tool"] == ["waiting", "running", "done"]
 
 
 @pytest.mark.parametrize("size", [1, 5, 1000])

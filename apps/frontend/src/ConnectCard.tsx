@@ -118,7 +118,7 @@ export function ConnectCard({ run }: { run: ToolRun }) {
         <p className="font-medium">{title}</p>
         {waiting && (
           <>
-            <p>{listed ? `It's already connected to Index. This turns it on for ${agent} only.` : `This also turns it on for ${agent}, and for no other agent.`}</p>
+            <p>{listed ? `It's already connected to Index. This turns it on for ${agent} only.` : `This also turns it on for ${agent}, and for no other agent.`} {agent} can then use it in every chat and routine. You can change that on the agent's page.</p>
             {always.length > 0 && <p>Runs without asking: {always.map(reveal).join(', ')}.</p>}
             {google && <p>You sign in to Google once for {list(google)}. All of them get connected if you tick every permission, but only {name} is turned on for {agent}.{saved?.google?.signed_in && ' This ends the Google sign-in you have now. If you stop halfway, the Google apps that work now stop too, until you sign in again.'}</p>}
             {preset?.note && <p className="text-muted">{preset.note}</p>}

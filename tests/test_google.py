@@ -689,6 +689,7 @@ def mail(client, monkeypatch):
         return False, ""  # it lets everything through
 
     monkeypatch.setattr(review, "review", reviewer)
+    monkeypatch.setattr(connect_app, "loaded", lambda cid, agent, apps, by_user: apps)  # as if the agent had just used them
 
     def make(url=GMAIL, always=()):
         def connection(self, oauth):

@@ -10,6 +10,7 @@ export interface ModelChoice extends Model { provider_id: string }
 export interface AgentDraft {
   name: string; instructions: string; head: HeadName; body: BodyName; hue: number; mood: FeelingName; pinned: boolean; group_name: string
   apps: string[] // ids of the apps it may use
+  apps_off: string[] // ids of Google's apps that the user turned off for it. Those in neither list are for when it needs them
   provider_id: string | null; model: string // its model in group chats and background work; null means the chat's model
   label: string // a short line under its name
 }

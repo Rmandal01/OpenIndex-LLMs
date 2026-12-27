@@ -68,6 +68,7 @@ class AgentIn(BaseModel):
     pinned: bool = False
     group_name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=40)] = ""
     apps: Annotated[list[str], Field(max_length=20)] = []
+    apps_off: Annotated[list[str], Field(max_length=20)] | None = None  # of Google's. Without it, those taken out of `apps`
     provider_id: str | None = None
     model: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] = ""
     label: Annotated[str, StringConstraints(strip_whitespace=True, max_length=80)] = ""
@@ -367,10 +368,11 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
     # Agents
 
     def agent_out(row: dict) -> dict:
-        for name in ("apps_off", "saw_private", "saw_outside"):
+        for name in ("saw_private", "saw_outside"):
             row.pop(name)
+        off = json.loads(row["apps_off"])
         return {
-            **row, "pinned": bool(row["pinned"]), "hidden": bool(row["hidden"]), "apps": json.loads(row["apps"]),
+            **row, "apps_off": [r["id"] for r in rows("SELECT id, url FROM apps") if r["url"] in off], "pinned": bool(row["pinned"]), "hidden": bool(row["hidden"]), "apps": json.loads(row["apps"]),
             **({"unread": bool(row["unread"])} if "unread" in row else {}),
         }
 
@@ -400,11 +402,12 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
     @api.post("/agents")
     def add_agent(a: AgentIn) -> dict:
         aid = str(uuid4())
+        off = sorted({r["url"] for r in rows("SELECT id, url FROM apps") if r["url"] in GOOGLE_SCOPES and r["id"] in {*(a.apps_off or [])} - {*a.apps}})
         run(
-            "INSERT INTO agents (id, name, instructions, head, body, hue, mood, pinned, group_name, apps, provider_id, model, label) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO agents (id, name, instructions, head, body, hue, mood, pinned, group_name, apps, provider_id, model, label, apps_off) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             aid, a.name, a.instructions, a.head, a.body, a.hue % 360, a.mood, a.pinned, a.group_name, json.dumps(a.apps),
-            *agent_model(a), a.label,
+            *agent_model(a), a.label, json.dumps(off),
         )
         return agent_out(one("SELECT * FROM agents WHERE id = ?", aid))
 
@@ -419,7 +422,10 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
         old = one("SELECT apps, apps_off FROM agents WHERE id = ?", aid)
         google = {r["id"]: r["url"] for r in rows("SELECT id, url FROM apps") if r["url"] in GOOGLE_SCOPES}
         before, now = ({google[i] for i in ids if i in google} for ids in (json.loads(old["apps"]), a.apps))
-        off = sorted({*json.loads(old["apps_off"]), *before} - now)
+        off = {*json.loads(old["apps_off"]), *before}
+        if a.apps_off is not None:  # what is off for an app that isn't connected now stays off
+            off = off - {*google.values()} | {google[i] for i in a.apps_off if i in google}
+        off = sorted(off - now)
         run(
             "UPDATE agents SET name = ?, instructions = ?, head = ?, body = ?, hue = ?, mood = ?, pinned = ?, "
             "group_name = ?, apps = ?, apps_off = ?, provider_id = ?, model = ?, label = ? WHERE id = ?",

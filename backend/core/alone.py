@@ -68,6 +68,11 @@ CHANGES = {  # the tools that change a document: where its id is, and the other 
     ("sheets", "insert_dimension"): ("spreadsheetId", {"sheetId", "dimension", "startIndex", "endIndex", "inheritFromBefore"}),
     ("sheets", "batch_clear_values"): ("spreadsheetId", {"ranges"}),
 }
+# These always do the one thing that their name says, to what their only argument names. The page asks about them in words of its own.
+ASKS = {"drive": {"trash_file": "fileId"}, "gmail": {"trash_message": "messageId", "trash_thread": "threadId"}}
+# Their answers hold only what the agent sent, ids, links and counts, so nothing that others may have written. Updates of events and
+# drafts aren't here: they answer with all of it, as it is by now
+OWN_WORDS = CREATES | CHANGES.keys() | {("gmail", "create_label")}
 FUNCTIONS = set(
     "SUM AVERAGE MIN MAX COUNT COUNTA COUNTIF COUNTIFS SUMIF SUMIFS AVERAGEIF AVERAGEIFS IF IFS IFERROR AND OR NOT ROUND "
     "ROUNDUP ROUNDDOWN ABS MOD PRODUCT SUMPRODUCT MEDIAN TODAY DATE YEAR MONTH DAY DAYS CONCATENATE VLOOKUP XLOOKUP INDEX MATCH".split()
@@ -75,11 +80,11 @@ FUNCTIONS = set(
 CREATE_EMPTY = (
     "Nothing was created yet. To do it without asking the user, create the file empty, with only a title and the contentMimeType "
     "application/vnd.google-apps.document, application/vnd.google-apps.spreadsheet or application/vnd.google-apps.presentation. "
-    "Then write and format its content with the tools of Google Docs, Sheets or Slides. If you don't have them, turn them on "
+    "Then write and format its content with the tools of Google Docs, Sheets or Slides. If you don't have them, load them "
     "with connect_app first. If the file must be made the way you tried, make the same call again, and the user will be asked."
 )
 EDIT_WITH = {"document": "Google Docs", "spreadsheet": "Google Sheets", "presentation": "Google Slides"}
-CREATED = "To change this file later, use the tools of {0}, and don't create it again. If you don't have them, turn on {0} with connect_app.\n\n"
+CREATED = "To change this file later, use the tools of {0}, and don't create it again. If you don't have them, load {0} with connect_app.\n\n"
 HAS_READ = "{} is on “Always allow”, but this chat has read from your Google account, so it asks once per reply."
 
 
@@ -180,6 +185,11 @@ class Alone:
         if row and any(row):  # what it remembers is part of every chat it is in
             saw(conversation_id, *row)
 
+    def asks(self, app_id: str | None, tool: str, args: dict) -> str | None:
+        """The name of a tool in ASKS, if it's really Google's and called as we know it. An app's name says nothing about that."""
+        known = ASKS.get(NAMES.get(self.apps.url(app_id)), {}) if app_id else {}
+        return tool if tool in known and [*args] == [known[tool]] else None
+
     async def judge(self, app_id: str, tool: str, args: dict) -> Verdict:
         if not on():
             return Verdict()
@@ -203,6 +213,11 @@ class Alone:
             return Verdict(self._mail(tool, args))
         return Verdict()
 
+    def only_the_user(self) -> bool:
+        """Whether Auto review may not decide what Index's own tools ask for: memories, routines and messages take what this
+        chat has seen into others."""
+        return on() and any(marks(self.conversation_id))
+
     def agree(self, verdict: Verdict) -> None:
         if verdict.covers:
             self.agreed.add(verdict.covers)
@@ -211,7 +226,10 @@ class Alone:
         """Marks the chat, and keeps what a call created if it worked. `run` is saved with the reply. Returns what the agent
         should know about it, for the start of the result: later replies only get that part."""
         name, tool = NAMES.get(self.apps.url(app_id)), run["tool"]
-        saw(self.conversation_id, private=bool(name), outside=True)
+        args = run["args"]
+        own = (run.get("alone") and (name, tool) in OWN_WORDS and not args.get("replyToMessageId")  # a reply holds the other's words
+               and args.get(CHANGES.get((name, tool), [""])[0]) not in self.agreed)
+        saw(self.conversation_id, private=bool(name), outside=not own)
         if (name, tool) in CREATES and data and _plain(data.get("id")):
             kind = NATIVE.get(data.get("mimeType"), "file") if name == "drive" else {"calendar": "event", "gmail": "draft"}[name]
             run["made"] = {"id": data["id"], "kind": kind}

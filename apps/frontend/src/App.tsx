@@ -143,10 +143,10 @@ export function App({ initial }: { initial: Initial }) {
     if (!id) {
       starting.current ??= api.post<Conversation>('/conversations', { agent_id: view.agentId }).then(({ id }) => {
         startEmpty(id)
-        setView({ page: 'chat', id, agentId: view.agentId })
-        // The new chat has a message box of its own, which gets what was typed meanwhile, once `send` below has begun.
+        // The new chat has a message box of its own. It gets what was typed meanwhile at once, so no key falls between the two.
         const typed = (document.getElementById('composer') as HTMLTextAreaElement | null)?.value
-        if (typed) setTimeout(() => giveBack(id, typed))
+        if (typed) giveBack(id, typed)
+        flushSync(() => setView({ page: 'chat', id, agentId: view.agentId }))
         return id
       }).catch((e) => { starting.current = null; throw e })
       id = await starting.current

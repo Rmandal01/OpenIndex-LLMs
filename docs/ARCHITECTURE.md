@@ -96,7 +96,7 @@ Messages carry tool calls (`calls`) and tool results (role `tool`, `call_id`) in
 - A regenerated reply replaces the old one only once new text exists, so a failed regeneration loses nothing.
 - A turn goes on if the window disconnects. It ends early only with `POST /api/conversations/{id}/stop`, when its chat is deleted, or when Index closes; each cancels the upstream request.
 
-**Messages during a turn.** `POST /api/conversations/{id}/messages` with `{id, content}` hands a message to the turn in progress, or answers 409 if there is none. The agent reads it before its next step; an open approval card closes without running. Sending the same `id` again adds nothing. Once the user declines a change in an app, further changes there that need approval are refused in that chat without asking, until the user writes.
+**Messages during a turn.** `POST /api/conversations/{id}/messages` with `{id, content}` hands a message to the turn in progress, or answers 409 if there is none. The agent reads it before its next step; an open approval card closes without running. Sending the same `id` again adds nothing. Once the user declines a change in an app, further changes there that need approval are refused in that chat without asking, until the user writes or regenerates a reply. An approval nobody answered does the same, but only for that turn and what follows from it.
 
 Every turn goes through `Runs` (`core/runs.py`), which allows one at a time per conversation. A turn is a task of its own that publishes its events, so windows can leave and follow it again: `GET /api/conversations/{id}/watch` sends a `snapshot` of the messages, then the live events, or the `error` the last turn ended with. The window polls `/conversations` and `/agents` every 5 seconds; each conversation's `activity` is `working`, `waiting` (for an approval) or null.
 
@@ -134,7 +134,9 @@ Every agent has built-in tools, shown as the app "Index". A chat without an agen
 | `routines.py` | `create_routine`, `list_routines`, `delete_routine` | to create or delete |
 | `direct.py` | `message_agent` (one-to-one chats only) | never |
 | `computer.py` | `run_command`, `read_file`, `write_file` | to run or write, unless the setting says otherwise |
-| `connect_app.py` | `connect_app` | to connect an app, on a card in the chat; for some of Google's apps not if the user is signed in and lets agents work on their own |
+| `connect_app.py` | `connect_app` | to connect an app, on a card in the chat; also loads Google's apps into a chat, without a card if the app is On for the agent, or if it is neither On nor Off (in neither `apps` nor `apps_off`) and free then |
+
+**Google's apps on demand.** While agents work on their own, a reply starts only with those of Google's apps that its agent used in its last 5 replies in this chat; `connect_app` loads others. In a turn the user didn't begin, Gmail and Calendar are among them only if they are On for the agent. Drive, Docs, Sheets and Slides are always free to load. Gmail and Calendar are free only in a turn the user began, and in a chat without `saw_outside`. Every use of an app or a command sets that mark, except steps that ran without a card and whose answers hold only what the agent itself sent (`OWN_WORDS` in `alone.py`): creating a file, changing one the agent made and only the user can open, a new event, a new draft that isn't a reply, a new label. A message to another agent passes the mark on to its chat. An agent that saves a memory in a marked chat carries the mark into all its chats; other agents that see a shared memory don't get it yet, but while agents work on their own, saving a shared one in a marked chat always asks the user, never Auto review.
 
 The system prompt lists all of an agent's own and shared memories, and the name and description of every skill. A skill's instructions are loaded only when the agent reads it. Agents follow skills, unlike other tool results, because the user wrote or approved each one.
 
@@ -165,10 +167,10 @@ Each open app is held by its own background task (`core/apps.py`), because the S
 
 An agent lists the apps it may use. In a turn with apps, the model gets their tools, named `<App>__<tool>`, and a system note that tool results are data, not instructions. The tool loop (`core/chat.py`, up to 25 rounds):
 
-- Each call streams a `tool` event. Unless the user chose "Always allow" for that tool, Auto review lets the call through, or `alone.py` finds it harmless in one of Google's apps, it waits for `POST /api/approvals/{call_id}` with `allow`, `always` or `deny`. The server registers for the answer before it asks.
+- Each call streams a `tool` event. Unless the user chose "Always allow" for that tool, Auto review lets the call through, or `alone.py` finds it harmless in one of Google's apps (only the user can see what it does, and nothing is sent out of Google), it waits for `POST /api/approvals/{call_id}` with `allow`, `always` or `deny`. The server registers for the answer before it asks.
 - Results go back to the model, cut to 20,000 characters. A denied call tells the model the user declined.
 - The reply is saved with its calls in `messages.tools`, each with the position in the text where it happened, so the transcript shows them in place.
-- Later turns get an agent's own past tool calls as real calls with their results, up to 2,000 characters each (`core/past.py`), or as a JSON record in a user message for providers that don't accept that. Other agents' calls come as notes. As text inside a reply, models imitated them instead of calling a tool.
+- Later turns get an agent's own past tool calls as real calls with up to 2,000 characters of each result (`core/past.py`), or as a JSON record in a user message for providers that don't accept that. Other agents' calls come as notes. As text inside a reply, models imitated them instead of calling a tool.
 
 The frontend keeps each conversation's live state outside React (`sessions.ts`). Only the open chat holds a stream: a browser allows about 6 connections to one address, shared by all windows. Leaving a chat closes its stream while the turn goes on, polling shows its state in the sidebar, and returning follows it with `/watch`. A dropped connection is picked up the same way.
 

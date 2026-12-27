@@ -258,7 +258,7 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
           <div className="flex items-start justify-between gap-6">
             <div>
               <h2 className="font-semibold">Let agents work on their own</h2>
-              <p className="text-muted">When this is on, agents do these things in your Google apps without asking: read, create files and change them in the same chat, write drafts, label mail, add events without guests, and turn on Drive, Docs, Sheets or Slides for themselves. They still ask before anything else there, such as sharing, deleting or inviting people, and once per reply before changing any other file.</p>
+              <p className="text-muted">When this is on, agents do these things in your Google apps without asking: read, create files and change them in the same chat, write drafts, label mail, add events without guests, and open apps that are set to "When needed" on their page. They open Gmail and Google Calendar this way only for a task you started, and only if the chat hasn't read a web page, a file, mail or anything else from an app before. Google apps you haven't turned on or off for an agent count as "When needed". They still ask before anything else there, such as sharing, deleting or inviting people, and once per reply before changing any other file.</p>
             </div>
             <Switch on={!!settings.act_alone} label="Let agents work on their own" onClick={() => save('alone', { act_alone: !settings.act_alone })} />
           </div>

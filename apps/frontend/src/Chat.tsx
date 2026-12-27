@@ -351,7 +351,7 @@ function Composer({ busy, ready, missing, warning, problem, members, skilled, pl
   refused: string | null; doubt: Session['doubt']; onTookBack: () => void
   onTyping: (typing: boolean) => void; onSend: (text: string) => Promise<boolean>; onStop: () => void
 }) {
-  const [text, setText] = useState('')
+  const [text, setText] = useState(refused ?? '')
   const input = useRef<HTMLTextAreaElement>(null)
   const [caret, setCaret] = useState(0)
   const [at, setAt] = useState(0)
@@ -369,17 +369,26 @@ function Composer({ busy, ready, missing, warning, problem, members, skilled, pl
   const options = mention && mention.start !== closed ? mention.matches : []
   const active = Math.min(at, options.length - 1)
   useEffect(() => { document.getElementById(`${listId}-${active}`)?.scrollIntoView({ block: 'nearest' }) }, [listId, active])
-  /** Puts a message that wasn't sent back, before what was typed since. */
-  const withBack = (now: string, sent: string) => (now.includes(sent) ? now : now.trim() ? `${sent}\n\n${now}` : sent)
-  const giveBack = (sent: string) => setText((now) => withBack(now, sent))
+  const back = useRef('') // the messages put back last
+  /** Puts a message that wasn't sent back, before what was typed since and after those put back earlier. Returns the text then. */
+  const giveBack = (sent: string) => {
+    const now = input.current?.value ?? ''
+    if (`\n\n${now}\n\n`.includes(`\n\n${sent}\n\n`)) return now
+    const earlier = back.current && now.startsWith(back.current) ? back.current : ''
+    back.current = earlier ? `${earlier}\n\n${sent}` : sent
+    const next = earlier ? back.current + now.slice(earlier.length) : now.trim() ? `${sent}\n\n${now}` : sent
+    setText(next)
+    return next
+  }
   const [doubted, setDoubted] = useState<{ text: string; doubt: Session['doubt'] } | null>(null) // the text with that message in it, until it changes
+  useLayoutEffect(() => { input.current!.setSelectionRange(text.length, text.length) }, []) // to go on typing there
   const typing = text.length > 0
   const note = text.trim() && (warning ?? (doubted?.text === text ? DOUBT[doubted.doubt!] : null))
   useEffect(() => onTyping(typing), [typing, onTyping])
   useEffect(() => { // it may have been sent from a page that is gone, so submit can't always do this
     if (!refused) return
-    giveBack(refused)
-    if (doubt) setDoubted({ text: withBack(text, refused), doubt })
+    const next = giveBack(refused)
+    if (doubt) setDoubted({ text: next, doubt })
     onTookBack()
   }, [refused])
   useEffect(() => {
