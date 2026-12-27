@@ -1,10 +1,13 @@
 import { Ban, Check, ChevronRight, CircleAlert, CornerDownRight, LoaderCircle, Wrench } from 'lucide-react'
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { api, type ToolRun } from './api'
+import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { api, hosted, type ToolRun } from './api'
 import { ConnectCard } from './ConnectCard'
 import { reveal } from './format'
 import { list } from './google'
+import { Link } from './Link'
 import { Markdown } from './Markdown'
+import { NeedsOk, tooSoon } from './NeedsOk'
+import { isShared, Remembered } from './Remembered'
 
 const LABEL: Record<ToolRun['status'], string> = {
   waiting: 'Waiting for your approval', running: 'Running', done: 'Done', error: 'Failed', denied: 'Declined', stopped: 'Stopped',
@@ -13,7 +16,7 @@ const LABEL: Record<ToolRun['status'], string> = {
 const label = (run: ToolRun) => (run.skipped ? 'Not run' : run.other_way ? 'Tried another way' : LABEL[run.status])
 
 function StatusIcon({ status }: { status: ToolRun['status'] }) {
-  if (status === 'running') return <LoaderCircle size={14} className="animate-spin text-muted" />
+  if (status === 'running') return <LoaderCircle size={14} className="motion-safe:animate-spin text-muted" />
   if (status === 'done') return <Check size={14} className="text-muted" />
   if (status === 'error') return <CircleAlert size={14} className="text-red-400 [[data-theme=light]_&]:text-red-700" />
   if (status === 'denied') return <Ban size={14} className="text-muted" />
@@ -70,28 +73,121 @@ function FileLink({ file, className }: { file: { url: string; kind: string }; cl
   return <a className={`inline-block underline ${className}`} href={file.url} target="_blank" rel="noopener noreferrer">Open the {file.kind}</a>
 }
 
-const MAX_WHY = 200 // also for a document's title
+const MAX_WHY = 200
 
 const LINE = 'flex min-h-7 cursor-pointer rounded-lg aria-expanded:mb-2 [[open]>&]:mb-2 list-none items-center gap-2 text-left text-muted hover:text-fg pointer-coarse:min-h-11'
 
-/** A tool call: a box with Allow and Deny while it waits for the user, otherwise a quiet line. */
-export function ToolCard({ run }: { run: ToolRun }) {
+const MAX_NAME = 80
+
+/** A name from outside in Index's sentence. Its background sets it apart, and nothing in it can look like Index's words. */
+function Name({ children }: { children: string }) {
+  const text = [...reveal(children).replace(/\n/g, '\\n')]
+  return <bdi className="rounded bg-line px-1.5 font-normal [overflow-wrap:anywhere]">{text.slice(0, MAX_NAME).join('')}{text.length > MAX_NAME && '…'}</bdi>
+}
+
+const EFFECTS: Record<string, string> = {
+  folder: '', // in the question
+  shared: 'Others may have access to it too.',
+  others_can_see: 'Others may be able to see this.',
+  access_may_change: 'This can change who is able to open it.',
+  guests_see_it: 'Guests see everything shown here.',
+  guests_see_each_other: "They also see each other's addresses.",
+  sends_mail: 'Google sends them an email.',
+  meet_link: 'It adds a link for a video call.',
+}
+
+/** A date or time as the call gives it, never converted: "Thu, Jan 14, 2027, 12:00". On the same day as `from`, only the time. */
+function when(at: string, from?: string): string {
+  const [day, time] = at.split('T')
+  const clock = time?.replace(/^(\d\d:\d\d):00(?!\d|\.)/, '$1')
+  if (clock && day === from?.split('T')[0]) return clock
+  const date = new Date(`${day}T00:00:00Z`)
+  if (Number.isNaN(date.getTime())) return at
+  const words = date.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
+  return clock ? `${words}, ${clock}` : words
+}
+
+/** The names that each question says. With any other, it would no longer say everything. */
+const SAYS: Record<string, string[]> = {
+  trash_file: ['file'], rename_file: ['file', 'title'], move_file: ['file', 'folder'], change_document: ['file'], trash_message: ['subject', 'from'], trash_thread: ['subject', 'from', 'count'],
+  invite: ['title', 'start', 'end', 'all_day', 'guests', 'text', 'timezone'],
+}
+
+/** A box that scrolls if what's in it is long, and says so. */
+function Tall({ className = '', children }: { className?: string; children: ReactNode }) {
+  const box = useRef<HTMLDivElement>(null)
+  const [cut, setCut] = useState(false)
+  useEffect(() => {
+    const el = box.current!
+    const look = new ResizeObserver(() => setCut(el.scrollHeight > el.clientHeight + 1))
+    look.observe(el)
+    return () => look.disconnect()
+  }, [])
+  return (
+    <div>
+      {cut && <p className="mb-1 text-xs text-muted">Scroll to see all of it.</p>}
+      <div ref={box} className={`max-h-[40vh] overflow-auto ${className}`} tabIndex={0}>{children}</div>
+    </div>
+  )
+}
+
+/** Index's question for a call that it covers completely, or null. Then the general question shows the whole input. */
+function covered(run: ToolRun): { question: ReactNode; full: string[]; more?: ReactNode } | null {
+  const { ask = '', names: n, effects } = run
+  if (!run.google || !Object.hasOwn(SAYS, ask) || !n || typeof n !== 'object' || !Array.isArray(effects)) return null
+  if (!Object.keys(n).every((k) => SAYS[ask].includes(k)) || !effects.every((e) => Object.hasOwn(EFFECTS, e))) return null
+  const text = (...keys: string[]) => keys.every((k) => typeof n[k] === 'string')
+  const folder = effects.includes('folder')
+  const { file, title, subject, from } = n as Record<string, string>
+  const it = <>{folder && 'the folder '}<Name>{file}</Name>{folder && ask !== 'rename_file' && ' with everything in it'}</>
+  if (ask === 'trash_file' && text('file')) return { question: <>move {it} to the trash in Google Drive?</>, full: [file] }
+  if (ask === 'rename_file' && text('file', 'title')) return { question: <>rename {it} to <Name>{title}</Name>?</>, full: [file, title] }
+  if (ask === 'move_file' && text('file', 'folder')) return { question: <>move {it} into the folder <Name>{n.folder as string}</Name>?</>, full: [file, n.folder as string] }
+  if (ask === 'change_document' && text('file')) return { question: <>change {it}?</>, full: [file] }
+  if (ask === 'trash_message' && text('subject', 'from')) return { question: <>move the email {subject ? <Name>{subject}</Name> : 'without a subject'} from <Name>{from}</Name> to the trash in Gmail?</>, full: [subject, from] }
+  if (ask === 'trash_thread' && text('subject', 'from') && typeof n.count === 'number') {
+    return { question: <>move the conversation {subject ? <Name>{subject}</Name> : 'without a subject'}, begun by <Name>{from}</Name>, to the trash in Gmail? {n.count === 1 ? "It's one email." : `That's ${n.count} emails.`}</>, full: [subject, from] }
+  }
+  if (ask === 'invite' && text('title', 'start', 'end') && Array.isArray(n.guests) && n.guests.every((g) => typeof g === 'string')) {
+    const { guests, start, end } = n as { guests: string[]; start: string; end: string }
+    const { description = '', location = '', ...unknown } = (n.text ?? {}) as Record<string, string>
+    if (Object.keys(unknown).length || ![description, location, n.timezone ?? ''].every((t) => typeof t === 'string')) return null
+    const rows = { When: `${when(start)}${start === end ? '' : ` to ${when(end, start)}`}${n.timezone ? ` (${n.timezone})` : ''}`, [guests.length === 1 ? 'Guest' : 'Guests']: guests.join('\n'), Where: location, Text: description }
+    return {
+      question: <>invite {guests.length === 1 ? 'one guest' : `${guests.length} guests`} to {title ? <Name>{title}</Name> : 'an event without a title'}?</>, full: [title],
+      more: (
+        <Tall>
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+            {Object.entries(rows).filter(([, v]) => v).map(([k, v]) => <Fragment key={k}><dt className="text-muted">{k}</dt><dd className="whitespace-pre-wrap [overflow-wrap:anywhere]"><bdi>{reveal(v)}</bdi></dd></Fragment>)}
+          </dl>
+        </Tall>
+      ),
+    }
+  }
+  return null
+}
+
+/** A step that waits for the user, asked in the conversation. The icon and the buttons are what no reply can make; the line at its side is decoration. */
+export function Question({ run, agent = 'this agent' }: { run: ToolRun; agent?: string }) {
   const [sent, setSent] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [late, setLate] = useState(false) // it was answered elsewhere, or a message closed it
-  const waiting = run.status === 'waiting'
   const id = useId()
-  const summary = useRef<HTMLElement>(null)
   const builtIn = run.app === 'Index'
-  const alwaysAsks = !builtIn && run.can_always_allow === false
-  const file = fileOf(run)
-  const title = [...reveal(run.document?.title ?? '').replace(/\n/g, '\\n')]
-  const why = run.status === 'error' && !run.other_way ? [...reveal(run.result)] : []
   const command = builtIn && run.tool === 'run_command' && typeof run.args.command === 'string' ? reveal(run.args.command) : null
+  const file = fileOf(run)
+  const own = command === null ? covered(run) : null
+  const long = own?.full.filter((name) => [...reveal(name)].length > MAX_NAME) ?? []
+  const effects = own ? run.effects!.map((e) => EFFECTS[e]).filter(Boolean) : []
+  const always = !own && !builtIn && run.can_always_allow !== false // one tool can do more than the sentence says
+  const tool = <p className="text-xs text-muted [overflow-wrap:anywhere]">{reveal(run.app)} · {reveal(run.tool)}</p>
+  const input = <Tall className="rounded-lg bg-raised p-3"><Value value={run.args} /></Tall>
+
+  const [shown] = useState(() => performance.now())
 
   const decide = async (decision: 'allow' | 'always' | 'deny') => {
+    if (tooSoon(shown)) return
     setSent(true)
-    summary.current?.focus() // the buttons are about to go
     setError(null)
     try {
       await api.post(`/approvals/${encodeURIComponent(run.id)}`, { decision })
@@ -104,19 +200,61 @@ export function ToolCard({ run }: { run: ToolRun }) {
   }
 
   return (
-    <div className={`text-sm ${waiting ? 'my-3 rounded-2xl border border-muted bg-raised' : 'my-1'}`}>
-      <details open={waiting} className="group/tool peer">
-        <summary ref={summary} className={waiting ? 'flex cursor-pointer list-none items-center gap-2 px-4 py-2.5' : LINE}>
+    <div role="group" aria-labelledby={`${id}-question`} aria-describedby={`${id}-notes`} className="my-3 flex flex-col gap-3 border-l-2 border-fg pl-4 text-sm">
+      <div className="flex flex-col gap-1">
+        <NeedsOk />
+        <p id={`${id}-question`} className="text-[15px] font-medium leading-relaxed [overflow-wrap:anywhere]">
+          Let <bdi>{reveal(agent)}</bdi> {own?.question ?? (command !== null ? `run this command on ${hosted ? "this Index's" : 'your'} computer?`
+            : run.for_reply ? `change this ${file?.kind ?? 'file'}?` : builtIn ? 'take this step?' : <>take this step in <bdi>{reveal(run.app)}</bdi>?</>)}
+        </p>
+      </div>
+      {long.map((name) => <p key={name} className="[overflow-wrap:anywhere]"><span className="text-muted">In full: </span><bdi>{reveal(name)}</bdi></p>)}
+      <div id={`${id}-notes`} className="flex flex-col gap-1 empty:hidden">
+        {run.reason && <p className="break-words"><span className="text-muted">Auto review: </span>{reveal(run.reason)}</p>}
+        {run.why && <p className="break-words">{reveal(run.why)}</p>}
+        {command !== null && <p>This runs with your access to the whole computer, not only the workspace folder. It can read, change or delete anything you can.</p>}
+        {run.for_reply && <p>Your yes counts until this reply ends.</p>}
+        {effects.length > 0 && <p>{effects.join(' ')}</p>}
+        {!own && run.for_reply && run.document?.others !== false && <p>Others may be able to see it.</p>}
+      </div>
+      {own?.more}
+      {command !== null ? <pre className="whitespace-pre-wrap break-words rounded-lg bg-raised p-3 text-xs">{command}</pre> // whole, since its end matters as much
+        : own ? (
+          <details className="group/tool">
+            <summary className="flex min-h-7 w-fit cursor-pointer list-none items-center gap-1 rounded-lg text-xs text-muted hover:text-fg pointer-coarse:min-h-11">Details<ChevronRight size={12} className="motion-safe:transition-transform group-open/tool:rotate-90" /></summary>
+            <div className="mt-1 flex flex-col gap-2">{tool}{input}</div>
+          </details>
+        ) : <div className="flex flex-col gap-2">{tool}{input}</div>}
+      {file && <FileLink file={file} className="w-fit" />}
+      <div className="flex flex-wrap gap-2">
+        <button className="btn btn-primary !h-8 min-w-16 pointer-coarse:!h-11" disabled={sent} onClick={() => decide('allow')}>Yes</button>
+        <button className="btn !h-8 min-w-16 pointer-coarse:!h-11" disabled={sent} onClick={() => decide('deny')}>No</button>
+        {always && <button className="btn !h-8 max-w-full pointer-coarse:!h-11" disabled={sent} onClick={() => decide('always')}><span className="truncate">Always allow this kind of step in {reveal(run.app)}</span></button>}
+      </div>
+      {error && <p role={late ? 'status' : 'alert'} className={late ? 'text-muted' : 'text-red-400 [[data-theme=light]_&]:text-red-700'}>{error}</p>}
+    </div>
+  )
+}
+
+/** A step that is over, in the details of a reply: a quiet line that opens to its input and result. */
+export function ToolCard({ run }: { run: ToolRun }) {
+  const file = fileOf(run)
+  const why = run.status === 'error' && !run.other_way ? [...reveal(run.result)] : []
+  const command = run.app === 'Index' && run.tool === 'run_command' && typeof run.args.command === 'string' ? reveal(run.args.command) : null
+  return (
+    <div className="my-1 text-sm">
+      <details className="group/tool peer">
+        <summary className={LINE}>
           <StatusIcon status={run.other_way ? 'stopped' : run.status} />
           <span className="min-w-0 [overflow-wrap:anywhere]"><span className="text-muted">{run.app} ·</span> {reveal(run.tool)}</span>
-          <span className={run.status === 'done' ? 'sr-only' : `flex-none text-xs text-muted ${waiting ? 'ml-auto' : ''}`}>{label(run)}</span>
+          <span className={run.status === 'done' ? 'sr-only' : 'flex-none text-xs text-muted'}>{label(run)}</span>
           <ChevronRight size={14} className="flex-none text-muted motion-safe:transition-transform group-open/tool:rotate-90" />
         </summary>
-        <div className={waiting ? 'border-t border-line px-4 py-3' : 'my-1 ml-1.5 border-l border-line pl-4'}>
+        <div className="my-1 ml-1.5 border-l border-line pl-4">
           <p className="mb-1 text-xs text-muted">{command === null ? 'Input' : 'Command'}</p>
           {command === null
-            ? <div className={`${waiting ? 'max-h-[40vh]' : 'max-h-60'} overflow-auto rounded-lg bg-bg p-2 font-mono text-xs`}><Value value={run.args} /></div>
-            : <pre className={`${waiting ? '' : 'max-h-60'} overflow-auto whitespace-pre-wrap break-words rounded-lg bg-bg p-2 text-xs`}>{command}</pre>}
+            ? <div className="max-h-60 overflow-auto rounded-lg bg-bg p-2 font-mono text-xs"><Value value={run.args} /></div>
+            : <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-bg p-2 text-xs">{command}</pre>}
           {file && <FileLink file={file} className="mt-2 text-xs" />}
           {run.result && (
             <>
@@ -127,23 +265,6 @@ export function ToolCard({ run }: { run: ToolRun }) {
         </div>
       </details>
       {why.length > 0 && <p className="mb-2 ml-[22px] [overflow-wrap:anywhere] peer-open:hidden">{why.slice(0, MAX_WHY).join('')}{why.length > MAX_WHY && '…'}</p>}
-      {waiting && (
-        <div role="group" aria-labelledby={`${id}-reason ${id}-why ${id}-covers ${id}-warning ${id}-question`} className="flex flex-wrap items-center gap-2 border-t border-line px-4 py-3">
-          {run.reason && <p id={`${id}-reason`} className="w-full min-w-0 break-words">Auto review: {reveal(run.reason)}</p>}
-          {run.why && <p id={`${id}-why`} className="w-full min-w-0 break-words">{reveal(run.why)}</p>}
-          {command !== null && <p id={`${id}-warning`} className="w-full">This runs with your access to the whole computer, not only the workspace folder. It can read, change or delete anything you can.</p>}
-          {run.for_reply
-            ? <p id={`${id}-covers`} className="w-full min-w-0 break-words">
-                Allows changes to {title.length ? <bdi className="rounded bg-bg px-1.5">{title.slice(0, MAX_WHY).join('')}{title.length > MAX_WHY && '…'}</bdi> : `this ${file?.kind ?? 'file'}`} until this reply ends.{run.document?.others !== false && ' Others may be able to see it.'}
-              </p>
-            : alwaysAsks && !run.why && <p className="w-full text-muted">This kind of change in Google asks every time.</p>}
-          <span id={`${id}-question`} className="mr-auto text-muted">{command === null ? 'Run this tool?' : 'Run this command?'}</span>
-          <button className="btn !h-8 !px-3 text-xs" disabled={sent} onClick={() => decide('deny')}>Deny</button>
-          {!builtIn && !alwaysAsks && <button className="btn !h-8 !px-3 text-xs" disabled={sent} title={`Run ${reveal(run.tool)} without asking from now on`} onClick={() => decide('always')}>Always allow</button>}
-          <button className="btn btn-primary !h-8 !px-3 text-xs" disabled={sent} onClick={() => decide('allow')}>{run.for_reply ? 'Allow for this reply' : 'Allow once'}</button>
-          {error && <p role={late ? 'status' : 'alert'} className={`w-full ${late ? 'text-muted' : 'text-red-400 [[data-theme=light]_&]:text-red-700'}`}>{error}</p>}
-        </div>
-      )}
     </div>
   )
 }
@@ -176,10 +297,11 @@ const MADE = ['document', 'spreadsheet', 'presentation']
 
 /** The files a reply made or changed whose address isn't in its text, each once. */
 function filesOf(text: string, tools: ToolRun[]) {
+  const linked = text.replace(/(`+)[^`][\s\S]*?\1/g, '') // an address in code is no link
   const files = new Map<string, { url: string; kind: string; title?: string }>()
   for (const run of tools) {
     const file = run.status === 'done' && (run.made ? MADE.includes(run.made.kind) : run.document) && fileOf(run)
-    if (!file || text.includes(file.url.replace(/\/edit$/, ''))) continue
+    if (!file || linked.includes(file.url.replace(/\/edit$/, ''))) continue
     const title = [run.document?.title, run.made && run.args.title].find((t) => typeof t === 'string' && t.trim()) as string | undefined
     files.set(file.url, { ...file, title: title ?? files.get(file.url)?.title })
   }
@@ -200,63 +322,111 @@ export function leftOpen(tools: ToolRun[]): string | null {
   return `${steps} ${open.length === 1 ? "wasn't" : "weren't"} ${open.some((run) => run.status === 'stopped' && !run.skipped) ? 'finished' : 'done'}`
 }
 
-/** What the agent is doing, to follow its name: "Ines is reading your mail". Never a tool's name. */
-export function doing(run: ToolRun): string {
-  const { app, tool } = run
-  const read = READ.test(tool)
-  if (app === 'Gmail') return read ? 'reading your mail' : tool === 'create_draft' ? 'writing a draft' : 'working in Gmail'
-  if (app === 'Google Calendar') return read ? 'looking at your calendar' : tool === 'create_event' ? 'adding an event' : 'working in Google Calendar'
-  if (app === 'Google Drive') {
-    if (tool === 'create_file') return `creating a ${NEW.find((kind) => run.args.contentMimeType === `application/vnd.google-apps.${kind}`) ?? 'file'}`
-    return /^(search|list)_/.test(tool) ? 'looking through your files' : read ? 'reading a file' : 'working in Google Drive'
-  }
-  if (Object.hasOwn(FILES, app)) return `${read ? 'reading' : 'working on'} a ${FILES[app].kind}`
-  if (app !== 'Index') return `working in ${reveal(app)}`
-  return { run_command: 'running a command', read_file: 'reading a file', write_file: 'writing a file', connect_app: 'opening an app', read_skill: 'reading a skill', remember: 'making a note' }[tool] ?? 'working'
+const GOOGLE = ['Gmail', 'Google Calendar', 'Google Drive', 'Google Docs', 'Google Sheets', 'Google Slides']
+
+/** What an agent does with a tool, for the ones that Index knows; '': with any other tool of that app. */
+const DOING: Record<string, Record<string, string>> = {
+  Gmail: {
+    search_threads: 'Searching your emails', get_thread: 'Reading an email', get_message: 'Reading an email', get_draft: 'Reading a draft',
+    list_drafts: 'Looking at your drafts', list_labels: 'Looking at your labels', list_filters: 'Looking at your mail filters',
+    create_draft: 'Writing a draft', update_draft: 'Changing a draft', create_label: 'Adding a label',
+    label_thread: 'Sorting your emails', label_message: 'Sorting your emails', unlabel_thread: 'Sorting your emails', unlabel_message: 'Sorting your emails', update_message_labels: 'Sorting your emails',
+    trash_thread: 'Moving a conversation to the trash', trash_message: 'Moving an email to the trash', '': 'Working on your emails',
+  },
+  'Google Calendar': {
+    list_calendars: 'Looking at your calendar', list_events: 'Looking at your calendar', get_event: 'Looking at your calendar', search_events: 'Looking at your calendar', suggest_time: 'Looking for a free time',
+    create_event: 'Adding an event', update_event: 'Changing an event', respond_to_event: 'Answering an invitation', delete_event: 'Deleting an event', '': 'Working on your calendar',
+  },
+  'Google Drive': {
+    search_files: 'Searching your files', list_recent_files: 'Looking at your recent files', read_file_content: 'Reading a file', download_file_content: 'Reading a file',
+    get_file_metadata: 'Checking a file', get_file_permissions: 'Checking a file', list_file_revisions: 'Checking a file',
+    update_file: 'Changing a file', copy_file: 'Copying a file', trash_file: 'Moving a file to the trash', share_file: 'Sharing a file', '': 'Working on your files',
+  },
+  'Google Docs': { update_doc: 'Writing in the document' },
+  'Google Sheets': { update_values: 'Filling in the spreadsheet', append_values: 'Filling in the spreadsheet', update_formulas: 'Filling in the spreadsheet' },
+  'Google Slides': { update_presentation: 'Changing the slides' },
+  Index: {
+    run_command: 'Running a command', read_file: 'Reading a file', write_file: 'Writing a file', read_skill: 'Reading a skill', save_skill: 'Saving a skill',
+    remember: 'Making a note', forget: 'Removing a note', message_agent: 'Writing to another agent', hand_off: 'Passing this on',
+    create_routine: 'Setting up a routine', list_routines: 'Looking at the routines', delete_routine: 'Deleting a routine', '': 'Working',
+  },
 }
 
+/** What the agent is doing, in a few words: "Searching your emails". Never a tool's name, and nothing that the agent wrote. */
+export function doing({ app, tool, args }: ToolRun): string {
+  if (app === 'Index' && tool === 'connect_app') return `Opening ${GOOGLE.find((name) => name === args.app) ?? 'an app'}`
+  if (app === 'Google Drive' && tool === 'create_file') return `Creating a ${NEW.find((kind) => args.contentMimeType === `application/vnd.google-apps.${kind}`) ?? 'file'}`
+  const known = Object.hasOwn(DOING, app) ? DOING[app] : {}
+  if (tool && Object.hasOwn(known, tool)) return known[tool]
+  if (Object.hasOwn(FILES, app)) return `${READ.test(tool) ? 'Reading' : 'Working on'} the ${FILES[app].kind}`
+  return known[''] ?? `Working in ${reveal(app)}`
+}
+
+/** What to say while a reply is being made. Nothing while its text comes in or while it waits for the user. */
+export function workingOn(text: string, tools: ToolRun[]): string {
+  if (tools.some((run) => run.status === 'waiting' || run.connect && run.status === 'running')) return ''
+  const step = tools.findLast((run) => run.status === 'running')
+  return step ? doing(step) : text.slice(tools.at(-1)?.at ?? 0).trim() ? '' : 'Thinking'
+}
+
+/** Whether a reply has something to show yet, apart from what the agent is doing. */
+export const hasBody = (text: string, tools: ToolRun[]) => !!text.trim() || tools.some((run) => run.connect || run.status === 'waiting')
+
 /** What a finished reply doesn't show: every step with its tool, input and result, and the model. */
-export function Behind({ id, tools, model }: { id: string; tools: ToolRun[]; model: string }) {
+export function Behind({ id, tools, model, agentId = null }: { id: string; tools: ToolRun[]; model: string; agentId?: string | null }) {
   return (
     <div id={id} className="mt-2 border-l border-line pl-4">
       {tools.map((run) => turnedOn(run) ? <TurnedOn key={run.id} names={turnedOn(run)!} here={!!run.app_id} />
         : isHandoff(run) ? <Handoff key={run.id} run={run} />
+        : run.memory && !isShared(run) ? <Remembered key={run.id} run={run} agentId={agentId} />
         : <ToolCard key={run.id} run={run} />)}
       <p className="py-1 text-xs text-muted [overflow-wrap:anywhere]">{model}</p>
     </div>
   )
 }
 
+const BUBBLE = 'my-2 w-fit max-w-full rounded-3xl bg-raised px-4 py-2.5 first:mt-0 last:mb-0 [&>*+*]:mt-3'
+
 /** A reply as a person would write it: its text, and what needs the user. The steps are in Behind. */
-export function ReplyBody({ text, tools, finished = false }: { text: string; tools: ToolRun[]; finished?: boolean }) {
+export function ReplyBody({ text, tools, agent, finished = false, coming = false }: { text: string; tools: ToolRun[]; agent?: string; finished?: boolean; coming?: boolean }) {
   const box = useRef<HTMLDivElement>(null)
   const focused = useRef(false)
   useLayoutEffect(() => { // an answered question goes away, which must not drop the focus
     if (focused.current && document.activeElement === document.body) box.current?.focus()
   })
-  if (!tools.length) return <Markdown text={text} />
+  if (!tools.length) return text.trim() ? <div className={BUBBLE}><Markdown text={text} coming={coming} /></div> : null
 
+  const asks = tools.some((run) => run.connect || run.status === 'waiting')
   const out: ReactNode[] = []
   let pos = 0
-  const write = (to: number) => {
-    if (text.slice(pos, to).trim()) out.push(<Markdown key={`t${pos}`} text={text.slice(pos, to)} />)
+  let parts: ReactNode[] = [] // of one bubble
+  const write = (to: number, end = false) => { // only the words at the end can be new
+    if (text.slice(pos, to).trim()) parts.push(<Markdown key={`t${pos}`} text={text.slice(pos, to)} coming={coming && !asks && end} />)
     pos = Math.max(pos, to)
+  }
+  const close = () => {
+    if (parts.length) out.push(<div key={`b${out.length}`} className={BUBBLE}>{parts}</div>)
+    parts = []
   }
   for (const run of tools) {
     write(run.at)
+    if (!run.connect && run.status !== 'waiting') continue
     // Only hidden once it is answered, since it still has to tell the page about the new app.
-    if (run.connect) out.push(<div key={run.id} hidden={!['waiting', 'running', 'error'].includes(run.status)}><ConnectCard run={run} /></div>)
-    else if (run.status === 'waiting') out.push(<ToolCard key={run.id} run={run} />)
+    const hidden = !['waiting', 'running', 'error'].includes(run.status)
+    if (!hidden) close()
+    if (run.connect) out.push(<div key={run.id} hidden={hidden} data-question={run.status === 'waiting' ? run.id : undefined}><ConnectCard run={run} /></div>)
+    else out.push(<div key={run.id} data-question={run.id}><Question run={run} agent={agent} /></div>)
   }
-  write(text.length)
+  write(text.length, true)
+  for (const file of finished ? filesOf(text, tools) : []) {
+    parts.push(<p key={file.url} className="text-[15px]"><Link href={file.url} text="">{file.title ? <bdi>{reveal(file.title).replace(/\n/g, ' ')}</bdi> : `Open the ${file.kind}`}</Link></p>)
+  }
+  close()
   return (
     <div ref={box} tabIndex={-1} className="outline-none" onFocus={(e) => { focused.current = e.target !== e.currentTarget }} onBlur={(e) => { if (e.relatedTarget) focused.current = false }}>
       {out}
-      {finished && filesOf(text, tools).map((file) => (
-        <p key={file.url} className="mt-2 text-[15px]">
-          <a className="underline [overflow-wrap:anywhere]" href={file.url} target="_blank" rel="noopener noreferrer">{file.title ? <bdi>{reveal(file.title).replace(/\n/g, ' ')}</bdi> : `Open the ${file.kind}`}</a>
-        </p>
-      ))}
+      {/* What every agent knows from now on, never only in the details. */}
+      {finished && tools.filter(isShared).map((run) => <Remembered key={run.id} run={run} agentId={null} />)}
     </div>
   )
 }

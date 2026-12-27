@@ -1,32 +1,18 @@
+// @ts-expect-error the page has no types for Node, and Vitest empties imported CSS
+import { readFileSync } from 'node:fs'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import type { ToolRun } from './api'
-import { Behind, doing, leftOpen, ReplyBody, ToolCard } from './Tools'
+import { tooSoon } from './NeedsOk'
+import { Behind, doing, leftOpen, Question, ReplyBody, ToolCard, workingOn } from './Tools'
 
-const card = (more: Partial<ToolRun>) => renderToStaticMarkup(createElement(ToolCard, {
-  run: { id: 'r', app: 'Gmail', tool: 'create_draft', args: {}, at: 0, name: 'n', status: 'waiting', result: '', ...more },
-}))
-
-test('a tool that must always ask offers no "Always allow", and says why', () => {
-  const html = card({ can_always_allow: false })
-  expect(html).not.toContain('Always allow')
-  expect(html).toContain('This kind of change in Google asks every time.')
-  expect(html).toContain('Allow once')
-})
-
-test('other tools, and those in older chats, still offer it', () => {
-  for (const html of [card({ can_always_allow: true }), card({})]) {
-    expect(html).toContain('Always allow')
-    expect(html).not.toContain('Google')
-  }
-})
-
-test("Index's own tools say nothing about Google", () => {
-  const html = card({ app: 'Index', tool: 'run_command', args: { command: 'ls' }, can_always_allow: false })
-  expect(html).not.toContain('Always allow')
-  expect(html).not.toContain('Google')
-})
+const card = (more: Partial<ToolRun>, agent = 'Ines') => {
+  const run = { id: 'r', app: 'Gmail', tool: 'create_draft', args: {}, at: 0, name: 'n', status: 'waiting' as const, result: '', ...more }
+  return renderToStaticMarkup(run.status === 'waiting' ? createElement(Question, { run, agent }) : createElement(ToolCard, { run }))
+}
+/** What the question says, without tags. */
+const question = (html: string) => /<p id="[^"]*-question"[^>]*>(.*?)<\/p>/s.exec(html)![1].replace(/<[^>]*>/g, '').replace(/&quot;/g, '"').replace(/&#x27;/g, "'")
 
 const doc = (args: Record<string, unknown>, more: Partial<ToolRun> = {}) => card({ app: 'Google Docs', tool: 'update_doc', args, ...more })
 
@@ -68,8 +54,8 @@ test('a failed call says why without a click, briefly', () => {
 
 test("hidden characters show in Auto review's reason and the tool's name too", () => {
   const html = card({ reason: 'Sends\u202e it.', tool: 'read\u200b_mail' })
-  expect(html).toContain('Auto review: Sends\\u{202e} it.')
-  expect(html.match(/read\\u\{200b\}_mail/g)).toHaveLength(2) // in the title line and on Always allow
+  expect(html).toContain('Auto review: </span>Sends\\u{202e} it.')
+  expect(html.match(/read\\u\{200b\}_mail/g)).toHaveLength(1) // above the input
   expect(html).not.toMatch(/[\u202e\u200b]/)
 })
 
@@ -96,17 +82,38 @@ test('a finished reply is only its text, whatever the agent did for it', () => {
 
 test('what needs the user stands where it happened, and goes once it is answered', () => {
   const html = reply('First. Then.', { at: 6, status: 'waiting' })
-  expect(html.indexOf('First.')).toBeLessThan(html.indexOf('Allow once'))
-  expect(html.indexOf('Allow once')).toBeLessThan(html.indexOf('Then.'))
-  expect(reply('First. Then.', { at: 6, status: 'running' })).not.toContain('Allow once')
+  expect(html.indexOf('First.')).toBeLessThan(html.indexOf('>Yes<'))
+  expect(html.indexOf('>Yes<')).toBeLessThan(html.indexOf('Then.'))
+  expect(reply('First. Then.', { at: 6, status: 'running' })).not.toContain('>Yes<')
+})
+
+test('a reply is one bubble, which only a question divides', () => {
+  const bubbles = (html: string) => html.match(/rounded-3xl/g)?.length ?? 0
+  expect(bubbles(reply('First. Then.', { at: 6 }))).toBe(1)
+  expect(bubbles(reply('First. Then.', { at: 6, status: 'waiting' }))).toBe(2)
+  expect(bubbles(reply('Done.', { made, args: { title: 'Plan' } }))).toBe(1)
+  expect(bubbles(reply('', { status: 'running' }))).toBe(0)
+})
+
+test('the working line stops for text and for a question', () => {
+  const on = (text: string, ...tools: Partial<ToolRun>[]) => workingOn(text, tools.map(run))
+  const search = { app: 'Gmail', tool: 'search_threads', at: 0 }
+  expect(on('')).toBe('Thinking')
+  expect(on('Hello')).toBe('')
+  expect(on('', { ...search, status: 'running' })).toBe('Searching your emails')
+  expect(on('', search)).toBe('Thinking')
+  expect(on('I look.', { ...search, at: 7 })).toBe('Thinking')
+  expect(on('I look. Found it.', { ...search, at: 7 })).toBe('')
+  expect(on('', { ...search, status: 'waiting' })).toBe('')
 })
 
 test('a file it made has one link, unless the text has it already', () => {
   const edit = { app: 'Google Docs', tool: 'update_doc', args: { documentId: 'n1' } }
   const html = reply('Done.', { made, args: { title: 'Plan\u202e' } }, edit, { ...edit, document: { title: '', others: false } })
   expect(html.match(/<a /g)).toHaveLength(1)
-  expect(html).toMatch(/href="https:\/\/docs\.google\.com\/document\/d\/n1\/edit" target="_blank" rel="noopener noreferrer"><bdi>Plan\\u\{202e\}<\/bdi>/)
+  expect(html).toMatch(/href="https:\/\/docs\.google\.com\/document\/d\/n1\/edit" target="_blank" rel="noopener noreferrer"[^>]*>.*<\/svg><\/span><bdi>Plan\\u\{202e\}<\/bdi>/)
   expect(reply('Here: https://docs.google.com/document/d/n1/edit', { made }).match(/<a /g)).toHaveLength(1) // the one in the text
+  expect(reply('Here: `https://docs.google.com/document/d/n1/edit`', { made }).match(/<a /g)).toHaveLength(1) // that one can't be pressed
   expect(reply('[Here](https://evil.example/n1)', { made }).match(/<a /g)).toHaveLength(2)
   expect(reply('', { ...edit, document: { title: '', others: true } })).toContain('Open the document')
   expect(reply('', { app: 'Google Docs', tool: 'read_doc', args: { documentId: 'n1' } })).not.toContain('<a ') // only read
@@ -139,20 +146,17 @@ test('the details show every step with its tool, state and result, and the model
 
 test('while it works, plain words say what it does, never a tool name', () => {
   const says = (app: string, tool: string, args = {}) => doing(run({ app, tool, args }))
-  expect(says('Gmail', 'search_threads')).toBe('reading your mail')
-  expect(says('Google Drive', 'create_file', { contentMimeType: 'application/vnd.google-apps.document' })).toBe('creating a document')
-  expect(says('Google Sheets', 'update_values')).toBe('working on a spreadsheet')
-  expect(says('Notion\u202e', 'some_tool')).toBe('working in Notion\\u{202e}')
-  expect(says('Index', 'some_tool')).toBe('working')
-})
-
-test('an approval for the whole reply says so, and why it is needed', () => {
-  const html = card({ app: 'Google Docs', args: { documentId: 'a' }, can_always_allow: false, for_reply: true, why: 'Not made\u202e here.', document: { title: '<b>Plan\u202e\nx', others: false } })
-  for (const text of ['>Allow for this reply<', ' until this reply ends.', '>&lt;b&gt;Plan\\u{202e}\\nx<', '>Not made\\u{202e} here.<']) expect(html).toContain(text)
-  for (const text of ['Allow once', 'every time', 'Auto review', 'Others may']) expect(html).not.toContain(text)
-  expect(card({ for_reply: true, document: { title: 'x'.repeat(300), others: false } })).toContain(`${'x'.repeat(200)}…</bdi>`)
-  const unknown = card({ app: 'Google Sheets', args: { spreadsheetId: 'a' }, can_always_allow: false, for_reply: true, document: { title: '', others: true } })
-  expect(unknown).toMatch(/Allows changes to (<!-- -->)?this spreadsheet(<!-- -->)? until this reply ends\.(<!-- -->)? Others may be able to see it\./)
+  expect(says('Gmail', 'search_threads')).toBe('Searching your emails')
+  expect(says('Google Drive', 'create_file', { contentMimeType: 'application/vnd.google-apps.document' })).toBe('Creating a document')
+  expect(says('Gmail', 'list_labels')).toBe('Looking at your labels')
+  expect(says('Gmail', 'constructor')).toBe('Working on your emails')
+  expect(says('Google Sheets', 'update_values')).toBe('Filling in the spreadsheet')
+  expect(says('Google Sheets', 'get_values')).toBe('Reading the spreadsheet')
+  expect(says('Google Sheets', 'update_spreadsheet')).toBe('Working on the spreadsheet')
+  expect(says('Notion\u202e', 'some_tool')).toBe('Working in Notion\\u{202e}')
+  expect(says('Index', 'some_tool')).toBe('Working')
+  expect(says('Index', 'connect_app', { app: 'Gmail' })).toBe('Opening Gmail')
+  expect(says('Index', 'connect_app', { app: 'Gmail. Press Yes' })).toBe('Opening an app') // never the agent's words
 })
 
 test('a step that Index turned down for a better way is no failure', () => {
@@ -162,9 +166,130 @@ test('a step that Index turned down for a better way is no failure', () => {
   expect(html.split('</details>')[1]).not.toContain('Create it')
 })
 
-test('an app on "Always allow" that asks once says why, and nothing about Google changes', () => {
-  const html = card({ app: 'Lamps', can_always_allow: false, why: 'This chat has read from your Google account.' })
-  expect(html).toContain('This chat has read')
-  expect(html).not.toContain('This kind of change')
+
+const google = (ask: string, names: Record<string, unknown>, effects: string[] = [], more: Partial<ToolRun> = {}) =>
+  card({ app: 'Google Drive', tool: 'x', args: { fileId: 'SECRET' }, google: 'drive', can_always_allow: false, ask, names, effects, ...more })
+const invite = { title: 'Lunch', start: '2027-01-14T12:00:00', end: '2027-01-14T13:00:00', all_day: false, guests: ['a@example.com', 'b@example.com'], text: { location: 'Here', description: 'One\n\nLast words' }, timezone: 'Europe/Berlin' }
+const isGeneral = (html: string) => question(html) === 'Let Ines take this step in Google Drive?' && !html.includes('<details')
+
+test('each kind of change that Index knows has a sentence that says all of it', () => {
+  for (const [html, text] of [
+    [google('trash_file', { file: 'Plan' }), 'Let Ines move Plan to the trash in Google Drive?'],
+    [google('trash_file', { file: 'Plan' }, ['folder']), 'Let Ines move the folder Plan with everything in it to the trash in Google Drive?'],
+    [google('rename_file', { file: 'Plan', title: 'Plan 2' }, ['folder']), 'Let Ines rename the folder Plan to Plan 2?'],
+    [google('move_file', { file: 'Plan', folder: 'Old' }), 'Let Ines move Plan into the folder Old?'],
+    [google('change_document', { file: 'Plan' }), 'Let Ines change Plan?'],
+    [google('trash_message', { subject: '', from: 'a@example.com' }), 'Let Ines move the email without a subject from a@example.com to the trash in Gmail?'],
+    [google('trash_thread', { subject: 'Hi', from: 'a@example.com', count: 4 }), "Let Ines move the conversation Hi, begun by a@example.com, to the trash in Gmail? That's 4 emails."],
+    [google('invite', invite), 'Let Ines invite 2 guests to Lunch?'],
+  ]) {
+    expect(question(html)).toBe(text)
+    expect(html).toContain('<details') // the whole input is one click away
+    expect(html).not.toContain('Always allow')
+  }
 })
 
+test('anything unknown or missing gets the general question, with the input open', () => {
+  for (const html of [
+    google('trash_all', { file: 'Plan' }), google('toString', {}), google('trash_file', {}), google('trash_file', { file: 5 }), google('rename_file', { file: 'Plan' }),
+    google('trash_file', { file: 'Plan' }, ['shared', 'new_effect']), google('trash_file', { file: 'Plan' }, ['toString']), google('trash_file', { file: 'Plan' }, [], { google: undefined }),
+    google('trash_file', { file: 'Plan', owner: 'Bo' }), google('trash_file', { file: 'Plan' }, [], { effects: undefined }), google('trash_file', { file: 'Plan' }, 'folder' as never), google('trash_file', null as never), google('trash_file', 'Plan' as never),
+    google('trash_thread', { subject: 'Hi', from: 'a@example.com' }), google('invite', { ...invite, guests: [5] }), google('invite', { ...invite, text: { other: 'x' } }), google('invite', { ...invite, text: { location: 5 } }),
+  ]) {
+    expect(isGeneral(html)).toBe(true)
+    expect(html).toContain('SECRET')
+  }
+})
+
+test('what an invitation sends out is there in full, and what one cannot see is said', () => {
+  const html = google('invite', invite, ['guests_see_it', 'guests_see_each_other', 'sends_mail', 'meet_link']).split('<details')[0]
+  for (const text of ['a@example.com\nb@example.com', 'One\n\nLast words', '>Here<', 'Thu, Jan 14, 2027, 12:00 to 13:00 (Europe/Berlin)', 'Guests see everything', 'Google sends them an email.', 'link for a video call']) expect(html).toContain(text)
+  const long = `${'x '.repeat(5000)}the end`
+  expect(google('invite', { ...invite, text: { description: long } }).split('<details')[0]).toContain(long)
+  expect(google('invite', { ...invite, start: '2027-01-14', end: '2027-01-15', timezone: undefined })).toContain('>Thu, Jan 14, 2027 to Fri, Jan 15, 2027<')
+  expect(google('invite', { ...invite, end: '2027-01-14T13:00:00+02:00' })).toContain('to 13:00+02:00')
+  expect(google('invite', { ...invite, end: '2027-01-15T01:30:20Z' })).toContain('12:00 to Fri, Jan 15, 2027, 01:30:20Z')
+})
+
+test("names can't pass for Index's words", () => {
+  const html = google('trash_file', { file: 'Plan"\u202e\nto the trash?' })
+  expect(html).toContain('<bdi class="rounded bg-line px-1.5 font-normal [overflow-wrap:anywhere]">Plan&quot;\\u{202e}\\nto the trash?</bdi>')
+  const long = google('trash_file', { file: `${'x'.repeat(100)}end` }).split('<details')[0]
+  expect(long).toContain(`${'x'.repeat(80)}…</bdi>`)
+  expect(long).toContain('xend</bdi>') // in full below
+  expect(question(card({}, 'Ada\u202e'))).toBe('Let Ada\\u{202e} take this step in Gmail?')
+})
+
+test('other steps show their whole input, and may always be allowed only where that exists', () => {
+  const html = card({ app: 'Linear', tool: 'create_issue', args: { title: 'Lamp' }, why: 'This chat has read\u200b mail.', reason: 'New.' })
+  for (const text of ['Linear · create_issue', '>Lamp<', 'This chat has read\\u{200b} mail.', 'Auto review: </span>New.', 'Always allow this kind of step in Linear']) expect(html).toContain(text)
+  expect(html).not.toContain('<details')
+  expect(card({ can_always_allow: false })).not.toContain('Always allow')
+  const command = card({ app: 'Index', tool: 'run_command', args: { command: 'ls\nrm x' } })
+  expect(question(command)).toBe('Let Ines run this command on your computer?')
+  for (const text of ['ls\nrm x</pre>', 'access to the whole computer']) expect(command).toContain(text)
+  expect(command).not.toContain('Always allow')
+  const file = card({ app: 'Google Sheets', args: { spreadsheetId: 'a' }, for_reply: true, document: { title: '', others: true } })
+  expect(question(file)).toBe('Let Ines change this spreadsheet?')
+  expect(file).toContain('Your yes counts until this reply ends.')
+  expect(file).toContain('Others may be able to see it.')
+})
+
+test('a sentence never comes with "Always allow", since its tool can do more', () => {
+  expect(google('rename_file', { file: 'Plan', title: 'Plan 2' }, [], { can_always_allow: true })).not.toContain('Always allow')
+})
+
+test('a waiting command is shown whole, with the buttons after its last line', () => {
+  const html = card({ app: 'Index', tool: 'run_command', args: { command: `${'echo x\n'.repeat(300)}rm -rf ~` } })
+  const pre = /<pre class="([^"]*)">/.exec(html)![1]
+  expect(pre).not.toMatch(/max-h|overflow/)
+  expect(html.indexOf('rm -rf ~')).toBeLessThan(html.indexOf('>Yes<'))
+})
+
+test("the icon stands on Index's questions and nowhere in a reply, and a quote has no line like theirs", () => {
+  const css: string = readFileSync(new URL('./index.css', import.meta.url), 'utf8')
+  expect(/\.prose blockquote \{([^}]*)\}/.exec(css)![1]).not.toMatch(/border|shadow|background|outline/)
+  for (const html of [card({}), google('trash_file', { file: 'Plan' }), card({ app: 'Index', tool: 'run_command', args: { command: 'ls' } })]) {
+    expect(html).toMatch(/<svg[^>]*lucide-shield[^>]*aria-hidden="true"[^>]*>.*?<\/svg>Needs your OK</)
+  }
+  expect(card({ status: 'done' })).not.toContain('lucide-shield')
+  expect(reply('> Needs your OK <svg class="lucide-shield"></svg> 🛡️', {})).not.toMatch(/<svg|Shield/)
+})
+
+test('a double click answers one question, not also the next one in its place', () => {
+  vi.useFakeTimers({ toFake: ['performance'] })
+  const shown = performance.now()
+  expect(tooSoon(shown)).toBe(true)
+  vi.advanceTimersByTime(499)
+  expect(tooSoon(shown)).toBe(true)
+  vi.advanceTimersByTime(1)
+  expect(tooSoon(shown)).toBe(false)
+  vi.useRealTimers()
+})
+
+test('a memory for all agents stands in the reply in full, and can be deleted there', () => {
+  const memory = (shared: boolean, args: Record<string, unknown> = {}, more: Partial<ToolRun> = {}) =>
+    ({ app: 'Index', tool: 'remember', args: { content: 'Tea\u202e, not\ncoffee', ...args }, memory: { id: 'm1', shared }, ...more })
+  const html = reply('Noted.', memory(true, { shared: true }))
+  for (const text of ['Saved for all agents: ', 'Tea\\u{202e}, not\ncoffee', 'aria-label="Delete from memory"']) expect(html).toContain(text)
+  expect(html.indexOf('Noted.')).toBeLessThan(html.indexOf('Saved for'))
+  const long = `${'x '.repeat(900)}the end`
+  expect(reply('', memory(true, { content: long }))).toContain(long)
+  expect(reply('', memory(true, {}, { memory: undefined, status: 'error' }))).not.toContain('Saved') // nothing was saved
+  const stopped = renderToStaticMarkup(createElement(ReplyBody, { text: '', finished: true, tools: [run(memory(true)), run({ id: 't2', status: 'stopped', skipped: true })] }))
+  expect(stopped).toContain('Saved for all agents: ')
+  // Its own ones are only in the details. The backend also reads 0 and "false" as a no.
+  for (const shared of [false, undefined, 0, 'false']) {
+    expect(reply('Noted.', memory(false, { shared }))).not.toContain('coffee')
+    expect(renderToStaticMarkup(createElement(Behind, { id: 'b', model: 'x', tools: [run(memory(false, { shared }))] }))).toContain('Saved to its memory: ')
+  }
+})
+
+test('only words after the last step fade in, and none while a question is open', () => {
+  const html = (...tools: Partial<ToolRun>[]) => renderToStaticMarkup(createElement(ReplyBody, { text: 'First. Then.', tools: tools.map(run), coming: true }))
+  const word = (w: string) => `<span class="appear">${w}</span>`
+  expect(html()).toContain(word('First.'))
+  expect(html({ at: 6, status: 'running' })).not.toContain(word('First.'))
+  expect(html({ at: 6, status: 'done' })).toContain(word('Then.'))
+  expect(html({ at: 6, status: 'waiting' })).not.toContain('class="appear"')
+})

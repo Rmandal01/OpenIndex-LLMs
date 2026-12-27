@@ -188,6 +188,19 @@ def test_only_connect_is_a_yes_and_a_no_lasts_for_the_reply(index, talk, lamp, d
     assert reply.end()["status"] == "denied"
 
 
+def test_a_no_to_an_app_that_is_connected_says_so(index, talk, lamp):  # noqa: F811
+    app = add_app(index, lamp)
+    reply = talk([ask()], [ask()], ["ok"])
+    reply.answer("deny")
+    again, first = reply.end(), reply.saved()[0]
+    assert first["result"] == "Gmail is connected to Index, but the user said no to turning it on for you."
+    assert "turn on Gmail for you, which is connected to Index" in again["result"] and apps_of(index, talk.agent) == []
+    index.app.state.scheduler.runs.apps.challenges[app] = None  # the user has to sign in again
+    reply = talk()
+    reply.answer("deny")
+    assert reply.end()["result"] == "Index asked them about connecting Gmail, and they said no."
+
+
 def test_no_setting_answers_for_the_user(index, talk, monkeypatch):
     async def never(*_):
         raise AssertionError("Auto review was asked")

@@ -68,8 +68,9 @@ CHANGES = {  # the tools that change a document: where its id is, and the other 
     ("sheets", "insert_dimension"): ("spreadsheetId", {"sheetId", "dimension", "startIndex", "endIndex", "inheritFromBefore"}),
     ("sheets", "batch_clear_values"): ("spreadsheetId", {"ranges"}),
 }
-# These always do the one thing that their name says, to what their only argument names. The page asks about them in words of its own.
-ASKS = {"drive": {"trash_file": "fileId"}, "gmail": {"trash_message": "messageId", "trash_thread": "threadId"}}
+# In a chat with one agent, no reply names it. In a group, a reply without a name is by an agent that was deleted
+OWN_REPLY = ("(m.agent_id = ? OR m.agent_id IS NULL "
+             "AND NOT EXISTS (SELECT 1 FROM conversation_agents c WHERE c.conversation_id = m.conversation_id))")
 # Their answers hold only what the agent sent, ids, links and counts, so nothing that others may have written. Updates of events and
 # drafts aren't here: they answer with all of it, as it is by now
 OWN_WORDS = CREATES | CHANGES.keys() | {("gmail", "create_label")}
@@ -113,7 +114,7 @@ def marks(conversation_id: str) -> tuple[bool, bool]:
 
 
 def remembers(agent_id: str, conversation_id: str) -> None:
-    """The agent saved something in this chat, and takes it into all of its others."""
+    """The agent saved something in this chat. Only for older versions of Index: this one reads the marks of the memories."""
     with connect() as db:
         db.execute(
             "UPDATE agents SET saw_private = max(agents.saw_private, c.saw_private), saw_outside = max(agents.saw_outside, c.saw_outside) "
@@ -180,15 +181,11 @@ class Alone:
         self.agreed: set[str] = set()  # by the user, for this reply
         self.checked: dict[str, bool] = {}  # whether only the user can see a file
         self.hinted = False
+        self.rights: dict[str, set] = {}  # what the last card for moving a file was based on
         with connect() as db:
-            row = db.execute("SELECT saw_private, saw_outside FROM agents WHERE id = ?", (agent_id,)).fetchone()
-        if row and any(row):  # what it remembers is part of every chat it is in
+            row = db.execute("SELECT max(saw_private), max(saw_outside) FROM memories WHERE agent_id = ?", (agent_id,)).fetchone()
+        if any(row):  # what it remembers is part of every chat it is in
             saw(conversation_id, *row)
-
-    def asks(self, app_id: str | None, tool: str, args: dict) -> str | None:
-        """The name of a tool in ASKS, if it's really Google's and called as we know it. An app's name says nothing about that."""
-        known = ASKS.get(NAMES.get(self.apps.url(app_id)), {}) if app_id else {}
-        return tool if tool in known and [*args] == [known[tool]] else None
 
     async def judge(self, app_id: str, tool: str, args: dict) -> Verdict:
         if not on():
@@ -217,6 +214,10 @@ class Alone:
         """Whether Auto review may not decide what Index's own tools ask for: memories, routines and messages take what this
         chat has seen into others."""
         return on() and any(marks(self.conversation_id))
+
+    def may_share(self, args: dict, by_user: bool) -> bool:
+        """Whether it may save a memory for every agent without asking. `by_user` is whether they began the turn."""
+        return args.get("shared") is True and by_user and on() and not any(marks(self.conversation_id))
 
     def agree(self, verdict: Verdict) -> None:
         if verdict.covers:
@@ -248,12 +249,12 @@ class Alone:
             return "now" if now[0].get("alone") else "before"
         with connect() as db:
             saved = db.execute(
-                "SELECT tools FROM messages WHERE conversation_id = ? AND (agent_id IS NULL OR agent_id = ?) AND instr(tools, ?)",
+                f"SELECT tools FROM messages m WHERE conversation_id = ? AND {OWN_REPLY} AND instr(tools, ?)",
                 (self.conversation_id, self.agent_id, id),
             ).fetchall()
         return "before" if any(r.get("made", {}).get("id") == id for m in saved for r in json.loads(m["tools"])) else None
 
-    async def _look(self, app_id: str, tool: str, args: dict) -> dict:
+    async def look(self, app_id: str, tool: str, args: dict) -> dict:
         """Index's own look at something. Empty if it didn't work."""
         kept: list[dict] = []
         try:
@@ -263,17 +264,17 @@ class Alone:
             pass
         return kept[0] if kept else {}
 
-    async def _drive(self, tool: str, file_id: str) -> dict:
+    async def drive(self, tool: str, file_id: str, **more: bool) -> dict:
         """Asks Drive. It has to be connected, but not turned on for this agent."""
         with connect() as db:
             row = db.execute("SELECT id FROM apps WHERE url = ? ORDER BY created_at", (GOOGLE_URLS["drive"],)).fetchone()
         if not row or row["id"] in self.apps.challenges or await self.apps.google_covers(GOOGLE_URLS["drive"]):
             return {}
-        return await self._look(row["id"], tool, {"fileId": file_id})
+        return await self.look(row["id"], tool, {"fileId": file_id, **more})
 
     async def _private(self, file_id: str) -> bool:
         if file_id not in self.checked:
-            found = (await self._drive("get_file_permissions", file_id)).get("permissions")
+            found = (await self.drive("get_file_permissions", file_id)).get("permissions")
             self.checked[file_id] = isinstance(found, list) and [(p.get("type"), p.get("role")) for p in found] == [("user", "owner")]
         return self.checked[file_id]
 
@@ -290,7 +291,7 @@ class Alone:
             return Verdict()
         if id in self.agreed or await self._own(id):
             return Verdict(True)
-        title = (await self._drive("get_file_metadata", id)).get("title")
+        title = (await self.drive("get_file_metadata", id)).get("title")
         title = " ".join(title.split())[:200] if isinstance(title, str) else ""
         return Verdict(card={"for_reply": True, "document": {"title": title, "others": not await self._private(id)}}, covers=id)
 
@@ -317,7 +318,7 @@ class Alone:
         made = self._made(args.get("eventId"))
         if made != "before":
             return made == "now"
-        event = await self._look(app_id, "get_event", {"eventId": args["eventId"]})  # the user may have invited someone since
+        event = await self.look(app_id, "get_event", {"eventId": args["eventId"]})  # the user may have invited someone since
         return event.get("id") == args["eventId"] and not event.get("attendees")
 
     def _mail(self, tool: str, args: dict) -> bool:

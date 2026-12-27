@@ -111,9 +111,10 @@ dialog::backdrop { background: rgb(0 0 0 / 0.5); }
 .prose li > :is(ul, ol) { margin-top: 0.35em; }
 .prose li::marker { color: var(--muted); }
 .prose .contains-task-list { list-style: none; padding-left: 0; }
-.prose a { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--muted); }
-.prose a:hover { text-decoration-color: currentColor; }
-.prose blockquote { padding-left: 1em; border-left: 1px solid var(--muted); color: var(--muted); }
+.link { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; text-decoration-color: color-mix(in srgb, var(--fg) 25%, transparent); overflow-wrap: anywhere; }
+.link:hover { text-decoration-color: currentColor; }
+/* No line at the side, so that it looks less like Index's own questions, see Question in Tools.tsx. */
+.prose blockquote { padding-left: 1.4em; color: var(--muted); }
 .prose hr { border-color: var(--line); }
 .prose code { font-family: var(--font-mono); font-size: 0.88em; }
 .prose :not(pre) > code { background: var(--line); border-radius: 4px; padding: 0.15em 0.35em; }
@@ -130,6 +131,26 @@ dialog::backdrop { background: rgb(0 0 0 / 0.5); }
 .hljs-deletion { text-decoration: line-through; color: var(--muted); }
 .hljs-addition { font-weight: 650; }
 
+/* What opens fades in where it stands, so no button moves under the pointer. Only text rises a little.
+   What the user agrees to is there at once. */
+@media (prefers-reduced-motion: no-preference) {
+  .appear, dialog[open]:not([role=alertdialog], [aria-labelledby=consent-title]), dialog[open]:not([role=alertdialog], [aria-labelledby=consent-title])::backdrop { animation: appear 160ms ease-out; }
+  .rise { animation: appear 180ms ease-out, rise 180ms ease-out; }
+  .press { transition: opacity 160ms ease-out; }
+  .press > svg { transition: transform 120ms ease-out; }
+  .press:active:not(:disabled) > svg { transform: scale(0.8); } /* not the button, which would lose a press at its edge */
+}
+@keyframes appear { from { opacity: 0; } }
+@keyframes rise { from { transform: translateY(4px); } }
+
 .waiting { animation: waiting 1.4s ease-in-out infinite; }
 @keyframes waiting { 50% { opacity: 0.35; } }
-@media (prefers-reduced-motion: reduce) { .waiting { animation: none; } }
+/* What an agent does now: light runs through the words. */
+.shimmer { color: transparent; background: linear-gradient(100deg, var(--muted) 40%, var(--fg) 50%, var(--muted) 60%) 100% 0 / 250% 100%; background-clip: text; animation: shimmer 2.2s linear infinite; }
+@keyframes shimmer { to { background-position: -50% 0; } }
+.sway { animation: sway 1.1s ease-in-out infinite alternate; }
+@keyframes sway { from { transform: rotate(-7deg); } to { transform: rotate(7deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .waiting, .sway { animation: none; }
+  .shimmer { animation: none; color: var(--muted); background: none; }
+}

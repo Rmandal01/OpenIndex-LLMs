@@ -6,7 +6,7 @@ import { useCallback, useRef, useState } from 'react'
 import { hosted, type Agent, type Conversation } from './api'
 import type { View } from './App'
 import { Avatar } from './Avatar'
-import { groupByDate } from './format'
+import { excerpt, groupByDate } from './format'
 import { Menu, menuAt, type MenuAt, type MenuItem } from './Menu'
 
 /** Named groups in alphabetical order, then everything else. */
@@ -41,14 +41,14 @@ function Status({ activity, compact = false }: { activity: Conversation['activit
   if (!activity) return null
   const waiting = activity === 'waiting'
   return (
-    <span className={`flex flex-none items-center gap-1 ${compact ? 'text-center text-[11px] leading-tight' : 'text-xs'} ${!waiting ? 'text-muted' : compact ? 'font-medium text-fg' : 'rounded-full bg-fg px-2 py-0.5 font-medium text-bg'}`}>
+    <span key={activity} className={`appear flex flex-none items-center gap-1 ${compact ? 'text-center text-[11px] leading-tight' : 'text-xs'} ${!waiting ? 'text-muted' : compact ? 'font-medium text-fg' : 'rounded-full bg-fg px-2 py-0.5 font-medium text-bg'}`}>
       {!compact && !waiting && <LoaderCircle size={12} className="motion-safe:animate-spin" aria-hidden />}
       {waiting ? 'Needs approval' : 'Working'}
     </span>
   )
 }
 
-const Unread = () => <span className="size-2 flex-none rounded-full bg-fg" role="img" aria-label="Unread reply" />
+const Unread = () => <span className="appear size-2 flex-none rounded-full bg-fg" role="img" aria-label="Unread reply" />
 
 export interface SidebarActions {
   patchAgent: (id: string, patch: { pinned?: boolean; hidden?: boolean; group_name?: string }) => void
@@ -193,7 +193,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
         <Avatar agent={a} size={size} />
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-2"><span className="min-w-0 flex-1 truncate font-medium">{a.name}</span><Status activity={activityOf(a)} /></span>
-          <span className="flex items-center gap-2"><span className="min-w-0 flex-1 truncate text-xs text-muted">{a.preview ?? (a.label || 'No messages yet')}</span>{a.unread && <Unread />}</span>
+          <span className="flex items-center gap-2"><span key={activityOf(a) ? 'working' : a.preview} className="appear min-w-0 flex-1 truncate text-xs text-muted">{a.preview == null ? a.label || 'No messages yet' : excerpt(a.preview)}</span>{a.unread && <Unread />}</span>
         </span>
       </button>
       {more(a.name, agentMenu(a))}

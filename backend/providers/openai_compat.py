@@ -146,6 +146,7 @@ class OpenAICompatible:
                                 yield part
                             return
                     waits += 1
+                    logging.getLogger(__name__).warning("Too many requests for %s: waiting %d seconds", model, wait)
                     await asyncio.sleep(wait)
         except httpx.HTTPError as e:
             raise ProviderError(f"Lost the connection to {self.name}") from e

@@ -90,7 +90,7 @@ def test_what_a_result_says_stays_in_the_result(client, calculator, monkeypatch)
             db.execute("DELETE FROM messages WHERE seq > 2")
 
 
-def test_a_provider_that_refuses_earlier_calls_gets_a_record(client, calculator, monkeypatch):  # noqa: F811
+def test_a_provider_that_refuses_earlier_calls_gets_a_record(client, calculator, monkeypatch, caplog):  # noqa: F811
     cid, _ = calculator
     save(cid, "Do it", role="user")
     save(cid, "Done.", run(status="denied", result="No"))
@@ -103,6 +103,8 @@ def test_a_provider_that_refuses_earlier_calls_gets_a_record(client, calculator,
     fake = FakeProvider(["ok"])
     drive(cid, "And now?", fake, monkeypatch)  # known by now
     assert len(fake.calls) == 1 and not any(m.calls for m in fake.calls[0][1]) and chat.RECORDS in fake.calls[0][0]
+    logged = [r.getMessage() for r in caplog.records if "backend" in r.name]
+    assert logged == ["m (FakeProvider) takes no calls from earlier replies, so it gets a record of them"]
 
 
 @pytest.mark.parametrize("rounds, requests", [

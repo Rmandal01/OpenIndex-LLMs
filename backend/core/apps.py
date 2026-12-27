@@ -889,6 +889,11 @@ class Apps:
         c = self.live.get(app_id)
         return bool(c and c.client) and _only_reads(c, tool)
 
+    def destroys(self, app_id: str, tool: str) -> bool:
+        """Whether the app itself says that this tool may delete or overwrite something."""
+        c = self.live.get(app_id)
+        return bool(c) and any(t.name == tool and t.annotations and t.annotations.destructive_hint is True for t in c.tools)
+
     def can_always_allow(self, app_id: str, tool: str) -> bool:
         """Whether the user may allow this tool for good. Of Google's, only those that change nothing, as far as is
         known now: an app that isn't open, or a tool that doesn't say so, can't be."""

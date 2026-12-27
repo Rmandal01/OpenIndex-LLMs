@@ -59,6 +59,9 @@ export function download(filename: string, text: string) {
   URL.revokeObjectURL(a.href)
 }
 
+/** The start of a message on one line, without the marks of its formatting. The text may begin or end within a link. */
+export const excerpt = (text: string) => reveal(text.slice(0, 400).replace(/!?\[([^[\]]*)\]\([^()\s]*(\)|…?$)/g, '$1').replace(/^([^[\]]*)\]\([^()\s]*\)/, '$1').replace(/!?\[([^[\]]*)$/, '$1').replace(/^\s*(#+|>|[-*]) +/gm, '').replace(/\*\*|`+/g, '').replace(/\s+/g, ' ').trim())
+
 /** Shows characters that are invisible or reorder text, so what the user approves can't look like something else. */
 export const reveal = (text: string) =>
   text.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\u115f\u1160\u3164\uffa0]/gu, (c) => (c === '\n' || c === '\t' ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`))

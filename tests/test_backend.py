@@ -244,9 +244,10 @@ LIMITING = "X is limiting how often you can ask. Wait a minute and try again."
     ([httpx.Response(429, headers={"Retry-After": "5"}, json={"error": {"message": "Slow down"}})], [6]),
     ([httpx.Response(429, json={"error": {"message": "Quota exceeded. Please retry in 12.25s."}})], [13.25]),
 ])
-def test_too_many_requests_are_sent_again_after_the_wait_that_was_asked_for(waits, answers, waited):
+def test_too_many_requests_are_sent_again_after_the_wait_that_was_asked_for(waits, answers, waited, caplog):
     left = [*answers, FINE]
     assert collect(lambda _: left.pop(0)) == ["Hi"] and waits == waited
+    assert [r.getMessage() for r in caplog.records if "backend" in r.name] == [f"Too many requests for m: waiting {int(s)} seconds" for s in waited]
 
 
 @pytest.mark.parametrize("answer, asked, message", [

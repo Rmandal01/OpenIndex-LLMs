@@ -107,7 +107,7 @@ function History({ runs, timezone }: { runs: RoutineRun[]; timezone: string }) {
       <ul className="mt-2 flex flex-col gap-2">
         {runs.map((run) => (
           <li key={run.id} className="flex gap-2">
-            {run.status === 'running' ? <LoaderCircle size={14} className="mt-0.5 flex-none animate-spin text-muted" />
+            {run.status === 'running' ? <LoaderCircle size={14} className="mt-0.5 flex-none motion-safe:animate-spin text-muted" />
               : run.status === 'failed' ? <CircleAlert size={14} className="mt-0.5 flex-none text-red-400 [[data-theme=light]_&]:text-red-700" />
               : <Check size={14} className="mt-0.5 flex-none text-muted" />}
             <span className="min-w-0 break-words"><span className="text-muted">{when(run.started_at, timezone)}</span> {RESULT[run.status]}{run.error && `: ${run.error}`}</span>

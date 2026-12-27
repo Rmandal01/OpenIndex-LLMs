@@ -28,7 +28,7 @@ A few old places still use 20 or 28 for space. New code doesn't.
 
 ## Controls
 
-- One filled button for each card, dialog or section at most. It stands last, at the right.
+- One filled button for each card, dialog or section at most. It stands last, at the right. Only in Index's questions does it stand first, at the left.
 - On touch screens a control really has its 44 px. No invisible areas, which could overlap.
 - On and off is a `Switch` beside the setting's name. It applies at once.
 - What can't be undone asks again: in place (`ConfirmButton`), or in a dialog if it is serious.
@@ -39,8 +39,19 @@ A few old places still use 20 or 28 for space. New code doesn't.
 
 - Focus: a 2 px ring that nothing covers. Index never puts it on "Allow" or "Delete" by itself.
 - Needs you: the filled pill "Needs approval". Nothing else in the sidebar is filled.
-- Working: a small spinner and a word. With reduced motion, nothing moves that doesn't have to.
+- Working: in a chat, the line described under Motion. Elsewhere, a small spinner and a word.
 - Empty: one sentence that says what goes there. Error: next to what failed, with what to do now.
+
+## Motion
+
+Motion shows that something is new or that an agent is working. It never makes anyone wait.
+
+- Only `opacity` and `transform` change, for 120 to 220 ms, with `ease-out`. The working line and spinners are the exceptions: they run until the work is done.
+- Each thing comes in once, when it is new. Nothing comes in when a chat is opened, however much is in it.
+- The working line is one line: the agent's small face, swaying, and a few words for the current step. Light runs through the words, which change with each step.
+- A reply comes out evenly, word by word, however unevenly it arrives. A new word fades in for 0.2 seconds. When the reply ends, the rest follows within 0.3 seconds; when it stops or fails, at once. A link appears only when it is whole, together with the place it leads to.
+- Index's questions never move or fade in. They stand there at once, and so do their buttons. No question waits for an animation or for text that is still coming out. When one appears, the text before it is shown in full at once, and nothing above it changes its height while it is open.
+- With reduced motion nothing moves: things are there at once, the face and the light stand still, spinners don't turn, and scrolling jumps. The words still say what happens.
 
 ## Narrow windows
 
@@ -48,4 +59,14 @@ Check 1280, 768 and 390 px in both themes. Nothing scrolls sideways. If text and
 
 ## Approval cards
 
-The question stands first, in Index's own words. Text from outside (titles, names, reasons) never becomes part of it and never looks like Index: it stands below, in its own box, or with a label such as "Auto review:". The names of the agent and the app may stand in the question, shortened if they are long. The app, the exact name of the tool, the warnings and the whole input stay visible while the card waits, and one can see when there is more to scroll. A fixed sentence says the most that can happen, never less, and the backend decides when it applies. No button gets the focus by itself. When buttons stack, Deny is at the bottom. Every change here needs a security review.
+Index asks in the conversation, in its own words: "Let Ines rename Trip notes to Trip notes 2?" The shield icon before "Needs your OK" and the buttons are the mark of such a question, because no reply can make them. The icon stands nowhere else in the page. The line at the side is decoration: a formula can draw one.
+
+The input may be folded away only if Index's sentence says everything that is in it. The backend decides that, by the tool's address, its exact name and every argument, and looks up the names itself. The page has a fixed sentence for each kind of question. If anything is missing or unknown, the general question comes, with the app, the exact name of the tool and the whole input open. A command is always shown whole, never cut or scrolled inside a box, with the buttons after its last line.
+
+Visible without a click: what is done and to what, everyone it goes to, everything that leaves the user's account in full, how much is affected, effects one can't see, warnings and reasons, and how long a yes counts. A fixed sentence says the most that can happen, never less.
+
+Names and text from outside go through reveal() and stand in a `<bdi>`. In a question, each name has its own background and is cut at 80 characters, with the full name below. Other text from outside has a label such as "Auto review:".
+
+Only the buttons are a yes. "Always allow" never stands beside a sentence, because one tool can do more than the sentence says. No button gets the focus by itself, and none answers in the first half second, so a double click can't answer two questions. Yes stands before No.
+
+Every change here needs a security review.

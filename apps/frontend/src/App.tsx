@@ -137,7 +137,7 @@ export function App({ initial }: { initial: Initial }) {
   const starting = useRef<Promise<string> | null>(null) // the conversation being created, which a second quick message goes to as well
   useEffect(() => { starting.current = null }, [view])
   /** Sends to the open conversation, creating it on the first message. */
-  const submit = async (turn: { content?: string; from?: string }) => {
+  const submit = async (turn: { content?: string; from?: string; replyTo?: string }) => {
     if (view.page !== 'chat' || !model) return false
     let id = view.id
     if (!id) {
@@ -376,7 +376,7 @@ export function App({ initial }: { initial: Initial }) {
             id={view.id} title={conversation?.title ?? ''} conversation={conversation ?? null} inset={narrow || !sidebar}
             agent={agents.find((a) => a.id === agentId) ?? null} agents={agents} members={members}
             providers={providers} models={models} model={model}
-            onModel={chooseModel} onSend={submit}
+            onModel={chooseModel} onSend={submit} onSeen={markRead}
             onAgent={newChat} onEditAgent={(id) => setView({ page: 'agents', id })} onEditGroup={() => setGrouping(conversation!)}
             onConnect={() => setConnecting('models')} guest={guest}
           />

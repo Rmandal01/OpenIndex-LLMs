@@ -41,6 +41,7 @@ export interface Message {
   source: 'user' | 'routine' | 'agent' // who a 'user' message came from
   source_name: string | null
   seq?: number // once it is saved
+  reply_to_id?: string | null // the earlier message it answers
 }
 /** One tool call made while writing a reply. `at` is where in the reply's text it happened. */
 export interface ToolRun {
@@ -56,8 +57,12 @@ export interface ToolRun {
   alone?: boolean // it ran without a card, because the user lets agents work on their own
   app_id?: string // with `alone`: the app was only loaded for this chat, not turned on for the agent
   also?: string[] // more apps that were turned on with the one that connect_app was called for
+  memory?: { id: string; shared: boolean } // what `remember` saved, for every agent or only for itself. It may have been deleted since
   made?: { id: string; kind: string } // what it created in a Google app: 'document', 'event' and so on
   can_always_allow?: boolean // false: it asks every time. Missing in older chats
+  google?: string // which of Google's own apps it is: 'drive', 'docs', 'sheets', 'slides', 'gmail' or 'calendar'
+  ask?: string // the question that covers the whole call, with the names Index looked up for it, and effects one can't see
+  names?: Record<string, unknown>; effects?: string[]
   connect?: { name: string; agent: string; connected: boolean; always_allow?: string[]; google?: string[] } // asks to connect an app; always_allow: tools that already run without asking; google: the apps its sign-in at Google covers, if it needs one
   sign_in?: { id: string; url: string } // while a hosted Index waits for the user to sign in to that app
   detail?: string // why connecting it failed, for the user
@@ -217,7 +222,7 @@ export async function* jsonLines<T>(stream: ReadableStream<Uint8Array>): AsyncGe
 
 export async function chat(
   conversationId: string,
-  body: { provider_id: string; model: string; content?: string; from_id?: string; seen: number },
+  body: { provider_id: string; model: string; content?: string; from_id?: string; seen: number; reply_to_id?: string },
   signal: AbortSignal,
 ) {
   const res = await call('POST', `/conversations/${conversationId}/chat`, body, signal)

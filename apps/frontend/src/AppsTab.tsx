@@ -237,7 +237,7 @@ export function AppsTab({ apps, query, onChanged, onSignedOut }: { apps: App[]; 
                     </span>
                   </span>
                   {!isGoogle(a) && <button className="icon-btn" aria-label={`Reconnect ${a.name}`} title="Reconnect" disabled={!!busy}
-                    onClick={() => run(a.id, () => connect(a, `/apps/${a.id}/connect`, {}))}><RefreshCw size={14} className={busy === a.id ? 'animate-spin' : ''} /></button>}
+                    onClick={() => run(a.id, () => connect(a, `/apps/${a.id}/connect`, {}))}><RefreshCw size={14} className={busy === a.id ? 'motion-safe:animate-spin' : ''} /></button>}
                   <ConfirmButton label={`Remove ${a.name}`} confirm="Remove?" className="btn -mr-3 !h-8 !border-transparent !px-3 text-xs text-muted hover:text-fg"
                     onConfirm={() => run(a.id, remove(`/apps/${a.id}`))}>Remove</ConfirmButton>
                 </div>

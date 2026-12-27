@@ -73,7 +73,7 @@ def view(rows: list[dict], agent_id: str | None, tasks: list[tuple[str, str]], r
 
     for r in rows:
         if r["role"] == "user":
-            add("user", r["text"])
+            add("user", "\n\n".join(filter(None, [r.get("reply_to"), r["text"]])))
         elif r["agent_id"] == agent_id:
             if not records:
                 seen += past.replay(r)

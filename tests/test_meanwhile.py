@@ -180,7 +180,7 @@ def test_an_allow_that_came_first_counts(client, agents, monkeypatch):  # noqa: 
 
 
 def test_a_call_in_progress_ends_and_is_made_once(client, agents, monkeypatch):  # noqa: F811
-    cid, made = agents[1], []
+    cid, made, forget = agents[1], [], ToolCall("f", "forget", {"id": "x"})
 
     async def test(r):
         started, gate = asyncio.Event(), asyncio.Event()
@@ -189,10 +189,10 @@ def test_a_call_in_progress_ends_and_is_made_once(client, agents, monkeypatch): 
             made.append(name)
             started.set()
             await gate.wait()
-            return "Remembered", False
+            return "Forgotten.", False
 
         monkeypatch.setattr(chat.memory, "call", slow)
-        Model(monkeypatch, [NOTE, NOTE], ["ok"])
+        Model(monkeypatch, [forget, forget], ["ok"])
         task = asyncio.create_task(collect(await r.stream(cid, "p", "m", "a")))
         await started.wait()
         await write(r, cid)
@@ -200,7 +200,7 @@ def test_a_call_in_progress_ends_and_is_made_once(client, agents, monkeypatch): 
         await task
 
     go(test)
-    assert made == ["remember"] and [t["status"] for t in tools(client, cid)] == ["done", "stopped"]
+    assert made == ["forget"] and [t["status"] for t in tools(client, cid)] == ["done", "stopped"]
 
 
 @pytest.mark.parametrize("signing_in", [False, True])

@@ -156,11 +156,13 @@ class ChatIn(BaseModel):
     content: Annotated[str, StringConstraints(max_length=2_000_000, pattern=r"\S")] | None = None
     from_id: str | None = None
     seen: int = 0  # how many messages from routines and agents the window shows after from_id
+    reply_to_id: str | None = None  # the earlier message that a new one replies to
 
 
 class MessageIn(BaseModel):
     id: UUID  # made by the window, which knows its own message by it
     content: Annotated[str, StringConstraints(max_length=2_000_000, pattern=r"\S")]
+    reply_to_id: str | None = None
 
 
 class LastModel(BaseModel):
@@ -562,7 +564,7 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
     @api.post("/conversations/{cid}/chat")
     async def send(cid: str, body: ChatIn) -> StreamingResponse:
         try:
-            return stream(await runs.stream(cid, body.provider_id, body.model, body.content, body.from_id, body.seen))
+            return stream(await runs.stream(cid, body.provider_id, body.model, body.content, body.from_id, body.seen, body.reply_to_id))
         except TurnError as e:
             raise HTTPException(400, str(e)) from e
 
@@ -572,7 +574,11 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
         one("SELECT id FROM conversations WHERE id = ?", cid)
         if rows("SELECT 1 FROM messages WHERE id = ? AND conversation_id != ?", str(m.id), cid):
             raise HTTPException(400, "This message id is already in use")
-        if not await runs.add(cid, str(m.id), m.content):
+        try:
+            added = await runs.add(cid, str(m.id), m.content, m.reply_to_id)
+        except TurnError as e:
+            raise HTTPException(400, str(e)) from e
+        if not added:
             raise HTTPException(409, "This chat has no reply in progress")
         return {}
 

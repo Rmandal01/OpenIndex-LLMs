@@ -88,6 +88,8 @@ async def review(
             return True, "This call is too long for Auto review."
         # What the user asked for earlier is no permission for work that a routine or an agent starts: only rules are.
         said = _shown(user_messages) if _user_started(ctx.conversation_id) else []
+        if not (allowed or said or rules["allow"]):
+            return True, ""  # nothing could allow it, so the model needn't be asked
         question = json.dumps({"user_messages": said, "call": call})
         reply = ""
         async with asyncio.timeout(TIMEOUT):

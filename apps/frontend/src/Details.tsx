@@ -43,7 +43,7 @@ export function Details({ agent, guest, onEdit, onClose }: { agent: Agent; guest
   }
 
   return (
-    <aside ref={panel} aria-label={`Details of ${agent.name}`} className="flex w-80 flex-none flex-col overflow-y-auto border-l border-line px-5 pb-6 @max-3xl:absolute @max-3xl:inset-0 @max-3xl:w-full @max-3xl:border-0 @max-3xl:bg-bg"
+    <aside ref={panel} aria-label={`Details of ${agent.name}`} className="appear flex w-80 flex-none flex-col overflow-y-auto border-l border-line px-5 pb-6 @max-3xl:absolute @max-3xl:inset-0 @max-3xl:w-full @max-3xl:border-0 @max-3xl:bg-bg"
       onKeyDown={(e) => {
         if (e.key !== 'Escape') return
         e.preventDefault() // keeps Esc from stopping a reply

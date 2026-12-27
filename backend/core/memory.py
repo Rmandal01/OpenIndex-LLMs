@@ -21,7 +21,7 @@ def known_to(agent_id: str | None) -> list[dict]:
     """The agent's own memories and the shared ones, oldest first. Without an agent, only the shared ones."""
     with connect() as db:
         return [dict(r) for r in db.execute(
-            "SELECT * FROM memories WHERE agent_id IS NULL OR agent_id = ? ORDER BY created_at, rowid", (agent_id,)
+            "SELECT id, agent_id, content, created_at FROM memories WHERE agent_id IS NULL OR agent_id = ? ORDER BY created_at, rowid", (agent_id,)
         )]
 
 
@@ -65,6 +65,23 @@ def needs_approval(name: str, args: dict) -> bool:
     return name == "remember" and args.get("shared") not in (None, False)
 
 
+def remember(args: dict, ctx: Context) -> tuple[str, bool, dict | None]:
+    """Also returns the new memory's id, and whether it is shared. An agent's own memory keeps the marks of the chat, see alone.py. A shared one needs
+    none: without a card it only comes from a chat without marks, and with one the user said yes to exactly this text."""
+    try:
+        memory = MemoryIn.model_validate(args)
+    except ValidationError as e:
+        return problem(e), True, None
+    mid = str(uuid4())
+    with connect() as db:
+        db.execute(
+            "INSERT INTO memories (id, agent_id, content, saw_private, saw_outside) VALUES (?, ?, ?, "
+            "coalesce((SELECT saw_private FROM conversations WHERE id = ?), 1), coalesce((SELECT saw_outside FROM conversations WHERE id = ?), 1))",
+            (mid, None if memory.shared else ctx.agent_id, memory.content, ctx.conversation_id, ctx.conversation_id),
+        )
+    return f"Remembered, with the id {mid}.", False, {"id": mid, "shared": memory.shared}
+
+
 async def call(name: str, args: dict, ctx: Context) -> tuple[str, bool]:
     if name == "forget":
         with connect() as db:
@@ -72,14 +89,4 @@ async def call(name: str, args: dict, ctx: Context) -> tuple[str, bool]:
                 "DELETE FROM memories WHERE id = ? AND (agent_id IS NULL OR agent_id = ?)", (str(args.get("id")), ctx.agent_id)
             ).rowcount
         return ("Forgotten.", False) if found else ("You have no memory with that id", True)
-    try:
-        memory = MemoryIn.model_validate(args)
-    except ValidationError as e:
-        return problem(e), True
-    mid = str(uuid4())
-    with connect() as db:
-        db.execute(
-            "INSERT INTO memories (id, agent_id, content) VALUES (?, ?, ?)",
-            (mid, None if memory.shared else ctx.agent_id, memory.content),
-        )
-    return f"Remembered, with the id {mid}.", False
+    return remember(args, ctx)[:2]

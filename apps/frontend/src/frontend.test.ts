@@ -1,7 +1,8 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import { api, chat, jsonLines, watchTurn, type Agent, type ChatEvent, type Conversation, type Message } from './api'
-import { groupByDate, normalizeMath, scheduleText, toMarkdown } from './format'
+import { excerpt, groupByDate, normalizeMath, scheduleText, toMarkdown } from './format'
 import { notify, takeTurns } from './notify'
+import { answerIn, writer } from './Chat'
 import { forget, leave, load, send, startEmpty, stop, tookBack, useSession, watch } from './sessions'
 
 vi.mock('./api', async (original) => ({ ...(await original<typeof import('./api')>()), chat: vi.fn(), watchTurn: vi.fn() }))
@@ -984,4 +985,46 @@ test('a stream that ends early goes on without a trace, but not after Stop', asy
   await send('cut', MODEL, { content: 'More' })
   expect(watchTurn).not.toHaveBeenCalled()
   expect(session('cut').phase).toBe('idle')
+})
+
+test('only a plain yes or no counts as an answer to a question', () => {
+  for (const text of ['yes', ' Yes. ', 'OK!', 'okay', 'Sure', 'yes, please', 'Go ahead.']) expect(answerIn(text)).toBe('yes')
+  for (const text of ['no', 'No.', 'nope!', "Don't", 'Don’t', 'no, thanks']) expect(answerIn(text)).toBe('no')
+  for (const text of ['', '?', 'yes, but only the first one', 'no idea', 'stop', 'yesterday', 'not yet', 'yes no']) expect(answerIn(text)).toBe(null)
+})
+
+test('a reply to a message names it, also when written during a turn, and an edit goes on naming it', async () => {
+  startEmpty('re')
+  const { post } = server(() => session('re').messages)
+  stream([start('r1', null, 'u1'), delta('One')], () => void send('re', MODEL, { content: 'Why?', replyTo: 'x1' }), [delta('!')], () => {}, [delta('!')], () => {}, [done()])
+  await send('re', MODEL, { content: 'Go', replyTo: 'x0' })
+  expect(vi.mocked(chat).mock.lastCall![1]).toMatchObject({ content: 'Go', reply_to_id: 'x0' })
+  expect(post.mock.calls[0][1]).toMatchObject({ content: 'Why?', reply_to_id: 'x1' })
+  expect(session('re').messages.map((m) => m.reply_to_id)).toEqual(['x0', null, 'x1'])
+  stream([start('r2', null, 'u2'), delta('Two'), done()])
+  await send('re', MODEL, { content: 'Went', from: 'u1' })
+  expect(session('re').messages.map((m) => m.reply_to_id)).toEqual(['x0', null])
+})
+
+test('an excerpt is one line without marks, and shows hidden characters', () => {
+  expect(excerpt('## Plan\n\n- **Lamps** cost `4 * 10`\u202e\n> no')).toBe('Plan Lamps cost 4 * 10\\u{202e} no')
+})
+
+test('the name above a quoted message hides nothing', () => {
+  const m = { role: 'assistant', source: 'user', agent_name: 'Ada\u202e' } as Message
+  expect(writer(m)).toBe('Ada\\u{202e}')
+  expect(writer({ ...m, role: 'user', source: 'routine', source_name: 'News\u202e' })).toBe('News\\u{202e}')
+  expect(writer({ ...m, agent_name: null }, 'Bo\u202e')).toBe('Bo\\u{202e}')
+  expect(writer({ ...m, role: 'user' })).toBe(null)
+})
+
+test('a preview shows only the words of a reply', () => {
+  for (const [text, words] of [
+    ["I've created your [Index test 17](https://docs.google.com/document/d/x/edit).", "I've created your Index test 17."],
+    ["I've created your [Index test 17](https://docs.goo", "I've created your Index test 17"],
+    ["I've created your [Index te", "I've created your Index te"],
+    ['test 17](https://docs.google.com/x) is ready…', 'test 17 is ready…'],
+    ['## Mail\n\n- [**Lunch**](https://a.test) and `x`', 'Mail Lunch and x'],
+    ['As in [1] and (see below)', 'As in [1] and (see below)'],
+  ]) expect(excerpt(text)).toBe(words)
 })

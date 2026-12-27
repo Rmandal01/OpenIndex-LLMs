@@ -84,7 +84,7 @@ export function Menu({ at, onClose, onDone = onClose, label = 'Options', sub = f
   return (
     <>
       <div ref={box} data-menu role="menu" aria-label={label} onKeyDown={onKeyDown} style={pos} onContextMenu={(e) => e.preventDefault()}
-        className="fixed z-50 min-w-52 rounded-xl border border-line bg-raised p-1 shadow-2xl">
+        className="appear fixed z-50 min-w-52 rounded-xl border border-line bg-raised p-1 shadow-2xl">
         {at.items.map((item, i) => item === 'separator' ? <div key={i} role="separator" className="my-1 h-px bg-line" /> : (
           <button
             key={item.label} type="button" role="menuitem" disabled={item.disabled}

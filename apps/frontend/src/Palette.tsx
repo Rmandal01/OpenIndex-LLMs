@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, type Agent, type Conversation, type SearchHit } from './api'
+import { excerpt } from './format'
 
 interface Row { key: string; label: string; detail?: string; run: () => void }
 
@@ -31,7 +32,7 @@ export function Palette({ agents, conversations, actions, onOpen, onAgent, onClo
   const groups: [string, Row[]][] = [
     ['Commands', actions.filter((a) => a.label.toLowerCase().includes(q)).map((a) => ({ key: a.label, label: a.label, detail: a.keys, run: a.run }))],
     ['Agents', agents.filter((a) => a.name.toLowerCase().includes(q)).map((a) => ({ key: a.id, label: `Chat with ${a.name}`, run: () => onAgent(a.id) }))],
-    ['Conversations', found.map((h) => ({ key: h.id, label: h.title || 'New chat', detail: h.snippet, run: () => onOpen(h.id) }))],
+    ['Conversations', found.map((h) => ({ key: h.id, label: h.title || 'New chat', detail: excerpt(h.snippet), run: () => onOpen(h.id) }))],
   ]
   if (q) groups.reverse() // when searching, conversations come first
   const rows = groups.flatMap(([, r]) => r)

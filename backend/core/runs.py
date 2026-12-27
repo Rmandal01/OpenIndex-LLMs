@@ -47,7 +47,7 @@ class Live:
                 "id": event["id"], "role": "assistant", "content": "", "status": "complete",
                 "provider_name": event["provider_name"], "model": event["model"], "input_tokens": None,
                 "output_tokens": None, "tools": [], "agent_id": event["agent_id"], "agent_name": event["agent_name"],
-                "source": "user", "source_name": None,
+                "source": "user", "source_name": None, "reply_to_id": None,
             }
         elif event["type"] in ("queued", "user"):  # messages that the user sent during the turn
             pass
@@ -73,7 +73,7 @@ class Runs:
 
     async def stream(
         self, conversation_id: str, provider_id: str, model: str, content: str | None = None, from_id: str | None = None,
-        seen: int = 0,
+        seen: int = 0, reply_to_id: str | None = None,
     ) -> AsyncIterator[dict]:
         """Starts a turn for the window and returns its events. The turn goes on if the iterator is closed; `stop` ends it.
 
@@ -86,7 +86,7 @@ class Runs:
             raise TurnError("This chat is still busy. Wait for the reply to finish, or stop it.") from None
 
         def prepare() -> Turn:
-            turn = chat.prepare(conversation_id, provider_id, model, content, from_id, seen=seen)
+            turn = chat.prepare(conversation_id, provider_id, model, content, from_id, seen=seen, reply_to_id=reply_to_id)
             self.declined.pop(conversation_id, None)
             return turn
 
@@ -105,9 +105,10 @@ class Runs:
 
         return events()
 
-    async def add(self, conversation_id: str, message_id: str, content: str) -> bool:
+    async def add(self, conversation_id: str, message_id: str, content: str, reply_to_id: str | None = None) -> bool:
         """Gives a message by the user to the turn in progress, which reads it before its next step. False if there is
-        none that can still take it. A card that waits is closed: the message is no yes."""
+        none that can still take it. A card that waits is closed: the message is no yes. Raises TurnError if it replies to
+        a message that isn't in this chat."""
         if (live := self.live.get(conversation_id)) and not live.prepared.is_set():
             await live.prepared.wait()
         # No await from here on, so nothing can end in between.
@@ -115,10 +116,14 @@ class Runs:
             return True
         if not live or not live.turn or live.turn.closed or live.finished.is_set():
             return False
+        if reply_to_id:
+            with connect() as db:
+                chat.replied_to(db, conversation_id, reply_to_id)
         message = {
             "id": message_id, "conversation_id": conversation_id, "role": "user", "content": content, "status": "complete",
             "provider_name": None, "model": None, "input_tokens": None, "output_tokens": None, "tools": [], "agent_id": None,
-            "agent_name": None, "source": "user", "source_name": None, "created_at": stamp(now()),
+            "agent_name": None, "source": "user", "source_name": None, "reply_to_id": reply_to_id,
+            "created_at": stamp(now()),
         }
         live.turn.pending.append(message)
         live.sent = True

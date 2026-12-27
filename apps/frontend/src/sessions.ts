@@ -27,6 +27,10 @@ const turns = new Map<string, Following>()
 const listeners = new Set<() => void>()
 let current: string | null = null // the open chat
 let missed = false // its stream was dropped, or not opened, because the tab is hidden
+const savedAs = new Map<string, string>() // the id of a message sent from here, by the one it was saved with
+/** What a message is called on the page, which stays the same once it is saved. */
+export const keyOf = (id: string) => savedAs.get(id) ?? id
+export const foundRunning = new Set<string>() // the ids of replies that had begun before this window followed them
 const EMPTY: Session = { messages: [], pending: [], phase: 'loading', error: null, speaker: null, refused: [], doubt: null }
 
 function set(id: string, change: Partial<Session>) {
@@ -196,7 +200,7 @@ async function handOver(id: string, m: Message): Promise<(Error & { status?: num
     try {
       // One that is never answered must not hold up those behind it.
       const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(GONE)), 15000) })
-      await Promise.race([api.post(`/conversations/${id}/messages`, { id: m.id, content: m.content }), late])
+      await Promise.race([api.post(`/conversations/${id}/messages`, { id: m.id, content: m.content, reply_to_id: m.reply_to_id ?? undefined }), late])
       return null
     } catch (e) {
       const { status } = e as { status?: number }
@@ -215,8 +219,8 @@ async function handOver(id: string, m: Message): Promise<(Error & { status?: num
  * the next one. Resolves to false if it wasn't sent.
  * Messages go one after another: sent at once, they could arrive in another order. One that fails lets the next one go.
  */
-async function interject(id: string, model: ModelChoice, content: string): Promise<boolean> {
-  const m = message('user', content)
+async function interject(id: string, model: ModelChoice, content: string, replyTo?: string): Promise<boolean> {
+  const m = message('user', content, replyTo)
   const pending = () => sessions.get(id)?.pending ?? []
   const drop = () => { if (sessions.has(id)) set(id, { pending: pending().filter((p) => p.id !== m.id) }) }
   sending.add(m.id)
@@ -253,7 +257,7 @@ async function interject(id: string, model: ModelChoice, content: string): Promi
       await until(() => !running(id)) // the turn has just ended
     }
     drop()
-    const sent = begin(id, model, { content })
+    const sent = begin(id, model, { content, replyTo })
     if (current !== id) leave(id)
     await until(() => !running(id) || turns.get(id)?.open !== false) // so the next message finds the turn
     next()
@@ -264,10 +268,10 @@ async function interject(id: string, model: ModelChoice, content: string): Promi
   }
 }
 
-const message = (role: Message['role'], content: string): Message => ({
+const message = (role: Message['role'], content: string, reply_to_id: string | null = null): Message => ({
   id: crypto.randomUUID(), role, content, status: 'complete',
   provider_name: null, model: null, input_tokens: null, output_tokens: null, tools: [], agent_id: null, agent_name: null,
-  source: 'user', source_name: null,
+  source: 'user', source_name: null, reply_to_id,
 })
 
 /**
@@ -276,26 +280,26 @@ const message = (role: Message['role'], content: string): Message => ({
  * A new message goes to the turn that is running, if there is one.
  * Resolves to false if the turn was refused before anything was saved, or it can't start because another one is running.
  */
-export async function send(id: string, model: ModelChoice, turn: { content?: string; from?: string }): Promise<boolean> {
-  if (turn.content && !turn.from && (running(id) || handed.has(id))) return interject(id, model, turn.content)
+export async function send(id: string, model: ModelChoice, turn: { content?: string; from?: string; replyTo?: string }): Promise<boolean> {
+  if (turn.content && !turn.from && (running(id) || handed.has(id))) return interject(id, model, turn.content, turn.replyTo)
   return !running(id) && begin(id, model, turn)
 }
 
-async function begin(id: string, model: ModelChoice, turn: { content?: string; from?: string }): Promise<boolean> {
+async function begin(id: string, model: ModelChoice, turn: { content?: string; from?: string; replyTo?: string }): Promise<boolean> {
   turns.get(id)?.abort.abort() // a watch that has found no turn yet
   const before = sessions.get(id)?.messages ?? []
   const at = turn.from ? before.findIndex((m) => m.id === turn.from) : -1
   let messages = at >= 0 ? before.slice(0, at) : before
   // The turn is refused if another one has arrived since, which it would delete unseen.
   const seen = before.slice(messages.length).filter((m) => m.source !== 'user').length
-  if (turn.content) messages = [...messages, message('user', turn.content)]
+  if (turn.content) messages = [...messages, message('user', turn.content, turn.replyTo ?? before[at]?.reply_to_id)] // an edit answers what it did before
   set(id, { messages, phase: 'thinking', error: null, speaker: null })
   let mine: Following | undefined
   try {
     // If the model never answers, a regeneration keeps the old reply.
     await follow(id, true, messages, turn.content ? messages : before, (signal) => {
       mine = turns.get(id)
-      return chat(id, { provider_id: model.provider_id, model: model.id, content: turn.content, from_id: turn.from, seen }, signal)
+      return chat(id, { provider_id: model.provider_id, model: model.id, content: turn.content, from_id: turn.from, seen, reply_to_id: turn.replyTo }, signal)
     })
     return true
   } catch (e) {
@@ -355,6 +359,7 @@ async function follow(
         if (event.type === 'snapshot') {
           const last = event.messages.at(-1)
           reply = last?.role === 'assistant' && last.seq === undefined ? last : null // a saved one is finished
+          if (reply) foundRunning.add(reply.id)
           fallback = messages = reply ? event.messages.slice(0, -1) : event.messages
           const accepted = event.pending ?? []
           event.messages.forEach((m) => accept(m.id, true))
@@ -362,6 +367,7 @@ async function follow(
           set(id, { error: null, speaker: reply?.agent_id ?? null, pending: [...accepted, ...pending().filter((m) => sending.has(m.id))] })
         } else if (event.type === 'start') {
           if (event.user_id) {
+            savedAs.set(event.user_id, messages.at(-1)!.id)
             messages = [...messages.slice(0, -1), { ...messages.at(-1)!, id: event.user_id }]
             fallback = messages
           }

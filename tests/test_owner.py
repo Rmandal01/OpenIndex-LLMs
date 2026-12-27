@@ -667,6 +667,7 @@ def test_a_message_during_a_reply_counts_and_stops_at_the_limit(start, gemini, g
 def test_auto_review_stops_at_the_limit(start, gemini):
     client = friend(start)
     client.patch("/api/settings", json={"auto_review": True})
+    client.post("/api/rules", json={"effect": "allow", "content": "Lamps"})
     ctx = Context(client.post("/api/conversations", json={}).json()["id"], "a", "Ada", shared_module.Shared(limits.current.provider), "gemini-a", None, 0)
     gemini.answer = lambda request: httpx.Response(200, text=SSE.replace('"ok"', json.dumps(json.dumps({"ask_rule": None, "decision": "allow", "reason": ""}))))
     spend(199)

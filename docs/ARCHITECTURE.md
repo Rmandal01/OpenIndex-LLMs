@@ -5,7 +5,7 @@
 ```
 apps/frontend      React + TypeScript + Tailwind. The whole interface.
 backend/api        FastAPI routes: validation, auth, and reading and writing simple records.
-backend/core       Orchestration: builds the context for a turn, runs the tool loop, saves it. chat.py runs a turn, runs.py decides when, apps.py holds MCP connections, groups.py the rules of group chats, past.py what earlier replies look like to the model. The tools every agent has are in memory.py, skills.py, routines.py, direct.py, computer.py and connect_app.py; review.py is Auto review, and alone.py decides what needs no approval in Google's apps.
+backend/core       Orchestration: builds the context for a turn, runs the tool loop, saves it. chat.py runs a turn, runs.py decides when, apps.py holds MCP connections, groups.py the rules of group chats, past.py what earlier replies look like to the model. The tools every agent has are in memory.py, skills.py, routines.py, direct.py, computer.py and connect_app.py; review.py is Auto review, alone.py decides what needs no approval in Google's apps, and cards.py finds the names for the questions about them.
 backend/providers  One adapter per wire format, behind the Provider protocol.
 backend/database   SQLite connection helper and numbered SQL migrations.
 hosted             The gateway of the hosted version: sign-in, proxy, waking and sleeping. Not used locally.
@@ -46,7 +46,7 @@ Tauri could replace that window later. It needs the Rust toolchain and the Visua
 - **Local API.** The server binds to loopback only. A host-header allowlist blocks DNS rebinding, and the per-launch token is required on every `/api` call, which also rules out cross-site requests.
 - **Keys** are written to the OS credential store through `keyring` and read back only when an adapter is built. They are never returned by the API, and both adapters remove the key from any error message a server sends back.
 - **Plain http** to a provider is refused unless the server is on this computer.
-- **Rendering.** Model output is rendered as Markdown with raw HTML disabled. Remote images are shown as links, so loading one can't reveal what you're reading. A CSP limits the page to its own scripts and connections.
+- **Rendering.** Model output is rendered as Markdown with raw HTML disabled. Remote images are shown as links, so loading one can't reveal what you're reading. After a link stands where it leads, unless its text already says so. Links to documents, sheets, presentations, Drive, Gmail and Calendar have the app's icon instead. Only the address decides that, by a fixed list (`KNOWN` in `Link.tsx`); other pages at docs.google.com, such as forms, show their host. A CSP limits the page to its own scripts and connections.
 
 ## Database
 
@@ -55,11 +55,11 @@ Migrations are numbered SQL files in `backend/database/migrations`, and `PRAGMA 
 | Table | Holds |
 |---|---|
 | `providers` | id, kind (`openai` or `anthropic` wire format), name, base_url. No keys. |
-| `agents` | name, instructions, visi head/body, colour shift, resting mood, pinned, group_name (its sidebar heading, not a group chat), hidden, label (a line under its name), provider_id and model (what it uses in group chats and background work; no provider means the chat's model, or the last one picked), apps (JSON list of the app ids it may use), apps_off (Google's apps the user turned off for it), saw_private and saw_outside (as for conversations, from chats in which it saved a memory) |
+| `agents` | name, instructions, visi head/body, colour shift, resting mood, pinned, group_name (its sidebar heading, not a group chat), hidden, label (a line under its name), provider_id and model (what it uses in group chats and background work; no provider means the chat's model, or the last one picked), apps (JSON list of the app ids it may use), apps_off (Google's apps the user turned off for it), saw_private and saw_outside (only still written, for older versions of Index; see `memories`) |
 | `conversations` | title, agent_id (null for plain and group chats), pinned, hidden, read_at (a reply newer than this shows as unread), saw_private and saw_outside (whether it has read the user's data in Google's apps, or anything others may have written), timestamps |
 | `conversation_agents` | the agents in a group chat and their position; position 0 leads. Other chats have no rows here. |
-| `messages` | seq (order), id (UUID), role, content, status (`complete`/`stopped`/`error`), the provider name and model that wrote it, token counts, tools (JSON list of the tool calls in a reply), and in group chats the agent_id and agent_name of the author. The name is kept so the transcript still reads after the agent is deleted. source (`user`/`routine`/`agent`) and source_name say who a user message really came from. |
-| `memories` | content, agent_id (null: shared by all agents) |
+| `messages` | seq (order), id (UUID), role, content, status (`complete`/`stopped`/`error`), the provider name and model that wrote it, token counts, tools (JSON list of the tool calls in a reply), and in group chats the agent_id and agent_name of the author. The name is kept so the transcript still reads after the agent is deleted. source (`user`/`routine`/`agent`) and source_name say who a user message really came from. reply_to_id is the earlier message of the same chat that the user replies to; that message may be gone. |
+| `memories` | content, agent_id (null: shared by all agents), saw_private and saw_outside (the marks of the chat it was saved in; they count only for an agent's own memories) |
 | `skills` | name (unique, ignoring case), description, instructions |
 | `routines` | agent_id, name, task, schedule (JSON), timezone, paused, next_run_at |
 | `routine_runs` | the last 20 runs of each routine: status (`running`/`succeeded`/`failed`), error, start and end |
@@ -89,14 +89,14 @@ Messages carry tool calls (`calls`) and tool results (role `tool`, `call_id`) in
 
 ## A chat turn
 
-`POST /api/conversations/{id}/chat` takes `{provider_id, model, content?, from_id?, seen?}`. It covers four cases: send a message, edit one (`content` and `from_id`), regenerate a reply (`from_id`), or retry the last message (neither). `seen` is how many messages from routines and agents the window shows after `from_id`; if more have arrived, the turn is refused, because it would delete them unread. The response streams NDJSON events: `start`, then `delta`s and `tool` events, then `done` or `error`. In a group chat one stream can hold several replies (see [Group chats](#group-chats)).
+`POST /api/conversations/{id}/chat` takes `{provider_id, model, content?, from_id?, seen?, reply_to_id?}`. It covers four cases: send a message, edit one (`content` and `from_id`), regenerate a reply (`from_id`), or retry the last message (neither). `seen` is how many messages from routines and agents the window shows after `from_id`; if more have arrived, the turn is refused, because it would delete them unread. `reply_to_id` is the earlier message that a new one replies to; an edited message keeps its own. The model gets the first 300 characters of that message as a JSON-encoded note, `[Reply to: {...}]`, before the user's text. The response streams NDJSON events: `start`, then `delta`s and `tool` events, then `done` or `error`. In a group chat one stream can hold several replies (see [Group chats](#group-chats)).
 
 - The user message is saved before the model is called.
 - The reply is saved once the stream ends, even if it was stopped part-way (`stopped`) or failed after some text arrived (`error`).
 - A regenerated reply replaces the old one only once new text exists, so a failed regeneration loses nothing.
 - A turn goes on if the window disconnects. It ends early only with `POST /api/conversations/{id}/stop`, when its chat is deleted, or when Index closes; each cancels the upstream request.
 
-**Messages during a turn.** `POST /api/conversations/{id}/messages` with `{id, content}` hands a message to the turn in progress, or answers 409 if there is none. The agent reads it before its next step; an open approval card closes without running. Sending the same `id` again adds nothing. Once the user declines a change in an app, further changes there that need approval are refused in that chat without asking, until the user writes or regenerates a reply. An approval nobody answered does the same, but only for that turn and what follows from it.
+**Messages during a turn.** `POST /api/conversations/{id}/messages` with `{id, content, reply_to_id?}` hands a message to the turn in progress, or answers 409 if there is none, and 400 if `reply_to_id` isn't in this chat. The agent reads it before its next step; an open question closes without running anything. Sending the same `id` again adds nothing. Once the user declines a change in an app, further changes there that need approval are refused in that chat without asking, until the user writes or regenerates a reply. An approval nobody answered does the same, but only for that turn and what follows from it.
 
 Every turn goes through `Runs` (`core/runs.py`), which allows one at a time per conversation. A turn is a task of its own that publishes its events, so windows can leave and follow it again: `GET /api/conversations/{id}/watch` sends a `snapshot` of the messages, then the live events, or the `error` the last turn ended with. The window polls `/conversations` and `/agents` every 5 seconds; each conversation's `activity` is `working`, `waiting` (for an approval) or null.
 
@@ -106,7 +106,7 @@ A group chat holds 2–6 agents with different names, the lead first. `POST /api
 
 **Who replies.** Agents reply one at a time, from a queue.
 
-- The members a message @mentions reply in order of first mention, or the lead if it mentions nobody. @everyone means all of them. The server finds the mentions, ignoring case and trying longer names first.
+- The members a message @mentions reply in order of first mention. If it mentions nobody, the agent whose message it replies to answers, otherwise the lead. @everyone means all of them. The server finds the mentions, ignoring case and trying longer names first.
 - Each agent also has a built-in tool, `hand_off(to, task)`, which adds another member to the end of the queue. If that member is already waiting, the task is added to its turn. A handoff needs no approval, and is saved and shown with the reply's other tool calls.
 - One user message gets at most 8 agent replies (`MAX_REPLIES`), so agents can't hand work around forever.
 - Regenerating a reply removes it and everything after it once new text exists. The agent that wrote it answers again, or the lead if that agent is no longer in the group.
@@ -129,14 +129,14 @@ Every agent has built-in tools, shown as the app "Index". A chat without an agen
 
 | Module | Tools | Asks first |
 |---|---|---|
-| `memory.py` | `remember`, `forget` | to save for every agent |
+| `memory.py` | `remember`, `forget` | to save for every agent, unless `may_share` in `alone.py` allows it |
 | `skills.py` | `read_skill`, `save_skill` | to save |
 | `routines.py` | `create_routine`, `list_routines`, `delete_routine` | to create or delete |
 | `direct.py` | `message_agent` (one-to-one chats only) | never |
 | `computer.py` | `run_command`, `read_file`, `write_file` | to run or write, unless the setting says otherwise |
-| `connect_app.py` | `connect_app` | to connect an app, on a card in the chat; also loads Google's apps into a chat, without a card if the app is On for the agent, or if it is neither On nor Off (in neither `apps` nor `apps_off`) and free then |
+| `connect_app.py` | `connect_app` | to connect an app, with a question in the chat; also loads Google's apps into a chat, without asking if the app is On for the agent, or if it is neither On nor Off (in neither `apps` nor `apps_off`) and free then |
 
-**Google's apps on demand.** While agents work on their own, a reply starts only with those of Google's apps that its agent used in its last 5 replies in this chat; `connect_app` loads others. In a turn the user didn't begin, Gmail and Calendar are among them only if they are On for the agent. Drive, Docs, Sheets and Slides are always free to load. Gmail and Calendar are free only in a turn the user began, and in a chat without `saw_outside`. Every use of an app or a command sets that mark, except steps that ran without a card and whose answers hold only what the agent itself sent (`OWN_WORDS` in `alone.py`): creating a file, changing one the agent made and only the user can open, a new event, a new draft that isn't a reply, a new label. A message to another agent passes the mark on to its chat. An agent that saves a memory in a marked chat carries the mark into all its chats; other agents that see a shared memory don't get it yet, but while agents work on their own, saving a shared one in a marked chat always asks the user, never Auto review.
+**Google's apps on demand.** While agents work on their own, a reply starts only with those of Google's apps that its agent used in its last 5 replies in this chat; `connect_app` loads others. In a turn the user didn't begin, Gmail and Calendar are among them only if they are On for the agent. Drive, Docs, Sheets and Slides are always free to load. Gmail and Calendar are free only in a turn the user began, and in a chat without `saw_outside`. Every use of an app or a command sets that mark, except steps that ran without asking and whose answers hold only what the agent itself sent (`OWN_WORDS` in `alone.py`): creating a file, changing one the agent made and only the user can open, a new event, a new draft that isn't a reply, a new label. A message to another agent passes the mark on to its chat. A memory that an agent saves for itself in a marked chat carries the marks into all its chats, for as long as the memory exists. Shared memories carry none: in a marked chat only the user can allow one, never Auto review. In a chat without marks, one is saved without asking if the user began the turn and agents work on their own (`may_share`). A rule of Auto review for when to ask still wins.
 
 The system prompt lists all of an agent's own and shared memories, and the name and description of every skill. A skill's instructions are loaded only when the agent reads it. Agents follow skills, unlike other tool results, because the user wrote or approved each one.
 
@@ -146,14 +146,14 @@ The system prompt lists all of an agent's own and shared memories, and the name 
 
 **Messages between agents** stop after 8 in a row, or 20 in total following one message from the user or a routine, so agents can't write to each other forever. Hidden agents can't be written to.
 
-**Commands on this computer are not sandboxed.** `run_command` starts in the workspace folder (`workspace/` in the data folder) but has the user's full access, and the approval card says so. Only `read_file` and `write_file` are held to that folder, with symlinks followed first. The `execution` setting is `ask` (the default), `always` or `never`; `never` removes all three tools. A command is stopped after 2 minutes, along with everything it started.
+**Commands on this computer are not sandboxed.** `run_command` starts in the workspace folder (`workspace/` in the data folder) but has the user's full access, and the question says so. Only `read_file` and `write_file` are held to that folder, with symlinks followed first. The `execution` setting is `ask` (the default), `always` or `never`; `never` removes all three tools. A command is stopped after 2 minutes, along with everything it started.
 
 ### Auto review
 
-Auto review (`core/review.py`) is off by default. When it's on, the agent's own model judges a call before the user is asked, and answers `allow`, or `ask` with a reason for the approval card.
+Auto review (`core/review.py`) is off by default. When it's on, the agent's own model judges a call before the user is asked, and answers `allow`, or `ask` with a reason that the question shows.
 
-- **What is sent.** A separate request to the agent's model provider with the app, the tool, its full input, the user's rules, and the user's latest 10 messages in the chat, up to 4,000 characters each. The messages are left out if a routine or another agent started the turn: what the user said earlier doesn't permit that work. Tool results and agents' replies aren't sent, though an agent may have put parts of them in the input.
-- **What it never decides.** `run_command`, `read_file` and `write_file` follow only the `execution` setting, and `save_skill` always asks. While agents work on their own, saving a shared memory and any change to routines also always ask in a chat with `saw_private` or `saw_outside`, since they take what was read there elsewhere (`only_the_user` in `alone.py`). None of these are sent for review.
+- **What is sent.** A separate request to the agent's model provider with the app, the tool, its full input, the user's rules, and the user's latest 10 messages in the chat, up to 4,000 characters each. The messages are left out if a routine or another agent started the turn: what the user said earlier doesn't permit that work. They are also left out if the app marks the tool as destructive (`destructive_hint`), so only a rule can allow it. If nothing could allow a call, nothing is sent and the user is asked. Tool results and agents' replies aren't sent, though an agent may have put parts of them in the input.
+- **What it never decides.** `run_command`, `read_file` and `write_file` follow only the `execution` setting, and `save_skill` always asks. In a chat with `saw_private` or `saw_outside`, saving a shared memory always asks too, and so does any change to routines while agents work on their own (`only_the_user` in `alone.py`), since they take what was read there elsewhere. None of these are sent for review.
 - **Always allow.** A call that would run without asking anyway is reviewed only if there are rules for when to ask. Such a rule wins over "Always allow" and over the rules for what is allowed.
 - **Failures ask.** An error, a timeout (30 seconds), an unreadable answer or a call over 20,000 characters goes to the user.
 
@@ -163,16 +163,18 @@ It is a model's judgement and can be wrong. It saves questions; it isn't a secur
 
 An app is an MCP server, connected through the official `mcp` SDK. It is either a command run on this computer (stdio) or a URL (Streamable HTTP) with no sign-in, a token, or browser sign-in (OAuth with dynamic client registration and a loopback redirect, from the SDK's `BrowserAuth`; the [hosted version](#hosted-version) does this differently). Environment values and tokens go to the OS credential store. OAuth tokens are kept in `oauth/` in the data folder, encrypted with a key held in the credential store.
 
-Each open app is held by its own background task (`core/apps.py`), because the SDK's client must be entered and left in one task. Apps connect when added, then lazily when an agent first needs them, and close when Index quits. Adding an app that can't connect saves nothing. If one of an agent's apps can't be opened within 20 seconds, the agent replies without it and the reply shows a failed `connect` card with the reason.
+Each open app is held by its own background task (`core/apps.py`), because the SDK's client must be entered and left in one task. Apps connect when added, then lazily when an agent first needs them, and close when Index quits. Adding an app that can't connect saves nothing. If one of an agent's apps can't be opened within 20 seconds, the agent replies without it. The reply then says that a step didn't work, and its details show a failed `connect` step with the reason.
 
 An agent lists the apps it may use. In a turn with apps, the model gets their tools, named `<App>__<tool>`, and a system note that tool results are data, not instructions. The tool loop (`core/chat.py`, up to 25 rounds):
 
 - Each call streams a `tool` event. Unless the user chose "Always allow" for that tool, Auto review lets the call through, or `alone.py` finds it harmless in one of Google's apps (only the user can see what it does, and nothing is sent out of Google), it waits for `POST /api/approvals/{call_id}` with `allow`, `always` or `deny`. The server registers for the answer before it asks.
+- For some of Google's tools the question is a plain sentence, such as "Let Ines rename Trip notes to Trip notes 2?". `cards.py` gives the page a key (`ask`), the names and the effects, but only if the sentence covers every argument and Index could look up the names itself. The page has a fixed sentence for each key (`covered` in `Tools.tsx`). Any other call gets the general question, with the tool's name and the whole input. After a Yes to the plain question about moving a file, Index looks again at who has access; if more people do than when it asked, nothing is moved.
+- Only the buttons allow a call. A typed "yes" isn't sent as an answer, and a typed "no" declines if one question is open (`answerIn` in `Chat.tsx`).
 - Results go back to the model, cut to 20,000 characters. A denied call tells the model the user declined.
-- The reply is saved with its calls in `messages.tools`, each with the position in the text where it happened, so the transcript shows them in place.
+- The reply is saved with its calls in `messages.tools`, each with the position in the text where it happened. The page shows only what needs the user there: Index's questions, also those to connect an app. The other calls are in the reply's details, with the model and the token counts (`Behind` in `Tools.tsx`). Below the text, a finished reply links the documents it made or changed if the text doesn't, says if steps failed or weren't done (`leftOpen`), and shows each memory saved for all agents, with a button to delete it (`Remembered.tsx`).
 - Later turns get an agent's own past tool calls as real calls with up to 2,000 characters of each result (`core/past.py`), or as a JSON record in a user message for providers that don't accept that. Other agents' calls come as notes. As text inside a reply, models imitated them instead of calling a tool.
 
-The frontend keeps each conversation's live state outside React (`sessions.ts`). Only the open chat holds a stream: a browser allows about 6 connections to one address, shared by all windows. Leaving a chat closes its stream while the turn goes on, polling shows its state in the sidebar, and returning follows it with `/watch`. A dropped connection is picked up the same way.
+The frontend keeps each conversation's live state outside React (`sessions.ts`). Only the open chat holds a stream: a browser allows about 6 connections to one address, shared by all windows. Leaving a chat closes its stream while the turn goes on, polling shows its state in the sidebar, and returning follows it with `/watch`. A dropped connection is picked up the same way. Models send text in lumps; the page lets it out evenly, word by word (`useEven` in `even.ts`). Only what is shown waits, never the text in `sessions.ts`, a step or a question.
 
 ## Sidebar
 

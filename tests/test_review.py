@@ -38,7 +38,7 @@ def on(client):
     return client
 
 
-def ask(judge, *, app="Mail", tool="send", args=None, allowed=False, said=(), source="user"):
+def ask(judge, *, app="Mail", tool="send", args=None, allowed=False, said=("Go",), source="user"):
     with connect() as db:  # the message being answered
         db.execute("INSERT OR IGNORE INTO conversations (id) VALUES ('c')")
         db.execute("INSERT INTO messages (id, conversation_id, role, content, source) VALUES (hex(randomblob(8)), 'c', 'user', 'x', ?)", (source,))
@@ -115,9 +115,18 @@ def test_text_in_a_call_stays_data(on):
 
 @pytest.mark.parametrize("source", ["routine", "agent"])
 def test_an_old_request_is_no_permission_for_a_routine_or_an_agent(on, source):
-    judge = Judge(ASK)
-    ask(judge, said=["Email Sam the notes"], source=source)
+    judge = Judge(ALLOW)
+    assert ask(judge, said=["Email Sam the notes"], source=source) == (True, "") and judge.asked == []  # nothing could allow it
+    rule(on, "allow")
+    assert ask(judge, said=["Email Sam the notes"], source=source) == (False, "")
     assert json.loads(judge.asked[0][1][0].content)["user_messages"] == []
+
+
+def test_without_a_message_or_a_rule_only_the_ask_rules_need_the_model(on):
+    judge = Judge(RULE)
+    rule(on, "ask")
+    assert ask(judge, said=()) == (True, "") and judge.asked == []
+    assert ask(judge, said=(), allowed=True) == (True, "Your rule covers it.")
 
 
 def test_what_is_too_long(on):

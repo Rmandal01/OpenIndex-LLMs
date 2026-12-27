@@ -127,9 +127,7 @@ def loaded(conversation_id: str, agent_id: str | None, app_ids: list[str], by_us
         google = {r["id"]: r["url"] for r in db.execute("SELECT id, url FROM apps") if r["url"] in GOOGLE_SCOPES}
         agent = db.execute("SELECT apps_off FROM agents WHERE id = ?", (agent_id,)).fetchone()
         replies = db.execute(
-            # No agent is named in a chat with one of them. In a group, it means that the agent was deleted
-            "SELECT tools FROM messages m WHERE conversation_id = ? AND role = 'assistant' AND (agent_id = ? OR agent_id IS NULL "
-            "AND NOT EXISTS (SELECT 1 FROM conversation_agents c WHERE c.conversation_id = m.conversation_id)) ORDER BY seq DESC LIMIT ?",
+            f"SELECT tools FROM messages m WHERE conversation_id = ? AND role = 'assistant' AND {alone.OWN_REPLY} ORDER BY seq DESC LIMIT ?",
             (conversation_id, agent_id, KEEP_LOADED),
         ).fetchall()
     used = {r.get("app_id") for m in replies for r in json.loads(m["tools"]) if r["status"] == "done"}
@@ -196,6 +194,7 @@ async def carry_out(
         return
     apps, url = ctx.runs.apps, APPS[name]
     mine, row = _find(ctx.agent_id, url)
+    there = row and row["id"] not in apps.challenges
     if await _loads(ctx, name, row, mine or []):
         if wrote():
             run.update(SKIPPED)
@@ -208,7 +207,8 @@ async def carry_out(
                    + (" Or they can turn it on for you on your page." if alone.on() and row and url in GOOGLE_SCOPES else ""))
         return
     if name in ctx.chain.not_connected:  # whatever an agent reads can't make it ask over and over
-        run.update(status="error", result=f"You already asked the user to connect {name}, and it didn't happen. Wait for their next message.")
+        what = f"turn on {name} for you, which is connected to Index" if there else f"connect {name}"
+        run.update(status="error", result=f"You already asked the user to {what}, and it didn't happen. Wait for their next message.")
         return
     if mine is None:
         run.update(status="error", result="Nothing was connected, because you were deleted.")
@@ -242,7 +242,8 @@ async def carry_out(
         run.update(SKIPPED)
         return
     if decision != "allow":
-        run.update(status="denied", result=f"Index asked them about connecting {name}, and they said no.")
+        run.update(status="denied", result=f"{name} is connected to Index, but the user said no to turning it on for you." if there
+                   else f"Index asked them about connecting {name}, and they said no.")
         return
 
     run["status"] = "running"

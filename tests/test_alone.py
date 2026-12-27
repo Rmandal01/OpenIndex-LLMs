@@ -63,7 +63,7 @@ class Google:
     def server(self, app):
         async def listed(ctx, params):
             return ListToolsResult(tools=[
-                McpTool(name=n, input_schema={"type": "object"}, annotations=None if ro is None else ToolAnnotations(read_only_hint=ro))
+                McpTool(name=n, input_schema={"type": "object"}, annotations=ToolAnnotations(read_only_hint=ro) if isinstance(ro, bool) else ro)
                 for n, ro in self.tools(app).items()])
 
         async def called(ctx, params):
@@ -267,7 +267,7 @@ FOREIGN = "someone-elses-file"
 ])
 def test_it_asks_every_time(google, do, call):
     runs = do(NEW, call, call, decision="deny")
-    assert asked(runs) == [False, True, False] and runs[2]["result"] == chat.ALREADY_DECLINED and len(google.calls) - len(google.did("get_file_permissions")) == 1
+    assert asked(runs) == [False, True, False] and runs[2]["result"] == chat.ALREADY_DECLINED and [n for n, _ in google.calls if not n.startswith("get_file_")] == ["create_file"]
     assert all(not r["card"].get("for_reply") and r["card"]["can_always_allow"] is False and "alone" not in r for r in runs[1:2]) and "alone" not in runs[2]
 
 
@@ -399,8 +399,33 @@ def test_auto_review_decides_nothing_that_takes_what_was_read_elsewhere(google, 
     own = ToolCall("o", "remember", {"content": "y"})
     events = drive(google.cid, "go", FakeProvider([[calls[0]], [calls[1]], [own], ["ok"]]), monkeypatch, "deny")
     asks = {e["run"]["tool"] for e in events if e["type"] == "tool" and e["run"]["status"] == "waiting"}
-    assert asks == ({"remember", "create_routine"} if seen and on else set())
-    assert lenient == (["remember"] if seen and on else ["remember", "create_routine", "remember"])
+    assert asks == ({"remember", "create_routine"} if seen and on else {"remember"} if seen else set())
+    assert lenient == (["remember"] if seen and on else ["create_routine", "remember"] if seen else ["remember", "create_routine", "remember"])
+
+
+@pytest.mark.parametrize("rule", [False, True])
+def test_only_the_users_rules_allow_what_an_app_calls_destructive(google, do, client, monkeypatch, rule):
+    client.patch("/api/settings", json={"auto_review": True}).raise_for_status()
+    if rule:
+        with connect() as db:
+            db.execute("INSERT INTO approval_rules (id, effect, content) VALUES ('r', 'allow', 'Wiping is fine')")
+    seen, stream = [], FakeProvider.stream
+
+    async def reviewed(self, model, system, messages, tools):
+        if system.startswith("You review"):
+            seen.append(json.loads(messages[0].content))
+            yield '{"ask_rule": null, "decision": "allow", "reason": "ok"}'
+            return
+        async for part in stream(self, model, system, messages, tools):
+            yield part
+
+    monkeypatch.setattr(FakeProvider, "stream", reviewed)
+    google.extra = {"web": {"wipe": ToolAnnotations(destructive_hint=True), "add": ToolAnnotations(destructive_hint=False), "vague": ToolAnnotations()}}
+    assert asked(do(*[("web", name, {}) for name in ("wipe", "add", "vague")])) == [not rule, False, False]
+    assert [(s["call"]["tool"], s["user_messages"]) for s in seen] == [("wipe", [])] * rule + [("add", ["go"]), ("vague", ["go"])]
+    if not rule:
+        do(("web", "wipe", {}), decision="always")
+        assert asked(do(("web", "wipe", {}))) == [False]  # the user's own choice still counts
 
 
 def test_a_memory_carries_the_mark_into_the_agents_other_chats(google, do, client):
@@ -414,6 +439,132 @@ def test_a_memory_carries_the_mark_into_the_agents_other_chats(google, do, clien
         drive(google.cid, "go", FakeProvider([note, ["ok"]]), patch)
     assert asked(do(fetch, cid=older)) == asked(do(fetch, cid=fresh())) == [True] and asked(do(fetch, cid=fresh(bob))) == [False]
     assert not {"saw_private", "saw_outside"} & set(client.get("/api/agents").json()[0])
+
+
+def SAVE(shared=True, content="Lives in Oslo"):  # noqa: N802
+    return ToolCall(f"s{content}", "remember", {"content": content, "shared": shared})
+
+
+def cards_for_sharing(google, *first, shared=True, **how):
+    """Whether a reply that makes these calls and then shares a memory showed a card for that."""
+    with connect() as db:  # for turns that the user didn't begin
+        db.execute("UPDATE agents SET provider_id = 'p', model = 'm'")
+    return next(r["card"] for r in reply(google, [*([c] for c in first), [SAVE(shared)], ["ok"]], **how) if r["tool"] == "remember")
+
+
+def test_a_shared_memory_is_saved_without_a_card_and_shown(client, google):
+    run, = reply(google, [[SAVE()], ["ok"]])
+    saved, = client.get("/api/memories").json()
+    assert not run["card"] and run["status"] == "done" and run["memory"] == {"id": saved["id"], "shared": True} and saved["agent_id"] is None
+    assert set(saved) == {"id", "agent_id", "content", "created_at"}
+    assert run["memory"] == client.get(f"/api/conversations/{google.cid}/messages").json()[-1]["tools"][0]["memory"]
+    assert client.delete(f"/api/memories/{saved['id']}").status_code == 200 and client.get("/api/memories").json() == []
+
+
+@pytest.mark.parametrize("shared", ["true", "yes", 1, [True]])
+def test_only_a_plain_true_is_shared_without_a_card(google, shared):
+    assert cards_for_sharing(google, shared=shared)
+
+
+@pytest.mark.parametrize("shared", [0, "false"])
+def test_the_step_says_how_a_memory_was_saved(client, google, shared):
+    run, = reply(google, [[SAVE(shared)], ["ok"]], decision="allow")
+    saved, = client.get("/api/memories", params={"agent_id": google.agent}).json()
+    assert run["card"] is (shared == "false") and run["memory"] == {"id": saved["id"], "shared": False} and saved["agent_id"] == google.agent
+
+
+def test_what_makes_sharing_ask(client, google):
+    assert cards_for_sharing(google, source="routine") and cards_for_sharing(google, source="agent")
+    client.patch("/api/settings", json={"act_alone": False})
+    assert cards_for_sharing(google)
+    client.patch("/api/settings", json={"act_alone": True})
+    assert not cards_for_sharing(google)
+    for private, outside in ((True, False), (False, True)):
+        cid = new_chat(client, agent_id=google.agent)
+        alone.saw(cid, private, outside)
+        assert cards_for_sharing(google, cid=cid)
+
+
+def test_sharing_asks_after_reading_in_the_same_reply(google):
+    assert cards_for_sharing(google, tool("web", "fetch"), decision="allow")
+
+
+def test_the_users_own_rules_still_come_first(google, monkeypatch):
+    async def ask(ctx, app, tool, args, allowed, said):
+        assert allowed
+        return True, "You want to be asked"
+
+    monkeypatch.setattr(review, "review", ask)
+    assert cards_for_sharing(google)
+
+
+@pytest.mark.parametrize("on", [True, False])
+@pytest.mark.parametrize("seen", [True, False])
+def test_auto_review_never_shares_from_a_marked_chat(google, client, lenient, on, seen):
+    client.patch("/api/settings", json={"act_alone": on})
+    alone.saw(google.cid, False, seen)
+    assert cards_for_sharing(google, source="routine") is seen and lenient == ([] if seen else ["remember"])
+
+
+def test_nothing_changes_for_guests(google, monkeypatch):
+    monkeypatch.setattr(alone, "on", lambda: False)  # what it is for them, see test_it_is_off_for_guests
+    assert cards_for_sharing(google)
+
+
+def test_a_shared_memory_carries_no_mark(google, do, client):
+    alone.saw(google.cid, True, True)
+    assert cards_for_sharing(google, decision="allow")
+    fresh = new_chat(client, agent_id=agent(client, "Bob"))
+    reply(google, [["ok"]], cid=fresh)
+    assert len(client.get("/api/memories").json()) == 1 and alone.marks(fresh) == (False, False)
+
+
+def test_a_mark_goes_when_the_memory_does(google, client):
+    def fresh():
+        cid = new_chat(client, agent_id=google.agent)
+        reply(google, [["ok"]], cid=cid)
+        return alone.marks(cid)
+
+    clean, marked = new_chat(client, agent_id=google.agent), new_chat(client, agent_id=google.agent)
+    kept, = reply(google, [[SAVE(False, "Likes tea")], ["ok"]], cid=clean)
+    assert fresh() == (False, False)
+    alone.saw(clean, True, True)  # later, so what it holds isn't from there
+    assert fresh() == (False, False)
+    alone.saw(marked, False, True)
+    gone, = reply(google, [[SAVE(False, "The code is 1234")], ["ok"]], cid=marked)
+    assert fresh() == (False, True)
+    again = reply(google, [[ToolCall("f", "forget", {"id": gone["memory"]["id"]})], [SAVE(False, "The code is 1234")], ["ok"]], cid=marked)[-1]
+    assert again["memory"] != gone["memory"] and fresh() == (False, True)  # it still knows it from that chat
+    client.delete(f"/api/memories/{again['memory']['id']}").raise_for_status()
+    assert fresh() == (False, False) and alone.marks(marked) == (False, True)
+    assert [m["id"] for m in client.get("/api/memories", params={"agent_id": google.agent}).json()] == [kept["memory"]["id"]]
+
+
+def test_in_a_group_only_the_speakers_own_memories_count(google, client):
+    bob = agent(client, "Bob")
+    alone.saw(google.cid, True, True)
+    reply(google, [[SAVE(False)], ["ok"]])
+    for who, marks in (("Bob", (False, False)), ("Ada", (True, True))):
+        group = client.post("/api/conversations", json={"agent_ids": [google.agent, bob]}).json()["id"]
+        fake = FakeProvider([["ok"]])
+        with pytest.MonkeyPatch.context() as patch:
+            drive(group, f"@{who} hi", fake, patch)
+        assert alone.marks(group) == marks
+
+
+def test_memories_from_before_take_their_agents_marks(google, client):
+    bob = agent(client, "Bob")
+    sql = (MIGRATIONS / "010_memory_marks.sql").read_text()
+    with connect() as db:
+        db.execute("ALTER TABLE memories DROP COLUMN saw_private")
+        db.execute("ALTER TABLE memories DROP COLUMN saw_outside")
+        db.execute("UPDATE agents SET saw_outside = 1 WHERE id = ?", (google.agent,))
+        older = "INSERT INTO memories (id, agent_id, content) VALUES (?, ?, 'x')"
+        db.executemany(older, [("a", google.agent), ("b", bob), ("all", None)])
+        db.executescript(sql)
+        db.execute(older, ("later", bob))  # by an older version on this database
+        got = {r[0]: (r[1], r[2]) for r in db.execute("SELECT id, saw_private, saw_outside FROM memories WHERE agent_id IS NOT NULL")}
+    assert got == {"a": (0, 1), "b": (0, 0), "later": (1, 1)}
 
 
 def test_the_mark_goes_with_a_message_to_another_agent(google, do, client, monkeypatch):
@@ -581,7 +732,7 @@ def test_the_agents_own_mark_counts_for_mail(client, google, monkeypatch):
     monkeypatch.setattr(connect_app, "FREE_IF_CLEAN", {"Gmail"})
     nothing_decided(client)
     with connect() as db:
-        db.execute("UPDATE agents SET saw_outside = 1")
+        db.execute("INSERT INTO memories (id, agent_id, content, saw_private) VALUES ('m', ?, 'x', 0)", (google.agent,))
     real_loading(monkeypatch)
     assert reply(google, [[LOAD("Gmail")], ["ok"]])[0]["status"] == "denied"
 
@@ -726,6 +877,20 @@ def test_what_a_deleted_agent_used_is_no_other_agents(client, google, mail_free)
     assert LOADED(cid, bob, ["web"], True) == ["web"]
     used(google.cid, "drive")  # without a group, that is the chat's own agent
     assert LOADED(google.cid, google.agent, ["web"], True) == ["web", "drive"]
+
+
+def test_what_a_deleted_agent_created_is_no_other_agents(client, google):
+    bob, cy = agent(client, "Bob"), agent(client, "Cy")
+    cid = client.post("/api/conversations", json={"agent_ids": [bob, cy]}).json()["id"]
+    run = {"id": "r", "app": "docs", "tool": "x", "args": {}, "at": 0, "status": "done", "result": "", "made": {"id": "made-create_file-1", "kind": "document"}}
+    with connect() as db:
+        for chat_id, by in ((cid, cy), (google.cid, None)):
+            db.execute("INSERT INTO messages (id, conversation_id, role, content, tools, agent_id) VALUES (?, ?, 'assistant', 'ok', ?, ?)",
+                       (uuid4().hex, chat_id, json.dumps([run]), by))
+    made = lambda chat_id, who: alone.Alone(chat_id, who, None, [])._made("made-create_file-1")  # noqa: E731
+    assert (made(cid, cy), made(cid, bob), made(google.cid, google.agent)) == ("before", None, "before")
+    client.delete(f"/api/agents/{cy}").raise_for_status()
+    assert made(cid, bob) is None
 
 
 def test_an_app_that_is_no_longer_on_is_asked_for_again(client, google, monkeypatch, mail_free):
@@ -944,18 +1109,3 @@ def test_stop_ends_the_step_in_progress_and_all_after_it(client, google, monkeyp
     assert [name for name, _ in google.calls] == ["get_file_metadata"]
     run, = client.get(f"/api/conversations/{google.cid}/messages").json()[-1]["tools"]
     assert run["status"] == "stopped"
-
-
-@pytest.mark.parametrize("on", [True, False])
-def test_a_card_says_which_of_googles_known_tools_it_is_about(client, google, do, on):
-    assert client.patch("/api/settings", json={"act_alone": on}).status_code < 300
-    google.extra = {"web": {"trash_file": False}, "drive": {"trash_message": False}}
-    with connect() as db:
-        db.execute("UPDATE apps SET name = 'Google Drive' WHERE id = 'web'")
-    known = [(app, tool, {arg: "x"}) for app, tools in alone.ASKS.items() for tool, arg in tools.items()]
-    others = [("web", "trash_file", {"fileId": "x"}), ("drive", "trash_message", {"messageId": "x"}), ("drive", "trash_file", {"fileId": "x", "forever": True}),
-              ("drive", "trash_file", {}), ("drive", "update_file", {"fileId": "x", "ask": "trash_file"})]
-    given = [("Google_Drive" if app == "web" else app, tool, args) for app, tool, args in [*known, *others]]
-    runs = do(*given)
-    assert all(asked(runs)) and [r["card"].get("ask") for r in runs] == [tool for _, tool, _ in known] + [None] * len(others)
-    assert len(known) == 3
