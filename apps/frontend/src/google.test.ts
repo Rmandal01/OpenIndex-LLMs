@@ -20,7 +20,7 @@ test('the consent text belongs to its version, and the backend asks for the same
     The owner of this Index runs the server it is on, and could access everything stored there, including your Google sign-in.
     Deleted chats can stay in backups and in copies of the machine until newer ones replace them. That only happens when you use Index. If you stop, they stay until the owner deletes your Index.
     After this, this Index can only use Google Gemini, even if you disconnect Google later.
-    To disconnect, remove all Google apps under Connect models &gt; Apps. Index then deletes its sign-in and asks Google to end its access. You can also end it in your Google account.
+    To disconnect, choose Disconnect Google under Connect models &gt; Apps, or remove all Google apps there. Index then deletes its sign-in and asks Google to end its access. You can also end it in your Google account.
     Use a personal Google account, not one from work or school.
     How this Index handles your data
     Not now

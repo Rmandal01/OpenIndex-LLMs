@@ -9,7 +9,7 @@ const here = Intl.DateTimeFormat().resolvedOptions().timeZone
 const when = (iso: string, timeZone = here) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone })
 
 /** What an agent does on its own and what it remembers, beside its chat. */
-export function Details({ agent, onEdit, onClose }: { agent: Agent; onEdit: () => void; onClose: () => void }) {
+export function Details({ agent, guest, onEdit, onClose }: { agent: Agent; guest: boolean; onEdit: () => void; onClose: () => void }) {
   const [routines, setRoutines] = useState<Routine[] | null>(null)
   const [memories, setMemories] = useState<Memory[] | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -62,10 +62,10 @@ export function Details({ agent, onEdit, onClose }: { agent: Agent; onEdit: () =
       </div>
       {error && <p role="alert" className="mt-4 break-words">{error}</p>}
 
-      <h3 className="mt-6 font-semibold">Routines</h3>
-      {routines?.length === 0 && <p className="mt-2 text-muted">No routines yet. Ask {agent.name} to do something on a schedule.</p>}
+      {!guest && <h3 className="mt-6 font-semibold">Routines</h3>}
+      {!guest && routines?.length === 0 && <p className="mt-2 text-muted">No routines yet. Ask {agent.name} to do something on a schedule.</p>}
       <ul>
-        {routines?.map((r) => (
+        {!guest && routines?.map((r) => (
           <li key={r.id} className="mt-3 flex items-start gap-3">
             <div className="min-w-0 flex-1">
               <p className="break-words">{r.name}</p>

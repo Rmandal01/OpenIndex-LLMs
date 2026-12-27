@@ -1,7 +1,6 @@
 import { Cloud, Monitor } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { api, hosted, type Agent, type Conversation, type Provider, type Rule, type Settings } from './api'
-import { COMMANDS_LOCKED } from './AppsTab'
 import { Avatar } from './Avatar'
 import { ConfirmButton } from './ui'
 
@@ -190,7 +189,9 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
           <div className="mb-3 flex items-center justify-between gap-4">
             <div>
               <h2 className="font-semibold">Models</h2>
-              <p className="text-muted">{hosted
+              <p className="text-muted">{settings.execution_locked // only someone else's guest has this
+                ? "Your chats and keys are on a machine in the Vercel account of this Index's owner, who could technically access everything stored there, including your keys. Messages go from there to the AI provider."
+                : hosted
                 ? 'Your chats and keys are on your private Vercel machine, where keys are kept encrypted. Messages go from there to the provider you pick.'
                 : "Keys are kept in your system's credential store. Messages go straight from this computer to the provider you pick."}</p>
             </div>
@@ -225,7 +226,7 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
           {failed('notifications')}
         </section>
 
-        <section>
+        {!settings.guest && <section>
           <div className="flex items-center justify-between gap-6">
             <label htmlFor="timezone">
               <span className="block font-semibold">Timezone</span>
@@ -236,14 +237,14 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
             </select>
           </div>
           {failed('timezone')}
-        </section>
+        </section>}
 
-        <fieldset>
+        {!settings.execution_locked && <fieldset>
           <legend className="font-semibold">{hosted ? "Commands on Index's machine" : 'Commands on this computer'}</legend>
-          <p className="mb-3 text-muted">Lets agents run commands and work with files in their workspace folder. {settings.execution_locked ? '' : hosted
+          <p className="mb-3 text-muted">Lets agents run commands and work with files in their workspace folder. {hosted
             ? 'If you turn on commands or local apps, a harmful one can read your chats, pretend to be Index, and see what you type, including new API keys. Turning them off again may not undo that.'
             : 'A command can reach the whole computer, not only that folder.'}</p>
-          {settings.execution_locked ? <p>{COMMANDS_LOCKED}</p> : EXECUTION.filter(([value]) => !hosted || value !== 'always').map(([value, label, detail]) => (
+          {EXECUTION.filter(([value]) => !hosted || value !== 'always').map(([value, label, detail]) => (
             <label key={value} className="flex cursor-pointer items-start gap-3 py-1.5">
               <input type="radio" name="execution" className="mt-0.5 size-4 flex-none accent-current" checked={execution === value}
                 onChange={() => (value === 'always' ? setConfirming(true) : save('execution', { execution: value }))} />
@@ -251,9 +252,9 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
             </label>
           ))}
           {failed('execution')}
-        </fieldset>
+        </fieldset>}
 
-        <section>
+        {!settings.guest && <section>
           <div className="flex items-center justify-between gap-6">
             <div>
               <h2 className="font-semibold">Auto review</h2>
@@ -273,7 +274,7 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
               <p className="mt-3 text-muted">If both kinds fit an action, Index asks you.</p>
             </>
           )}
-        </section>
+        </section>}
 
         <section>
           <h2 className="mb-1 font-semibold">Hidden from the sidebar</h2>
@@ -307,7 +308,7 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
           <div>
             <h2 className="font-semibold">Delete all conversations</h2>
             <p className="text-muted">{hosted
-              ? 'Permanently erases every conversation from Index. Up to 7 backups and 3 machine snapshots can still hold old chats. Agents and providers stay.'
+              ? `Permanently erases every conversation from Index. Up to ${settings.execution_locked ? 9 : 7} backups and 3 machine snapshots can still hold old chats. Agents and providers stay.`
               : 'Permanently erases every conversation from this computer. Agents and providers stay.'}</p>
           </div>
           <ConfirmButton label="Delete all conversations" confirm="Delete everything?" className="btn" onConfirm={onDeleteAll}>Delete all</ConfirmButton>

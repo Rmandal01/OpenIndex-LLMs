@@ -1,6 +1,6 @@
 import { Cloud, Monitor, Search, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { AppsTab } from './AppsTab'
+import { AppsTab, isGoogle } from './AppsTab'
 import { api, hosted, type App, type Preset, type Provider, type Settings } from './api'
 import { Tile } from './Tile'
 import { ConfirmButton } from './ui'
@@ -8,6 +8,17 @@ import { ConfirmButton } from './ui'
 const CUSTOM: Preset = {
   name: 'Custom', kind: 'openai', base_url: '',
   description: `Any OpenAI- or Anthropic-compatible server${hosted ? ' on the internet' : ', including Ollama or LM Studio on this computer'}`,
+}
+
+/** Where each provider hands out its API keys. */
+const KEYS: Record<string, string> = {
+  OpenAI: 'https://platform.openai.com/api-keys',
+  Anthropic: 'https://platform.claude.com/settings/keys',
+  xAI: 'https://console.x.ai',
+  'Google Gemini': 'https://aistudio.google.com/apikey',
+  DeepSeek: 'https://platform.deepseek.com/api_keys',
+  Mistral: 'https://console.mistral.ai/api-keys',
+  OpenRouter: 'https://openrouter.ai/settings/keys',
 }
 
 type Tab = 'models' | 'apps'
@@ -20,13 +31,14 @@ export function Usage({ usage }: { usage: Provider['usage'] }) {
 }
 
 /** Where model providers and apps are connected. Keys and tokens go to the system's credential store, or an encrypted file when hosted. */
-export function ConnectDialog({ tab, onTab, providers, apps, onChanged, onAppsChanged, onClose }: {
-  tab: Tab; onTab: (tab: Tab) => void; providers: Provider[]; apps: App[]
+export function ConnectDialog({ guest, tab, onTab, providers, apps, onChanged, onAppsChanged, onClose }: {
+  guest: boolean; tab: Tab; onTab: (tab: Tab) => void; providers: Provider[]; apps: App[]
   onChanged: () => Promise<void>; onAppsChanged: () => Promise<void>; onClose: () => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [presets, setPresets] = useState<Preset[]>([])
   const [query, setQuery] = useState('')
+  const [signedOut, setSignedOut] = useState(false) // of Google
   const [form, setForm] = useState<(Preset & { key: string; custom: boolean }) | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -71,14 +83,14 @@ export function ConnectDialog({ tab, onTab, providers, apps, onChanged, onAppsCh
       <div className="flex items-center gap-3 px-8 pb-4 pt-7">
         <h2 id="connect-title" className="sr-only">Connect</h2>
         <div role="tablist" aria-label="Connect" className="mr-auto flex gap-1">
-          {(['models', 'apps'] as const).map((t) => (
+          {(guest ? ['models'] as const : ['models', 'apps'] as const).map((t) => (
             <button key={t} role="tab" aria-selected={tab === t} onClick={() => { onTab(t); setQuery('') }}
               className={`rounded-full px-4 py-1.5 text-lg font-semibold capitalize ${tab === t ? 'bg-line' : 'text-muted hover:text-fg'}`}>
               {t}
             </button>
           ))}
         </div>
-        <span className="text-muted">{tab === 'models' ? providers.length : apps.length} connected</span>
+        <span className="text-muted">{tab === 'models' ? providers.length : apps.filter((a) => !(signedOut && isGoogle(a))).length} connected</span>
         <button className="icon-btn" aria-label="Close" onClick={onClose}><X size={16} /></button>
       </div>
       <div className="px-8 pb-4">
@@ -89,7 +101,7 @@ export function ConnectDialog({ tab, onTab, providers, apps, onChanged, onAppsCh
         </label>
       </div>
 
-      {tab === 'apps' ? <AppsTab apps={apps} query={q} onChanged={onAppsChanged} /> : (
+      {tab === 'apps' ? <AppsTab apps={apps} query={q} onChanged={onAppsChanged} onSignedOut={setSignedOut} /> : (
       <div className="overflow-y-auto px-8 pb-8">
         {providers.filter(matches).length > 0 && (
           <section className="mb-6">
@@ -112,7 +124,7 @@ export function ConnectDialog({ tab, onTab, providers, apps, onChanged, onAppsCh
 
         <section>
           <h3 className="mb-2 font-semibold">Providers</h3>
-          {locked && <p className="text-muted">This Index has Google apps, or had them, so it can only use the AI that comes with it. For a provider of your own, ask its owner for an Index without Google apps.</p>}
+          {locked && <p className="text-muted">{guest ? 'Guests can only use the AI that comes with this Index.' : 'This Index has Google apps, or had them, so it can only use the AI that comes with it. For a provider of your own, ask its owner for an Index without Google apps.'}</p>}
           {locked === false && available.length === 0 && <p className="py-4 text-muted">No provider matches “{query}”.</p>}
           <div className="grid grid-cols-1 gap-x-8 sm:grid-cols-2">
             {locked === false && available.map((p) => {
@@ -147,6 +159,11 @@ export function ConnectDialog({ tab, onTab, providers, apps, onChanged, onAppsCh
                         <button type="button" className="btn" onClick={() => { setForm(null); setError(null) }}>Cancel</button>
                         <button className="btn btn-primary" disabled={busy}>{busy ? 'Checking' : 'Connect'}</button>
                       </div>
+                      {!form.custom && KEYS[form.name] && (
+                        <p className="text-xs text-muted">
+                          <a className="text-fg underline" href={KEYS[form.name]} target="_blank" rel="noopener noreferrer">Get an API key from {form.name}</a>. Using it may cost money.
+                        </p>
+                      )}
                       {error && <p role="alert">{error}</p>}
                     </form>
                   )}

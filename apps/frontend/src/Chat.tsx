@@ -30,6 +30,7 @@ interface ChatProps {
   onEditAgent: (id: string) => void
   onEditGroup: () => void
   onConnect: () => void
+  guest: boolean
 }
 
 export function ChatPage(props: ChatProps) {
@@ -39,7 +40,7 @@ export function ChatPage(props: ChatProps) {
     <div className="flex min-h-0 flex-1">
       {/* In a narrow window the details lie over the chat, which must not take the focus behind them. */}
       <div className="flex min-w-0 flex-1 flex-col max-md:[&:has(+aside)]:invisible"><ChatView {...props} details={details} onDetails={() => setDetails(!details)} /></div>
-      {agent && details && <Details agent={agent} onEdit={() => onEditAgent(agent.id)} onClose={() => setDetails(false)} />}
+      {agent && details && <Details agent={agent} guest={props.guest} onEdit={() => onEditAgent(agent.id)} onClose={() => setDetails(false)} />}
     </div>
   )
 }
@@ -77,7 +78,7 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
 
   const composer = (
     <Composer
-      busy={busy} ready={!!model && session?.phase !== 'loading'} members={members} skilled={!!agent || group} placeholder={agent ? `Message ${agent.name}` : group ? 'Message the group, or type @ to pick who answers' : 'Ask anything'}
+      busy={busy} ready={!!model && session?.phase !== 'loading'} missing={model ? null : providers.length ? 'Choose a model first' : 'Connect a provider first'} members={members} skilled={!!agent || group} placeholder={agent ? `Message ${agent.name}` : group ? 'Message the group, or type @ to pick who answers' : 'Ask anything'}
       refused={session?.refused ?? null} onTookBack={() => tookBack(id!)}
       onTyping={setTyping} onSend={(content) => submit({ content })} onStop={() => id && stop(id)}
     >
@@ -101,6 +102,12 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
           )}
           {composer}
           {problem && <p role="alert" className="mt-4 text-muted">{problem}</p>}
+          {!providers.length && (
+            <p className="mt-4 max-w-xl text-center text-muted">
+              To answer you, Index needs an AI provider, such as OpenAI or Google. You connect one with an API key from its website, and using it may cost money.{' '}
+              <button className="text-fg underline" onClick={onConnect}>Choose a provider and get a key</button>
+            </p>
+          )}
           {agents.length > 0 && (
             <div className="mt-5 flex flex-wrap justify-center gap-2" role="group" aria-label="Chat with an agent">
               {agents.map((a) => (
@@ -325,8 +332,8 @@ export function mentionAt<T extends { name: string }>(text: string, caret: numbe
   return matches.length ? { start: found.index, matches } : null
 }
 
-function Composer({ busy, ready, members, skilled, placeholder, children, refused, onTookBack, onTyping, onSend, onStop }: {
-  busy: boolean; ready: boolean; members: Agent[]; skilled: boolean; placeholder: string; children: React.ReactNode
+function Composer({ busy, ready, missing, members, skilled, placeholder, children, refused, onTookBack, onTyping, onSend, onStop }: {
+  busy: boolean; ready: boolean; missing: string | null; members: Agent[]; skilled: boolean; placeholder: string; children: React.ReactNode
   refused: string | null; onTookBack: () => void
   onTyping: (typing: boolean) => void; onSend: (text: string) => Promise<boolean>; onStop: () => void
 }) {
@@ -334,6 +341,7 @@ function Composer({ busy, ready, members, skilled, placeholder, children, refuse
   const input = useRef<HTMLTextAreaElement>(null)
   const [caret, setCaret] = useState(0)
   const [at, setAt] = useState(0)
+  const [tried, setTried] = useState(false) // to send without a model
   const [closed, setClosed] = useState<number | null>(null) // where the @ is whose list was closed with Esc
   const listId = useId()
   const [skills, setSkills] = useState<Skill[]>([])
@@ -362,6 +370,7 @@ function Composer({ busy, ready, members, skilled, placeholder, children, refuse
   }, [busy, onStop])
 
   const submit = async () => {
+    if (text.trim() && !busy) setTried(!!missing)
     if (!text.trim() || busy || !ready) return
     const sent = text
     setText('')
@@ -416,6 +425,7 @@ function Composer({ busy, ready, members, skilled, placeholder, children, refuse
         onChange={(e) => {
           const { value, selectionStart } = e.target
           setText(value)
+          setTried(false)
           setCaret(selectionStart)
           setAt(0)
           if (closed !== null && value[closed] !== '@') setClosed(null)
@@ -428,12 +438,13 @@ function Composer({ busy, ready, members, skilled, placeholder, children, refuse
           if (e.key === 'Enter' && !e.shiftKey && !composing(e)) { e.preventDefault(); void submit() }
         }}
       />
+      {tried && missing && <p role="alert" className="px-4 pb-2">{missing}.</p>}
       <div className="flex items-center justify-end gap-2">
         {children}
         {busy ? (
           <button type="button" aria-label="Stop" title="Stop (Esc)" className="btn btn-primary !w-9 !p-0" onClick={onStop}><Square size={12} fill="currentColor" /></button>
         ) : (
-          <button aria-label="Send" title={ready ? 'Send (Enter)' : 'Choose a model first'} className="btn btn-primary !w-9 !p-0" disabled={!ready || !text.trim()}><ArrowUp size={18} /></button>
+          <button aria-label="Send" title={missing ?? 'Send (Enter)'} className="btn btn-primary !w-9 !p-0" disabled={!(ready || missing) || !text.trim()}><ArrowUp size={18} /></button>
         )}
       </div>
     </form>

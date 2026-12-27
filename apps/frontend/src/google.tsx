@@ -39,7 +39,7 @@ export function GoogleConsent({ client, onAgree, onClose }: { client: GoogleClie
         <li>The owner of this Index runs the server it is on, and could access everything stored there, including your Google sign-in.</li>
         <li>Deleted chats can stay in backups and in copies of the machine until newer ones replace them. That only happens when you use Index. If you stop, they stay until the owner deletes your Index.</li>
         <li>After this, this Index can only use {ai ?? 'the AI that comes with it'}, even if you disconnect Google later.</li>
-        <li>To disconnect, remove all Google apps under Connect models &gt; Apps. Index then deletes its sign-in and asks Google to end its access. You can also end it in your Google account.</li>
+        <li>To disconnect, choose Disconnect Google under Connect models &gt; Apps, or remove all Google apps there. Index then deletes its sign-in and asks Google to end its access. You can also end it in your Google account.</li>
       </ul>
       <p className="mb-3">Use a personal Google account, not one from work or school.</p>
       <p className="mb-5"><a className="underline" href="/privacy" target="_blank" rel="noopener noreferrer">How this Index handles your data</a></p>

@@ -24,7 +24,6 @@ interface Preset {
 const google = (name: string, server: string, description: string): Preset =>
   ({ name, description, transport: 'http', url: `https://${server}mcp.googleapis.com/mcp/v1self`, auth: 'oauth', google: true })
 
-export const COMMANDS_LOCKED = 'The owner of this Index has turned commands off.'
 const HERE = hosted ? "Index's machine" : 'this computer'
 
 // Each remote address was checked to answer as an MCP server that asks for sign-in.
@@ -52,7 +51,7 @@ export const PRESETS: Preset[] = [
 
 /** All of Google's apps share one sign-in, so they are connected together. */
 const GOOGLE: Preset = { name: 'Google', description: '', transport: 'http', auth: 'oauth', google: true }
-const isGoogle = (a: App) => PRESETS.some((p) => p.google && p.url === a.url)
+export const isGoogle = (a: App) => PRESETS.some((p) => p.google && p.url === a.url)
 
 /** Splits a command line into words. Double quotes keep spaces together; backslashes are kept as they are. */
 export function splitCommand(line: string): string[] {
@@ -75,7 +74,7 @@ const INTERRUPTED = 'The sign-in was interrupted. Try again.' // what Index says
 interface SignIn { id: string; url: string }
 interface SignInResult { state: 'waiting' | 'connected' | 'failed' | 'cancelled'; error: string | null }
 
-export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string; onChanged: () => Promise<void> }) {
+export function AppsTab({ apps, query, onChanged, onSignedOut }: { apps: App[]; query: string; onChanged: () => Promise<void>; onSignedOut: (signedOut: boolean) => void }) {
   const [form, setForm] = useState<Form | null>(null)
   const [busy, setBusy] = useState<string | null>(null) // the id (or 'new') of the app being connected
   const [error, setError] = useState<string | null>(null)
@@ -201,11 +200,15 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
   const offered = google?.apps ?? GOOGLE_APPS
   const signedIn = !!google?.google?.signed_in
   const missing = google?.google?.missing ?? []
+  const signedOut = google?.google?.signed_in === false // its apps stay in the list, but none of them works
+  useEffect(() => onSignedOut(signedOut), [signedOut])
+  const lacking = useRef<HTMLParagraphElement>(null)
+  useEffect(() => lacking.current?.scrollIntoView({ block: 'nearest' }), [missing.join(), apps.length]) // it may be below the visible part of the list
   const entry = { ...GOOGLE, description: `${list(offered)}, with one sign-in` }
   /** Until Google is signed in, its apps are one entry. After that, each one that was removed can be added back. */
   const shown = [
     ...((google || unknown) && offered.length && (!signedIn || form?.preset === GOOGLE) && matches(entry) ? [GOOGLE] : []),
-    ...PRESETS.filter((p) => matches(p) && (!p.google || (signedIn && offered.includes(p.name) && !missing.includes(p.name) && !connectedTo(apps, p)))),
+    ...PRESETS.filter((p) => matches(p) && (locked === false || p.custom || (p.transport === 'http' && !p.localOnly)) && (!p.google || (signedIn && offered.includes(p.name) && !missing.includes(p.name) && !connectedTo(apps, p)))),
   ]
   const remove = (path: string) => async () => {
     const { access_left } = (await api.delete<{ access_left?: boolean } | null>(path)) ?? {}
@@ -230,7 +233,7 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
                     <span className="flex items-center gap-1.5">{a.name}{a.transport === 'stdio' && <Monitor size={12} className="text-muted" aria-label={`Runs on ${HERE}`} />}</span>
                     <span className="block truncate text-xs text-muted" title={a.error ?? undefined}>
                       {busy === a.id ? (a.auth === 'oauth' && (!hosted || signIn) ? 'Finish signing in in your browser' : 'Connecting')
-                        : a.state === 'connected' ? `${a.tools.length} ${a.tools.length === 1 ? 'tool' : 'tools'}` : a.state === 'error' ? `Not connected: ${a.error}` : 'Connects when an agent uses it'}
+                        : signedOut && isGoogle(a) ? 'Sign in to Google first' : a.state === 'connected' ? `${a.tools.length} ${a.tools.length === 1 ? 'tool' : 'tools'}` : a.state === 'error' ? `Not connected: ${a.error}` : 'Connects when an agent uses it'}
                     </span>
                   </span>
                   {!isGoogle(a) && <button className="icon-btn" aria-label={`Reconnect ${a.name}`} title="Reconnect" disabled={!!busy}
@@ -259,7 +262,7 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
                 <p>The text about Google is new, and your Google apps wait until you accept it.{' '}
                   <button className="underline" disabled={!!busy} onClick={() => setConsenting({ client: google!, form: null })}>Read it</button></p>
               )}
-              {signedIn && missing.length > 0 && <p>Google didn't give Index every permission for {list(missing)}. Sign in again and tick everything to use {missing.length === 1 ? 'it' : 'them'}.</p>}
+              {signedIn && missing.length > 0 && <p ref={lacking}>Google didn't give Index every permission for {list(missing)}. Sign in again and tick everything to use {missing.length === 1 ? 'it' : 'them'}.</p>}
               <p className="text-xs text-muted">Index's access to Google ends only when you remove the last Google app, disconnect Google, or end it in{' '}
                 <a className="underline hover:text-fg" href="https://myaccount.google.com/connections" target="_blank" rel="noopener noreferrer">your Google account</a>.
                 {!google?.managed && <>{' '}<button className="underline hover:text-fg" disabled={!!busy} onClick={() => start(GOOGLE, true)}>Replace the client ID and secret</button></>}</p>
@@ -282,7 +285,7 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
         <div className="grid grid-cols-1 gap-x-8 sm:grid-cols-2">
           {shown.map((p) => {
             const editing = form?.preset === p
-            const description = p === GOOGLE ? entry.description : p.description
+            const description = p === GOOGLE ? entry.description : p.custom && locked ? 'Any MCP server with a URL' : p.description
             const off = !p.custom && p.transport === 'stdio' && !commands
             const away = hosted && p.localOnly
             return (
@@ -293,7 +296,7 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
                     <span className="block">{p.name}</span>
                     <span className={`block text-xs text-muted ${editing ? '' : 'truncate'}`} title={description}>{description}</span>
                     {away && <span className="block text-xs text-muted">Works only in Index on your computer.</span>}
-                    {off && locked !== null && <span className="block text-xs text-muted">{locked ? COMMANDS_LOCKED : 'Needs commands turned on in Settings. We recommend leaving them off.'}</span>}
+                    {off && <span className="block text-xs text-muted">Needs commands turned on in Settings. We recommend leaving them off.</span>}
                   </span>
                   {away ? null : connectedTo(apps, p) && !editing
                     ? <span className="text-xs text-muted">Connected</span>
@@ -379,7 +382,7 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
                     {p === GOOGLE && !form.setup && (
                       <>
                         <p>Google will ask for one permission after another. Tick all of them: an app that lacks one stays off.{offered.includes('Gmail') && ' They include reading, writing and sending mail, though Index currently gets no tool for sending.'}</p>
-                        {connectedGoogle && <p>This ends the sign-in you have now. If you stop halfway, Google stays disconnected until you sign in.</p>}
+                        {signedIn && <p>This ends the sign-in you have now. If you stop halfway, the Google apps that work now stop too, until you sign in again.</p>}
                       </>
                     )}
                     {p === GOOGLE && form.client && !form.client.managed && !form.setup && !busy && (

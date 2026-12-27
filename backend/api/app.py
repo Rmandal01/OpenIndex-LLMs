@@ -220,7 +220,7 @@ class Hosted:
 
     hosts: list[str]  # the names this server is reached by
     secret_key: str = field(repr=False)  # opens the file with the API keys; at least 32 characters
-    limits: Limits = Limits(limited=True)  # what isn't allowed on purpose, isn't
+    limits: Limits = Limits(limited=True, guest=True)  # what isn't allowed on purpose, isn't
 
 
 class RequireToken:
@@ -311,7 +311,7 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
     @api.post("/providers")
     async def add_provider(p: ProviderIn) -> dict:
         if shared.only_shared():
-            raise HTTPException(400, shared.ONLY_SHARED)
+            raise HTTPException(400, shared.why_only_shared())
         try:
             url = registry.check_url(p.base_url.strip())
         except ValueError as e:
@@ -565,6 +565,8 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
 
     @api.post("/apps")
     async def add_app(a: AppIn) -> dict:
+        if limits.current.guest:
+            raise HTTPException(400, f"Apps {limits.NOT_FOR_GUESTS}")
         url = ""
         if a.transport == "stdio" and not a.command:
             raise HTTPException(400, "Enter the command that starts the server")
@@ -739,6 +741,8 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
         locked = {"execution": "never", "execution_locked": True} if limits.current.limited else {}
         if shared.only_shared():
             locked["providers_locked"] = True
+        if limits.current.guest:
+            locked["guest"] = True
         return {"name": limits.current.user_name or getpass.getuser(), **saved, **locked}
 
     @api.patch("/settings")

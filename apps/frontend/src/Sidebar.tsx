@@ -60,7 +60,7 @@ export interface SidebarActions {
   deleteAgent: (id: string) => void
   deleteConversation: (id: string) => void
   connect: () => void
-  connectApps: () => void
+  connectApps?: () => void // not for guests
   showShortcuts: () => void
   toggleTheme: () => void
   leave?: () => void // quits Index, or signs out of a hosted one; not in the app window, where closing it quits
@@ -69,13 +69,14 @@ export interface SidebarActions {
 const initials = (name: string) => name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('')
 const copy = (text: string) => void navigator.clipboard.writeText(text).catch(() => {})
 
-export function Sidebar({ view, agents, conversations: current, openAgentId, primaryId, name, theme, act, onView, onAgent, onNewChat, onSearch, onHide }: {
+export function Sidebar({ view, agents, conversations: current, openAgentId, primaryId, name, guest, theme, act, onView, onAgent, onNewChat, onSearch, onHide }: {
   view: View
   agents: Agent[]
   conversations: Conversation[]
   openAgentId: string | null
   primaryId: string | null | undefined
   name: string
+  guest: boolean
   theme: 'dark' | 'light'
   act: SidebarActions
   onView: (v: View) => void
@@ -137,7 +138,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
   const accountMenu: MenuItem[] = [
     { label: 'Settings', icon: <Settings2 size={14} />, onSelect: () => onView({ page: 'settings' }) },
     { label: 'Connect models', icon: <Plug size={14} />, onSelect: act.connect },
-    { label: 'Connect apps', icon: <Blocks size={14} />, onSelect: act.connectApps },
+    ...(act.connectApps ? [{ label: 'Connect apps', icon: <Blocks size={14} />, onSelect: act.connectApps }] : []),
     { label: theme === 'dark' ? 'Use light theme' : 'Use dark theme', icon: <SunMoon size={14} />, onSelect: act.toggleTheme },
     { label: 'Keyboard shortcuts', icon: <Keyboard size={14} />, onSelect: act.showShortcuts },
     ...(act.leave ? [{ label: hosted ? 'Sign out' : 'Quit Index', icon: hosted ? <LogOut size={14} /> : <Power size={14} />, onSelect: act.leave }] : []),
@@ -259,7 +260,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
           {navButton('New agent', <Plus size={16} />, () => onView({ page: 'agents', id: null }), view.page === 'agents' && !view.id)}
           {navButton('New group', <Users size={16} />, act.newGroup)}
           {navButton('Skills', <ScrollText size={16} />, () => onView({ page: 'skills' }), view.page === 'skills')}
-          {navButton('Routines', <Clock size={16} />, () => onView({ page: 'routines' }), view.page === 'routines')}
+          {!guest && navButton('Routines', <Clock size={16} />, () => onView({ page: 'routines' }), view.page === 'routines')}
         </div>
 
         {groupChats.length > 0 && (

@@ -980,15 +980,80 @@ SHARED_JSON = {"preset": "Google Gemini", "key": KEY, "models": ["gemini-a"]}
 
 
 def test_what_is_not_said_is_not_allowed(launch, caplog):
-    assert launch() == (Limits(limited=True), []) and Hosted([HOST], "s" * 32).limits == Limits(limited=True)
-    assert launch(HTTPS_PROXY="http://127.0.0.1:1") == (Limits(limited=True), [])
+    guest = Limits(limited=True, guest=True)
+    assert launch() == (guest, []) and Hosted([HOST], "s" * 32).limits == guest
+    assert launch(INDEX_FRIEND="1") == (Limits(limited=True), [])
+    assert launch(HTTPS_PROXY="http://127.0.0.1:1") == (guest, [])
     assert launch(INDEX_OWNER="1") == (Limits(), [])
     allowed, left = launch(
-        INDEX_GOOGLE_APPS=" docs, Calendar,photos,", INDEX_GOOGLE_CLIENT=json.dumps(CLIENT), INDEX_SHARED_PROVIDER=json.dumps(SHARED_JSON)
+        INDEX_FRIEND="1", INDEX_GOOGLE_APPS=" docs, Calendar,photos,", INDEX_GOOGLE_CLIENT=json.dumps(CLIENT), INDEX_SHARED_PROVIDER=json.dumps(SHARED_JSON)
     )
     assert left == [] and allowed.limited and allowed.google_apps == ("docs", "calendar") and allowed.google_client == CLIENT
     assert (allowed.provider.key, allowed.provider.requests_per_day, allowed.provider.first_model) == (KEY, 200, "gemini-a")
     assert "ignored 'photos'" in caplog.text
+
+
+# Guests, from an open link
+
+
+def guest(start, **change):
+    return start(limited=True, guest=True, provider=provider(**change))
+
+
+ROUTINE = {"name": "Tidy", "task": "Tidy up", "schedule": {"every_minutes": 5}, "timezone": "UTC"}
+
+
+def test_a_guest_can_only_chat(start, gemini, google, monkeypatch):
+    client = friend(start)  # all of it is there from a time as a friend
+    ada, bob = make_agent(client), make_agent(client, "Bob")
+    routine = client.post("/api/routines", json={**ROUTINE, "agent_id": ada}).json()["id"]
+    with connect() as db:
+        db.execute("INSERT INTO apps (id, name, transport, url, auth) VALUES ('n', 'Notion', 'http', 'https://mcp.notion.com/mcp', 'none')")
+        db.execute("UPDATE agents SET apps = '[\"n\"]' WHERE id = ?", (ada,))
+        db.execute("UPDATE routines SET next_run_at = '2020-01-01T00:00:00Z'")
+    client = guest(start)
+    settings = client.get("/api/settings").json()
+    assert settings["guest"] is settings["providers_locked"] is settings["execution_locked"] is True and settings["execution"] == "never"
+
+    body = json.loads(talk(client, ada) and gemini.seen[-1].content)
+    offered = {t["function"]["name"] for t in body["tools"]}
+    assert offered == {"remember", "forget", "save_skill"} | ({"read_skill"} & offered)
+    assert "create_routine" not in str(body) and "message_agent" not in str(body) and "connect_app" not in str(body)
+
+    refused = "aren't available for guests"
+    for url in ("https://mcp.notion.com/mcp", "https://mcp.example.com/mcp", google.url):
+        res = client.post("/api/apps", json={"name": "X", "transport": "http", "url": url, "auth": "oauth", "browser": BROWSER})
+        assert res.status_code == 400 and refused in res.json()["detail"]
+    assert refused in client.post("/api/apps", json=STDIO).json()["detail"]
+    assert refused in client.post("/api/apps/n/connect", json={"browser": BROWSER}).json()["detail"]
+    assert client.post("/api/google", json={"browser": BROWSER}).status_code == 400 and connect_app.available() == {}
+    assert client.post("/api/providers", json=MINE_TOO).json()["detail"] == shared_module.GUESTS_ONLY_SHARED
+
+    for method, path, sent in (("post", "", {**ROUTINE, "agent_id": bob}), ("put", f"/{routine}", {**ROUTINE, "agent_id": ada}),
+                               ("patch", f"/{routine}", {"paused": False}), ("post", f"/{routine}/test", {})):
+        res = client.request(method, f"/api/routines{path}", json=sent)
+        assert res.status_code == 400 and refused in res.json()["detail"]
+    client.app.state.scheduler.tick()
+    old, = client.get("/api/routines").json()
+    assert old["runs"] == [] and client.delete(f"/api/routines/{routine}").status_code == 200  # it can go
+    assert client.delete("/api/apps/n").status_code == 200
+
+
+def test_a_guest_gets_less_per_day_however_much_friends_get(launch, start, gemini):
+    large = {**SHARED_JSON, "requests_per_day": 1000}
+    given = launch(INDEX_SHARED_PROVIDER=json.dumps(large))[0].provider
+    assert {name: getattr(given, name) for name in shared_module.GUEST} == shared_module.GUEST and given.key == KEY
+    assert launch(INDEX_FRIEND="1", INDEX_SHARED_PROVIDER=json.dumps(large))[0].provider.requests_per_day == 1000
+    assert launch(INDEX_SHARED_PROVIDER=json.dumps({**SHARED_JSON, "requests_per_day": 5}))[0].provider.requests_per_day == 5
+    client = start(limited=True, guest=True, provider=given)
+    assert client.get("/api/providers").json()[0]["usage"]["limit"] == 40
+    spend(40)
+    assert "today's 40 requests" in talk(client)["message"] and "provider of your own" not in talk(client)["message"] and not gemini.seen
+
+
+def test_there_is_no_guest_without_limits():
+    with pytest.raises(ValueError, match="guest"):
+        Limits(guest=True)
 
 
 def test_a_friend_is_called_by_the_name_that_the_owner_gave(launch, start):
@@ -1011,7 +1076,7 @@ def wrong(**change):
 
 
 @pytest.mark.parametrize("env", [
-    {"INDEX_OWNER": "true"}, {"INDEX_OWNER": "0"},
+    {"INDEX_OWNER": "true"}, {"INDEX_OWNER": "0"}, {"INDEX_FRIEND": "yes"}, {"INDEX_OWNER": "1", "INDEX_FRIEND": "1"},
     {"INDEX_GOOGLE_CLIENT": MINE.secret}, {"INDEX_GOOGLE_CLIENT": json.dumps([MINE.secret])}, {"INDEX_GOOGLE_CLIENT": json.dumps({"client_secret": MINE.secret})},
     {"INDEX_GOOGLE_CLIENT": json.dumps({"client_id": "", "client_secret": MINE.secret})}, {"INDEX_GOOGLE_CLIENT": json.dumps({"web": CLIENT})},
     {"INDEX_SHARED_PROVIDER": KEY}, {"INDEX_SHARED_PROVIDER": json.dumps({KEY: KEY})}, {**wrong(), "INDEX_OWNER": "1"},

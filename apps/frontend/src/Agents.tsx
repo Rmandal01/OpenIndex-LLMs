@@ -41,8 +41,8 @@ function Choice<T extends string | number>({ label, options, value, onChange, re
   )
 }
 
-export function AgentsPage({ agents, apps, providers, models, id, onChat, onChange, onConnect, onConnectApps }: {
-  agents: Agent[]; apps: App[]; providers: Provider[]; models: ModelLists; id: string | null; onChat: (id: string) => void; onChange: (openId: string | null) => Promise<void>
+export function AgentsPage({ agents, apps, providers, models, id, guest, onChat, onChange, onConnect, onConnectApps }: {
+  agents: Agent[]; apps: App[]; providers: Provider[]; models: ModelLists; id: string | null; guest: boolean; onChat: (id: string) => void; onChange: (openId: string | null) => Promise<void>
   onConnect: () => void; onConnectApps: () => void
 }) {
   const saved = agents.find((a) => a.id === id)
@@ -101,7 +101,7 @@ export function AgentsPage({ agents, apps, providers, models, id, onChat, onChan
                 Pin to the top of the sidebar
               </label>
             </div>
-            <div role="group" aria-labelledby="group-model" className="flex flex-wrap items-center gap-2">
+            {!guest && <div role="group" aria-labelledby="group-model" className="flex flex-wrap items-center gap-2">
               <span className="mr-auto min-w-48 flex-1">
                 <span id="group-model" className="block text-muted">Model for group chats and background work</span>
                 <span className="block text-xs text-muted">Background work is routines and messages from other agents.</span>
@@ -115,8 +115,8 @@ export function AgentsPage({ agents, apps, providers, models, id, onChat, onChan
                   name: models[draft.provider_id]?.models.find((m) => m.id === draft.model)?.name ?? draft.model,
                 } : null}
                 onChange={(m) => change({ provider_id: m.provider_id, model: m.id })} />
-            </div>
-            <fieldset>
+            </div>}
+            {!guest && <fieldset>
               <legend className="mb-2 text-muted">Apps it can use</legend>
               {apps.length === 0
                 ? <p className="text-muted">No apps connected. <button type="button" className="underline hover:text-fg" onClick={onConnectApps}>Connect an app</button> to let agents read and act in other tools.</p>
@@ -133,7 +133,7 @@ export function AgentsPage({ agents, apps, providers, models, id, onChat, onChan
                     <p className="text-xs text-muted">It asks before each tool call unless you chose "Always allow" for that tool or Auto review lets it through. Changes in Google apps always ask.</p>
                   </div>
                 )}
-            </fieldset>
+            </fieldset>}
             {error && <p role="alert">{error}</p>}
             <div className="flex items-center gap-2">
               <button className={`btn ${!saved || changed ? 'btn-primary' : ''}`} disabled={!!saved && !changed}>{saved ? 'Save changes' : 'Create agent'}</button>

@@ -1,11 +1,18 @@
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
+from .. import limits
 from ..core import routines
 from ..core.routines import RoutineIn
 from ..database.db import connect
 
 router = APIRouter()
+
+
+@Depends
+def NotForGuests() -> None:
+    if limits.current.guest:
+        raise HTTPException(400, f"Routines {limits.NOT_FOR_GUESTS}")
 
 
 class RoutinePatch(BaseModel):
@@ -23,7 +30,7 @@ def list_routines() -> list[dict]:
     return routines.every()
 
 
-@router.post("/routines")
+@router.post("/routines", dependencies=[NotForGuests])
 def add_routine(r: RoutineIn) -> dict:
     try:
         return routines.create(r)
@@ -31,7 +38,7 @@ def add_routine(r: RoutineIn) -> dict:
         raise HTTPException(400, str(e)) from e
 
 
-@router.put("/routines/{rid}")
+@router.put("/routines/{rid}", dependencies=[NotForGuests])
 def update_routine(rid: str, r: RoutineIn) -> dict:
     old = found(routines.get(rid))
     try:
@@ -40,7 +47,7 @@ def update_routine(rid: str, r: RoutineIn) -> dict:
         raise HTTPException(400, str(e)) from e
 
 
-@router.patch("/routines/{rid}")
+@router.patch("/routines/{rid}", dependencies=[NotForGuests])
 def pause_routine(rid: str, p: RoutinePatch) -> dict:
     return found(routines.pause(found(routines.get(rid)), p.paused))
 
@@ -52,7 +59,7 @@ def delete_routine(rid: str) -> None:
             raise HTTPException(404, "Not found")
 
 
-@router.post("/routines/{rid}/test")
+@router.post("/routines/{rid}/test", dependencies=[NotForGuests])
 async def test_routine(rid: str, request: Request) -> dict:
     """Runs it once now, without changing when it runs next."""
     found(routines.get(rid))

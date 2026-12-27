@@ -22,6 +22,10 @@ SHARED = "shared"  # the id of its row
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 
 
+# The most that a guest gets: anyone with the link can be one
+GUEST = {"requests_per_day": 40, "input_tokens_per_day": 400_000, "output_tokens_per_day": 60_000, "input_characters": 100_000, "output_tokens": 8192}
+
+
 class SharedProvider(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
     name: Text
@@ -54,6 +58,10 @@ class SharedProvider(BaseModel):
         if self.output_tokens_per_day < self.output_tokens:
             raise ValueError("output_tokens_per_day can't be less than output_tokens")
         return self
+
+    def for_guest(self) -> "SharedProvider":
+        """With less per day, however much the owner gives friends."""
+        return self.model_copy(update={name: min(getattr(self, name), most) for name, most in GUEST.items()})
 
     @property
     def first_model(self) -> str:
@@ -88,6 +96,13 @@ ONLY_SHARED = (
 )
 
 
+GUESTS_ONLY_SHARED = "Guests can only use the AI that comes with this Index."
+
+
+def why_only_shared() -> str:
+    return GUESTS_ONLY_SHARED if limits.current.guest else ONLY_SHARED
+
+
 def mark_google_used() -> None:
     """Data from an Index without limits has no such mark, so a friend's Index must always start with an empty folder."""
     with connect() as db:
@@ -97,6 +112,8 @@ def mark_google_used() -> None:
 def only_shared() -> bool:
     if not limits.current.limited:
         return False
+    if limits.current.guest:
+        return True
     with connect() as db:
         return bool(limits.current.google_apps or db.execute("SELECT 1 FROM settings WHERE key = 'google_used'").fetchone())
 
@@ -108,10 +125,10 @@ class NotHere:
         self.name = name
 
     async def models(self) -> list[Model]:
-        raise ProviderError(ONLY_SHARED)
+        raise ProviderError(why_only_shared())
 
     async def stream(self, *_) -> AsyncIterator[str]:
-        raise ProviderError(ONLY_SHARED)
+        raise ProviderError(why_only_shared())
         yield  # makes this a generator, like the others
 
 

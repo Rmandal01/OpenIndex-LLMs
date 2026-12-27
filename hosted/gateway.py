@@ -169,6 +169,8 @@ def privacy_page() -> str | None:
 def login_page(error: str = "", status: int = 200, name: str = "") -> HTMLResponse:
     text = f'<p role="alert">{error}</p>' if error else ""
     page = LOGIN.replace("<!--error-->", text).replace('name="name"', f'name="name" value="{escape(name)}"')
+    if name:  # so only the password is left to type
+        page = page.replace(" autofocus>", ">").replace('id="password"', 'id="password" autofocus')
     if privacy_page():
         page = page.replace("<!--privacy-->", '<a href="/privacy">What happens with your data</a>')
     return HTMLResponse(page, status, {"Content-Security-Policy": LOGIN_CSP})

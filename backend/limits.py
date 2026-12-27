@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from .providers.shared import SharedProvider
 
 NOT_HERE = "isn't available in this Index."
+NOT_FOR_GUESTS = "aren't available for guests. Ask the owner of this Index for an invitation."
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,11 @@ class Limits:
     google_client: dict | None = field(default=None, repr=False)  # the owner's, used instead of one of the user's own
     provider: "SharedProvider | None" = None  # a model provider that the owner pays for
     user_name: str = ""  # shown until the user chooses another
+    guest: bool = False  # someone from an open link, who can only chat: no apps, no routines, no agents that start others
+
+    def __post_init__(self) -> None:
+        if self.guest and not self.limited:
+            raise ValueError("a guest has limits")
 
 
 current = Limits()

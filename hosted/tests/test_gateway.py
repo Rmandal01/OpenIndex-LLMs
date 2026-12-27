@@ -111,16 +111,19 @@ def test_changes_need_the_exact_origin(signed_in, cloud, origin):
 
 def test_the_name_stays_after_a_wrong_password(gateway, cloud, monkeypatch):
     client, name = gateway(), 'Ann "><script>x</script><!--privacy-->'
+    focused = '<input id="password" autofocus name="password"'
     kept = 'value="Ann &quot;&gt;&lt;script&gt;x&lt;/script&gt;&lt;!--privacy--&gt;"'
 
     def say(password="s3cret"):
         res = client.post("/login", data={"name": name, "password": password}, headers=ORIGIN)
+        assert res.text.count("autofocus") == 1 and focused in res.text
         assert kept in res.text and "<script" not in res.text and "s3cret" not in res.text
         return res.status_code
     assert [say() for _ in range(6)] == [401] * 5 + [429]
     monkeypatch.setattr(cloud, "names", None)
     assert say() == 503
-    assert 'name="name" value=""' in client.get("/login").text
+    name, kept, focused = "", 'name="name" value=""', 'spellcheck="false" autofocus>'
+    assert say() == 503 and kept in client.get("/login").text
 
 
 def test_other_addresses_are_refused(gateway):

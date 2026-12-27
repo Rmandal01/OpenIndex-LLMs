@@ -133,6 +133,8 @@ def is_offered(url: str) -> bool:
     """Whether the app may be used at all. Without limits, every app may."""
     if not limits.current.limited:
         return True
+    if limits.current.guest:
+        return False
     if url in {GOOGLE_URLS[name] for name in limits.current.google_apps}:
         return True
     host = limits.host_of(url)
@@ -459,6 +461,8 @@ class Apps:
                 row = db.execute("SELECT * FROM apps WHERE id = ?", (app_id,)).fetchone()
             if not row:
                 raise AppError("This app was removed")
+            if limits.current.guest:
+                raise AppError(f"Apps {limits.NOT_FOR_GUESTS}")
             if self.hosted and row["transport"] == "stdio" and computer.execution() == "never":
                 if limits.current.limited:
                     raise AppError(f"{row['name']} runs a program on the server. {computer.LOCKED}")

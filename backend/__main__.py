@@ -124,21 +124,26 @@ class GoogleClient(BaseModel):
 
 def read_limits() -> Limits:
     """What the owner allows, from the environment, which it leaves. Whatever isn't said is not allowed."""
-    owner, google_apps, google_client, provider, user_name = (
+    owner, friend, google_apps, google_client, provider, user_name = (
         os.environ.pop(name, "").strip()
-        for name in ("INDEX_OWNER", "INDEX_GOOGLE_APPS", "INDEX_GOOGLE_CLIENT", "INDEX_SHARED_PROVIDER", "INDEX_NAME")
+        for name in ("INDEX_OWNER", "INDEX_FRIEND", "INDEX_GOOGLE_APPS", "INDEX_GOOGLE_CLIENT", "INDEX_SHARED_PROVIDER", "INDEX_NAME")
     )
-    if owner not in ("", "1"):
-        sys.exit("INDEX_OWNER can only be 1, or left out")
+    for name, value in (("INDEX_OWNER", owner), ("INDEX_FRIEND", friend)):
+        if value not in ("", "1"):
+            sys.exit(f"{name} can only be 1, or left out")
+    if owner and friend:
+        sys.exit("INDEX_OWNER and INDEX_FRIEND can't both be set")
     if owner and provider:  # a command could change the count, which is in the database
         sys.exit("INDEX_SHARED_PROVIDER is only for an Index without INDEX_OWNER, because commands could get around its limits")
     names = [name.strip().lower() for name in google_apps.split(",") if name.strip()]
     if unknown := [name for name in names if name not in GOOGLE_URLS]:
         logging.getLogger(__name__).warning("INDEX_GOOGLE_APPS: ignored %s", ", ".join(map(repr, unknown)))
+    guest = not owner and not friend
+    shared = _read("INDEX_SHARED_PROVIDER", provider, SharedProvider) if provider else None
     return Limits(
-        limited=not owner, google_apps=tuple(name for name in names if name in GOOGLE_URLS),
+        limited=not owner, guest=guest, google_apps=tuple(name for name in names if name in GOOGLE_URLS),
         google_client=_read("INDEX_GOOGLE_CLIENT", google_client, GoogleClient).model_dump() if google_client else None,
-        provider=_read("INDEX_SHARED_PROVIDER", provider, SharedProvider) if provider else None,
+        provider=shared.for_guest() if shared and guest else shared,
         user_name="" if owner else " ".join("".join(c if c.isprintable() else " " for c in user_name).split())[:60].strip(),
     )
 

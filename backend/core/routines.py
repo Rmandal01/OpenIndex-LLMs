@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
+from .. import limits
 from ..database.db import connect
 from ..providers.base import Tool
 from .args import problem
@@ -178,6 +179,8 @@ class Scheduler:
 
     def tick(self) -> None:
         """Starts what is due. However many times were missed, each routine runs once."""
+        if limits.current.guest:  # there may be some from before
+            return
         at = now()
         with connect() as db:
             due = db.execute("SELECT * FROM routines WHERE NOT paused AND next_run_at <= ?", (stamp(at),)).fetchall()

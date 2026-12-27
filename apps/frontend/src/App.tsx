@@ -65,6 +65,7 @@ export function App({ initial }: { initial: Initial }) {
   const [stopped, setStopped] = useState(false)
   const [palette, setPalette] = useState(false)
   const [shortcuts, setShortcuts] = useState(false)
+  const guest = !!settings.guest
   const models = useModels(providers)
   const model = chosen && providers.some((p) => p.id === chosen.provider_id) ? chosen : null
   const openId = view.page === 'chat' ? view.id : null
@@ -323,7 +324,7 @@ export function App({ initial }: { initial: Initial }) {
         }}>
       {shown && (
         <Sidebar
-          view={view} agents={agents} conversations={conversations} openAgentId={agentId} primaryId={settings.primary_agent_id} name={settings.name} theme={theme}
+          view={view} agents={agents} conversations={conversations} openAgentId={agentId} primaryId={settings.primary_agent_id} name={settings.name} guest={guest} theme={theme}
           onView={chosenIn(setView)} onAgent={chosenIn(openAgent)} onNewChat={chosenIn(() => newChat())} onSearch={chosenIn(() => setPalette(true))} onHide={toggleSidebar}
           act={{
             patchAgent, patchConversation,
@@ -344,7 +345,7 @@ export function App({ initial }: { initial: Initial }) {
             },
             deleteConversation: (id) => void removeConversation(id),
             connect: chosenIn(() => setConnecting('models')),
-            connectApps: chosenIn(() => setConnecting('apps')),
+            connectApps: guest ? undefined : chosenIn(() => setConnecting('apps')),
             showShortcuts: chosenIn(() => setShortcuts(true)),
             toggleTheme,
             leave: canQuit || hosted ? chosenIn(() => void askToLeave()) : undefined,
@@ -367,14 +368,14 @@ export function App({ initial }: { initial: Initial }) {
             providers={providers} models={models} model={model}
             onModel={chooseModel} onSend={submit}
             onAgent={newChat} onEditAgent={(id) => setView({ page: 'agents', id })} onEditGroup={() => setGrouping(conversation!)}
-            onConnect={() => setConnecting('models')}
+            onConnect={() => setConnecting('models')} guest={guest}
           />
           </Connecting>
         )}
         {view.page === 'agents' && (
           <AgentsPage
             providers={providers} models={models} onConnect={() => setConnecting('models')}
-            key={view.id} agents={agents} apps={apps} id={view.id} onConnectApps={() => setConnecting('apps')} onChat={(id) => openAgent(agents.find((a) => a.id === id)!)}
+            key={view.id} agents={agents} apps={apps} id={view.id} guest={guest} onConnectApps={() => setConnecting('apps')} onChat={(id) => openAgent(agents.find((a) => a.id === id)!)}
             onChange={async (openId) => {
               await refresh()
               setView((now) => (now === view ? { page: 'agents', id: openId } : now)) // unless the user has moved on
@@ -397,7 +398,7 @@ export function App({ initial }: { initial: Initial }) {
         )}
       </main>
       {connecting && (
-        <ConnectDialog tab={connecting} providers={providers} apps={apps} onTab={setConnecting}
+        <ConnectDialog guest={guest} tab={connecting} providers={providers} apps={apps} onTab={setConnecting}
           onChanged={loadProviders} onAppsChanged={loadApps} onClose={() => setConnecting(null)} />
       )}
       {grouping && (
@@ -414,10 +415,10 @@ export function App({ initial }: { initial: Initial }) {
             { label: 'New agent', keys: tabKeys() ? 'Alt+N' : 'Ctrl+N', run: () => setView({ page: 'agents', id: null }) },
             { label: 'New group', keys: tabKeys() ? 'Alt+Shift+N' : 'Ctrl+Shift+N', run: () => setGrouping('new') },
             { label: 'Skills', run: () => setView({ page: 'skills' }) },
-            { label: 'Routines', run: () => setView({ page: 'routines' }) },
+            ...(guest ? [] : [{ label: 'Routines', run: () => setView({ page: 'routines' }) }]),
             { label: 'Settings', keys: 'Ctrl+,', run: () => setView({ page: 'settings' }) },
             { label: 'Connect models', run: () => setConnecting('models') },
-            { label: 'Connect apps', run: () => setConnecting('apps') },
+            ...(guest ? [] : [{ label: 'Connect apps', run: () => setConnecting('apps') }]),
             { label: theme === 'dark' ? 'Use light theme' : 'Use dark theme', run: toggleTheme },
             { label: 'Toggle sidebar', keys: 'Ctrl+B', run: toggleSidebar },
             { label: 'Keyboard shortcuts', keys: 'Ctrl+/', run: () => setShortcuts(true) },

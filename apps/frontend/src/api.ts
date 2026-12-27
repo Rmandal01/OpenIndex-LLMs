@@ -72,6 +72,7 @@ export interface Settings {
   auto_review?: boolean // off unless turned on
   execution?: 'ask' | 'always' | 'never' // commands on this computer; 'ask' unless changed
   execution_locked?: boolean; providers_locked?: boolean // what the owner of this Index has decided for its user
+  guest?: boolean // came by an open link, and can only chat: no apps, routines, commands or own providers
   timezone?: string; notifications?: boolean; primary_agent_id?: string | null
 }
 

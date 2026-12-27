@@ -17,8 +17,8 @@ const subscribe = (l: () => void) => (listeners.add(l), () => void listeners.del
 
 let kind: 'live' | 'still' | 'none' | undefined
 /**
- * How this browser can show the figures. Without a graphics card each live one would freeze the page for about a second
- * as it starts, so they are still pictures there. Asked once, as asking takes up one of the few WebGL contexts.
+ * How this browser can show the figures. Without a graphics card, drawing a picture of one freezes the page for several seconds,
+ * so only an agent being edited is live there and the rest are plain faces. Asked once, as asking takes up one of the few WebGL contexts.
  */
 export function graphics() {
   if (!kind) {
@@ -31,7 +31,7 @@ export function graphics() {
   return kind
 }
 
-/** A plain face in the agent's colour, for browsers without WebGL and until the real picture is ready. */
+/** A plain face in the agent's colour, for browsers without WebGL or a graphics card, and until the real picture is ready. */
 export function DrawnFace({ hue }: { hue: number }) {
   return (
     <svg viewBox="0 0 40 40" className="size-full" aria-hidden>
@@ -88,7 +88,7 @@ const SIZE = 256 // the largest a still figure is shown
 /** Mount once. Draws queued faces one at a time. */
 export function AvatarRenderer() {
   const job = useSyncExternalStore(subscribe, () => queue[0])
-  return job && graphics() !== 'none' ? <Painter key={key(job)} look={job} /> : null
+  return job && graphics() === 'live' ? <Painter key={key(job)} look={job} /> : null
 }
 
 function Painter({ look }: { look: Look }) {
