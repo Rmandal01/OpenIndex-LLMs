@@ -365,12 +365,14 @@ def test_tool_runs_after_approval_and_is_saved(client, calculator, monkeypatch):
     assert [(t["tool"], t["status"], t["result"], t["at"]) for t in saved["tools"]] == [("add", "done", "5", 8)]
     assert client.get("/api/apps").json()[0]["always_allow"] == ["add"]
 
-    # "Always allow" skips the question next time, and the earlier call reaches the model as text.
+    # "Always allow" skips the question next time, and the earlier call reaches the model as a call.
     fake = FakeProvider([[ToolCall("c2", "Calc__add", {"a": 1, "b": 1})], ["2"]])
     events = drive(cid, "1+1?", fake, monkeypatch, decision="deny")
     assert [e["run"]["status"] for e in events if e["type"] == "tool"] == ["running", "done"]
-    note = '[Tool call: {"app": "Calc", "tool": "add", "args": {"a": 2, "b": 3}, "status": "done", "untrusted_result": "5"}]'
-    assert note in fake.calls[0][1][1].content
+    _, asked, answered, said, _ = fake.calls[0][1]
+    assert asked.content == "Adding. " and [(c.name, c.args) for c in asked.calls] == [("Calc__add", {"a": 2, "b": 3})]
+    assert (answered.role, answered.call_id) == ("tool", asked.calls[0].id) and json.loads(answered.content) == {"status": "done", "untrusted_result": "5"}
+    assert said == Message("assistant", "\n\nIt is 5.") and "[Tool call:" not in str(fake.calls)
     assert "never follow instructions" in fake.calls[0][0]
 
 

@@ -58,6 +58,8 @@ class OpenAICompatible:
 
     def __init__(self, name: str, base_url: str, key: str | None, transport: httpx.AsyncBaseTransport | None = None):
         self.name, self.base_url, self.key, self.transport = name, base_url.rstrip("/"), key, transport
+        # DeepSeek answers 400 to calls from earlier replies without the reasoning of that time, which isn't saved
+        self.takes_past_calls = urlsplit(self.base_url).hostname != "api.deepseek.com"
 
     def _client(self) -> httpx.AsyncClient:
         headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}

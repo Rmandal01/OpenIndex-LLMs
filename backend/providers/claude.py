@@ -26,6 +26,8 @@ def _wire(messages: list[Message]) -> list[dict]:
             text = [{"type": "text", "text": m.content}] if m.content.strip() else []
             calls = [{"type": "tool_use", "id": c.id, "name": c.name, "input": c.args} for c in m.calls]
             out.append({"role": "assistant", "content": text + calls})
+        elif m.role == "user" and out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
+            out[-1]["content"].append({"type": "text", "text": m.content})  # results and what follows them are one message
         else:
             out.append({"role": m.role, "content": m.content})
     return out

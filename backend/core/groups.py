@@ -5,10 +5,12 @@ import re
 from dataclasses import dataclass, field
 
 from ..providers.base import Message, Provider, Tool
+from . import past
 
 MAX_REPLIES = 8  # agent replies per user message, so agents can't hand work around forever
 HAND_OFF = "hand_off"
 EVERYONE = "everyone"
+CONTINUE = "[Continue the conversation]"
 
 
 @dataclass
@@ -54,30 +56,42 @@ def instructions(name: str, others: list[str]) -> str:
     )
 
 
-def view(rows: list[dict], agent_id: str, tasks: list[tuple[str, str]]) -> list[Message]:
+def view(rows: list[dict], agent_id: str | None, tasks: list[tuple[str, str]], records: bool = False, merge: bool = True) -> list[Message]:
     """The conversation as one agent sees it: its own replies as the assistant, everyone else's as user messages.
 
     Notes are JSON-encoded, so nothing an agent writes can close its note and pass as the user.
     """
     seen: list[Message] = []
+    recorded = False  # whether the last message is a record, which the next one joins
 
     def add(role: str, text: str) -> None:
-        if role == "user" and seen and seen[-1].role == "user":
+        nonlocal recorded
+        if role == "user" and seen and seen[-1].role == "user" and (merge or recorded):
             text = f"{seen.pop().content}\n\n{text}"
         seen.append(Message(role, text))
+        recorded = False
 
     for r in rows:
         if r["role"] == "user":
             add("user", r["text"])
         elif r["agent_id"] == agent_id:
-            add("assistant", r["text"])
+            if not records:
+                seen += past.replay(r)
+                continue
+            if text := past.said(r):
+                add("assistant", text)
+            if done := past.steps(r):
+                add("user", past.record(done))
+                recorded = True
         else:
-            note = json.dumps({"agent": r["agent_name"], "text": r["text"]})
-            add("user", f"[Message from another agent: {note}]")
+            note = {"agent": r["agent_name"], "text": past.said(r)}
+            if done := past.steps(r):
+                note["steps"] = done
+            add("user", f"[Message from another agent: {json.dumps(note)}]")
     for sender, task in tasks:
         add("user", f"[Handed to you: {json.dumps({'from': sender, 'task': task})}]")
     if seen[-1].role != "user":  # it answers again right after itself, in place of an agent that was removed
-        add("user", "[Continue the conversation]")
+        add("user", CONTINUE)
     return seen
 
 
