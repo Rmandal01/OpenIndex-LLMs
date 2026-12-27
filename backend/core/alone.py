@@ -78,6 +78,8 @@ CREATE_EMPTY = (
     "Then write and format its content with the tools of Google Docs, Sheets or Slides. If you don't have them, turn them on "
     "with connect_app first. If the file must be made the way you tried, make the same call again, and the user will be asked."
 )
+EDIT_WITH = {"document": "Google Docs", "spreadsheet": "Google Sheets", "presentation": "Google Slides"}
+CREATED = "To change this file later, use the tools of {0}, and don't create it again. If you don't have them, turn on {0} with connect_app.\n\n"
 HAS_READ = "{} is on “Always allow”, but this chat has read from your Google account, so it asks once per reply."
 
 
@@ -205,13 +207,17 @@ class Alone:
         if verdict.covers:
             self.agreed.add(verdict.covers)
 
-    def done(self, run: dict, app_id: str, data: dict | None) -> None:
-        """Marks the chat, and keeps what a call created if it worked. `run` is saved with the reply."""
+    def done(self, run: dict, app_id: str, data: dict | None) -> str:
+        """Marks the chat, and keeps what a call created if it worked. `run` is saved with the reply. Returns what the agent
+        should know about it, for the start of the result: later replies only get that part."""
         name, tool = NAMES.get(self.apps.url(app_id)), run["tool"]
         saw(self.conversation_id, private=bool(name), outside=True)
         if (name, tool) in CREATES and data and _plain(data.get("id")):
             kind = NATIVE.get(data.get("mimeType"), "file") if name == "drive" else {"calendar": "event", "gmail": "draft"}[name]
             run["made"] = {"id": data["id"], "kind": kind}
+            if kind in EDIT_WITH and on():
+                return CREATED.format(EDIT_WITH[kind])
+        return ""
 
     # What was created in this chat
 
@@ -274,6 +280,8 @@ class Alone:
         if not set(args) <= FILE | CONTENT or "parentId" in args and not await self._own(args["parentId"]):
             return Verdict()
         kind = args.get("contentMimeType")
+        if set(args) <= {"title", "mimeType", "contentMimeType", "parentId"} and args.get("mimeType") in NATIVE and kind in (None, args["mimeType"]):
+            return Verdict(True)
         if set(args) <= FILE and (kind == "text/plain" or kind in NATIVE and "textContent" not in args):
             return Verdict(True)
         if self.hinted:

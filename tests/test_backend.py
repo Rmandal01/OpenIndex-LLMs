@@ -122,10 +122,12 @@ def test_stopping_keeps_the_partial_reply(client, monkeypatch):
 def test_search_and_deletion(client, reply):
     cid = new_chat(client)
     reply(cid, ["Bananas are berries"], content='what about "quotes" AND (parens')
-    assert client.get("/api/search", params={"q": "berr"}).json()[0]["id"] == cid
-    assert client.get("/api/search", params={"q": '"quotes" AND ('}).status_code == 200
+    assert client.post("/api/search", json={"q": "berr"}).json()[0]["id"] == cid
+    assert client.post("/api/search", json={"q": '"quotes" AND ('}).status_code == 200
     client.delete(f"/api/conversations/{cid}")
-    assert client.get("/api/search", params={"q": "berr"}).json() == []
+    assert client.post("/api/search", json={"q": "berr"}).json() == []
+    assert client.get("/api/search", params={"q": "berr"}).status_code in (404, 405)  # never in an address
+    assert client.post("/api/search", params={"q": "berr"}).status_code == client.post("/api/search", json={"q": "x" * 1001}).status_code == 422
 
 
 def test_key_goes_to_the_credential_store_only(client, keys, monkeypatch, tmp_path):
@@ -714,7 +716,7 @@ def test_text_that_cannot_be_encoded_is_refused(client):
         path = "/api/apps" if b"env" in body else "/api/agents"
         res = client.post(path, content=body, headers={"Content-Type": "application/json"})
         assert res.status_code == 422 and res.json()["detail"][0]["msg"]
-    assert client.get("/api/search", params={"q": "a\0b"}).status_code == 400
+    assert client.post("/api/search", json={"q": "a\0b"}).status_code == 400
 
 
 def test_browsers_are_told_not_to_keep_answers(client, reply):

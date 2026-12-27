@@ -416,7 +416,7 @@ async def _reply(
                     else:
                         kept: list[dict] = []
                         result, failed = await apps.call(app_id, tool, call.args, kept)
-                        alone.done(run, app_id, kept[0] if kept else None)
+                        result = alone.done(run, app_id, kept[0] if kept else None) + result
                     run.update(status="error" if failed else "done", result=_clean(result))
                 yield {"type": "tool", "run": {**run}}
                 history.append(Message("tool", run["result"] or "(no output)", call_id=call.id))

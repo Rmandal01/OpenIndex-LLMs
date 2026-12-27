@@ -145,6 +145,10 @@ class ConversationPatch(BaseModel):
     hidden: bool | None = None
 
 
+class SearchIn(BaseModel):
+    q: Annotated[str, StringConstraints(max_length=1000)]
+
+
 class ChatIn(BaseModel):
     provider_id: str
     model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
@@ -519,8 +523,9 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
         one("SELECT id FROM conversations WHERE id = ?", cid)
         return [{**m, "tools": json.loads(m["tools"])} for m in rows("SELECT * FROM messages WHERE conversation_id = ? ORDER BY seq", cid)]
 
-    @api.get("/search")
-    def search(q: str) -> list[dict]:
+    @api.post("/search")  # what the user types stays out of addresses, which servers on the way may log
+    def search(s: SearchIn) -> list[dict]:
+        q = s.q
         if "\0" in q:  # it would end the query early
             raise HTTPException(400, "The search has a character that can't be searched for")
         terms = q.split()[:20]

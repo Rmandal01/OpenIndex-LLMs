@@ -51,6 +51,8 @@ export interface ToolRun {
   for_reply?: boolean // allowing it also covers further changes to this document until the reply ends
   document?: { title: string; others: boolean } // that document; no title: unknown. others: other people may see it
   other_way?: boolean // not run, because Index told the agent a better way. Its status is 'error', but nothing went wrong
+  alone?: boolean // it ran without a card, because the user lets agents work on their own
+  also?: string[] // more apps that were turned on with the one that connect_app was called for
   made?: { id: string; kind: string } // what it created in a Google app: 'document', 'event' and so on
   can_always_allow?: boolean // false: it asks every time. Missing in older chats
   connect?: { name: string; agent: string; connected: boolean; always_allow?: string[]; google?: string[] } // asks to connect an app; always_allow: tools that already run without asking; google: the apps its sign-in at Google covers, if it needs one

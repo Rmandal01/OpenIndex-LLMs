@@ -600,7 +600,7 @@ def test_an_older_database_is_upgraded_with_its_data(tmp_path, monkeypatch, keys
     if version == 5:
         assert chats["g"]["agent_ids"] == ["b", "a"]
         assert transcript(client, "g") == [(None, "hello", "complete"), ("Bob", "hi", "complete")]
-    assert client.get("/api/search", params={"q": "banan"}).json()[0]["id"] == "c"
+    assert client.post("/api/search", json={"q": "banan"}).json()[0]["id"] == "c"
     models = Models(monkeypatch, ["ok"])
     talk(client, "c", "more")
     assert [m.content for m in models.calls[0]["messages"]] == ["q", "bananas", "more"]

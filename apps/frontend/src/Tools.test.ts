@@ -120,3 +120,10 @@ test('an app on "Always allow" that asks once says why, and nothing about Google
   expect(html).toContain('This chat has read')
   expect(html).not.toContain('This kind of change')
 })
+
+test('apps that an agent turned on for itself are all named', () => {
+  const run = { app: 'Index', tool: 'connect_app', args: { app: 'Google Drive' }, alone: true }
+  expect(reply({ ...run, also: ['Google Docs', 'Google Sheets'] })).toContain('>Turned on Google Drive, Google Docs and Google Sheets<')
+  expect(reply(run)).toContain('>Turned on Google Drive<')
+  expect(reply({ ...run, alone: undefined })).not.toContain('Turned on')
+})

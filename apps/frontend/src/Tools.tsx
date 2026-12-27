@@ -3,6 +3,7 @@ import { useId, useRef, useState } from 'react'
 import { api, type ToolRun } from './api'
 import { ConnectCard } from './ConnectCard'
 import { reveal } from './format'
+import { list } from './google'
 import { Markdown } from './Markdown'
 
 const LABEL: Record<ToolRun['status'], string> = {
@@ -154,6 +155,18 @@ function Handoff({ run }: { run: ToolRun }) {
   )
 }
 
+/** Google's apps that an agent turned on for itself, without a card. */
+const turnedOn = (run: ToolRun) => run.app === 'Index' && run.tool === 'connect_app' && run.status === 'done' && run.alone ? [String(run.args.app), ...(run.also ?? [])] : null
+
+function TurnedOn({ names }: { names: string[] }) {
+  return (
+    <p className="my-1 flex gap-2 py-1 text-sm text-muted">
+      <Check size={14} className="mt-[3px] flex-none" />
+      <span className="min-w-0 break-words">Turned on {reveal(list(names))}</span>
+    </p>
+  )
+}
+
 /** A reply's text with its tool calls placed where they happened. */
 export function ReplyBody({ text, tools }: { text: string; tools: ToolRun[] }) {
   if (!tools.length) return <Markdown text={text} />
@@ -163,7 +176,8 @@ export function ReplyBody({ text, tools }: { text: string; tools: ToolRun[] }) {
   tools.forEach((run, i) => {
     if (run.at > pos) parts.push(<Markdown key={`t${i}`} text={text.slice(pos, run.at)} />)
     pos = Math.max(pos, run.at)
-    parts.push(isHandoff(run) ? <Handoff key={run.id} run={run} /> : run.connect ? <ConnectCard key={run.id} run={run} /> : <ToolCard key={run.id} run={run} showFile={last.get(fileOf(run)?.url) === run.id} />)
+    const names = turnedOn(run)
+    parts.push(names ? <TurnedOn key={run.id} names={names} /> : isHandoff(run) ? <Handoff key={run.id} run={run} /> : run.connect ? <ConnectCard key={run.id} run={run} /> : <ToolCard key={run.id} run={run} showFile={last.get(fileOf(run)?.url) === run.id} />)
   })
   if (pos < text.length) parts.push(<Markdown key="end" text={text.slice(pos)} />)
   return <>{parts}</>

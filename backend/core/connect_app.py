@@ -127,6 +127,18 @@ def _turn_on(agent_id: str, app_id: str) -> bool:
         ).fetchone())
 
 
+async def _others(ctx: Context, name: str) -> dict[str, str]:
+    """Turns on the rest of BY_ITSELF with one of them, as far as the sign-in covers it and the user didn't turn it off:
+    creating and changing a file take different ones. Returns their names and ids."""
+    added = {}
+    for other in APPS:
+        if name in BY_ITSELF and other in BY_ITSELF - {name}:
+            mine, row = _find(ctx.agent_id, APPS[other])
+            if mine and len(mine) < MAX_APPS and row and row["id"] not in mine and await _by_itself(ctx, other, row) and _turn_on(ctx.agent_id, row["id"]):
+                added[other] = row["id"]
+    return added
+
+
 async def carry_out(
     run: dict, ctx: Context, ask: Callable[[str], Awaitable[str]], opened: list[str]
 ) -> AsyncIterator[None]:
@@ -212,7 +224,13 @@ async def carry_out(
         if _turn_on(ctx.agent_id, row["id"]):
             opened.append(row["id"])
             ctx.chain.not_connected.discard(name)
-            run.update(status="done", result=f"{name} is connected and turned on for you. You can use its tools now.{_then(ctx, name)}")
+            others = await _others(ctx, name) if run.get("alone") else {}  # a yes on a card is for the app that it names
+            too = ""
+            if others:
+                opened += others.values()
+                run["also"] = [*others]  # for the page
+                too = f" So are {', '.join(others)}."
+            run.update(status="done", result=f"{name} is connected and turned on for you. You can use its tools now.{too}{_then(ctx, name)}")
         else:
             run.update(failed, detail=f"{name} or {ctx.agent_name} was removed in the meantime.")
     except AppError as e:

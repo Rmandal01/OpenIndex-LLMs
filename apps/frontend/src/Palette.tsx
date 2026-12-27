@@ -22,7 +22,7 @@ export function Palette({ agents, conversations, actions, onOpen, onAgent, onClo
     if (!q) return setHits([])
     let current = true
     const t = setTimeout(() => {
-      api.get<SearchHit[]>(`/search?q=${encodeURIComponent(q)}`).then((h) => current && setHits(h), () => current && setHits([]))
+      api.post<SearchHit[]>('/search', { q: q.slice(0, 1000) }).then((h) => current && setHits(h), () => current && setHits([]))
     }, 120)
     return () => { current = false; clearTimeout(t) }
   }, [q])
