@@ -1069,6 +1069,7 @@ def test_a_friend_is_called_by_the_name_that_the_owner_gave(launch, start):
     client.patch("/api/settings", json={"name": "Annie"})
     assert start(limited=True, user_name="Ann").get("/api/settings").json()["name"] == "Annie"
     assert start(folder="other").get("/api/settings").json()["name"] == getpass.getuser()
+    assert start(folder="new", limited=True, guest=True).get("/api/settings").json()["name"] == "Guest"  # not the server's user
 
 
 def wrong(**change):

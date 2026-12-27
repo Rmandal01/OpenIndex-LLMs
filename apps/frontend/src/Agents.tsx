@@ -41,8 +41,8 @@ function Choice<T extends string | number>({ label, options, value, onChange, re
   )
 }
 
-export function AgentsPage({ agents, apps, providers, models, id, guest, onChat, onChange, onConnect, onConnectApps }: {
-  agents: Agent[]; apps: App[]; providers: Provider[]; models: ModelLists; id: string | null; guest: boolean; onChat: (id: string) => void; onChange: (openId: string | null) => Promise<void>
+export function AgentsPage({ agents, apps, providers, models, id, guest, actAlone, onChat, onChange, onConnect, onConnectApps }: {
+  agents: Agent[]; apps: App[]; providers: Provider[]; models: ModelLists; id: string | null; guest: boolean; actAlone: boolean; onChat: (id: string) => void; onChange: (openId: string | null) => Promise<void>
   onConnect: () => void; onConnectApps: () => void
 }) {
   const saved = agents.find((a) => a.id === id)
@@ -130,7 +130,7 @@ export function AgentsPage({ agents, apps, providers, models, id, guest, onChat,
                         {a.state === 'connected' && <span className="text-xs text-muted">{a.tools.length} {a.tools.length === 1 ? 'tool' : 'tools'}</span>}
                       </label>
                     ))}
-                    <p className="text-xs text-muted">It asks before each tool call unless you chose "Always allow" for that tool or Auto review lets it through. Changes in Google apps always ask.</p>
+                    <p className="text-xs text-muted">It asks before each tool call unless you chose "Always allow" for that tool or Auto review lets it through. {actAlone ? 'In Google apps it also does some things on its own, as Settings explains.' : 'Changes in Google apps always ask.'}</p>
                   </div>
                 )}
             </fieldset>}

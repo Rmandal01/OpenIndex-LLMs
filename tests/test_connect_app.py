@@ -522,7 +522,7 @@ def test_the_agent_learns_that_a_new_document_needs_drive_too(index, talk, lamp,
         reply.end()
         docs, second, again = reply.saved()
         assert docs["status"] == second["status"] == again["status"] == "done"
-        assert "ask them to connect Google Drive too" in docs["result"] and "Drive too" not in second["result"] + again["result"]
+        assert "If the user wants a new one, connect Google Drive too" in docs["result"] and "Drive too" not in second["result"] + again["result"]
         assert {"Google_Docs__lamps", "Google_Drive__lamps"} <= set(reply.model.calls[-1][2])
     finally:
         drive.stop()
@@ -584,6 +584,7 @@ def test_one_sign_in_covers_all_of_googles_apps_but_the_card_turns_on_one(start,
     client = start()
     prepare(client)
     client.put("/api/google-client", json=CLIENT)
+    client.patch("/api/settings", json={"act_alone": False})
     agent = add_agent(client)
     cid = client.post("/api/conversations", json={"agent_id": agent}).json()["id"]
     reply = Chat(client, monkeypatch, cid, [ask()], ["ok"])

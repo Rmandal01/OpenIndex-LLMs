@@ -22,7 +22,7 @@ from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .. import limits
-from ..core import computer, connect_app
+from ..core import alone, computer, connect_app
 from ..core.apps import (
     CONSENT, GOOGLE_SCOPES, AppError, Apps, SignIn, delete_secret, google_client, has_consent, included_ai, offered_google, save_consent, save_secret,
 )
@@ -164,6 +164,7 @@ class Settings(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)] | None = None
     last_model: LastModel | None = None
     auto_review: bool | None = None
+    act_alone: bool | None = None  # whether agents may do harmless things in Google's apps without asking
     execution: Literal["ask", "always", "never"] | None = None  # commands on this computer
     timezone: str | None = None
     notifications: bool | None = None
@@ -357,6 +358,8 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
     # Agents
 
     def agent_out(row: dict) -> dict:
+        for name in ("apps_off", "saw_private", "saw_outside"):
+            row.pop(name)
         return {
             **row, "pinned": bool(row["pinned"]), "hidden": bool(row["hidden"]), "apps": json.loads(row["apps"]),
             **({"unread": bool(row["unread"])} if "unread" in row else {}),
@@ -404,10 +407,14 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
         )
         if a.name.casefold() in {o["name"].casefold() for o in others}:
             raise HTTPException(400, f"This agent is in a group with another agent called {a.name}. Choose a different name.")
+        old = one("SELECT apps, apps_off FROM agents WHERE id = ?", aid)
+        google = {r["id"]: r["url"] for r in rows("SELECT id, url FROM apps") if r["url"] in GOOGLE_SCOPES}
+        before, now = ({google[i] for i in ids if i in google} for ids in (json.loads(old["apps"]), a.apps))
+        off = sorted({*json.loads(old["apps_off"]), *before} - now)
         run(
             "UPDATE agents SET name = ?, instructions = ?, head = ?, body = ?, hue = ?, mood = ?, pinned = ?, "
-            "group_name = ?, apps = ?, provider_id = ?, model = ?, label = ? WHERE id = ?",
-            a.name, a.instructions, a.head, a.body, a.hue % 360, a.mood, a.pinned, a.group_name, json.dumps(a.apps),
+            "group_name = ?, apps = ?, apps_off = ?, provider_id = ?, model = ?, label = ? WHERE id = ?",
+            a.name, a.instructions, a.head, a.body, a.hue % 360, a.mood, a.pinned, a.group_name, json.dumps(a.apps), json.dumps(off),
             *agent_model(a), a.label, aid,
         )
         return agent_out(one("SELECT * FROM agents WHERE id = ?", aid))
@@ -741,14 +748,18 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
         locked = {"execution": "never", "execution_locked": True} if limits.current.limited else {}
         if shared.only_shared():
             locked["providers_locked"] = True
+        if limits.current.limited:
+            locked["act_alone_locked"] = True
         if limits.current.guest:
             locked["guest"] = True
-        return {"name": limits.current.user_name or getpass.getuser(), **saved, **locked}
+        return {"name": limits.current.user_name or ("Guest" if limits.current.guest else getpass.getuser()), **saved, "act_alone": alone.on(), **locked}
 
     @api.patch("/settings")
     def set_settings(s: Settings) -> None:
         if limits.current.limited and s.execution in ("ask", "always"):
             raise HTTPException(400, computer.LOCKED)
+        if limits.current.limited and s.act_alone:
+            raise HTTPException(400, f"Letting agents work on their own {limits.NOT_HERE}")
         if hosted and s.execution == "always":
             raise HTTPException(400, "A hosted Index always asks before it runs a command")
         with connect() as db:

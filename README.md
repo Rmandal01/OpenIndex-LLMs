@@ -20,7 +20,7 @@ Index is a private desktop workspace for AI models. Bring your own API key for a
 - **Commands on this computer.** Agents can run commands, and read and write files in a workspace folder. **Commands run on your own computer with your access, not in a sandbox:** they start in the workspace folder but can read, change or delete anything you can. You approve each command and file change unless you choose otherwise in Settings, where you can also turn all of this off.
 - **Auto review.** Off by default. When it's on, the agent's own model checks actions that would need your approval against what you asked for and your rules, and asks you only when it isn't sure. It can make mistakes. It never approves commands or file changes. See [Privacy](#privacy) for what it sends.
 - **A sidebar like a messaging app.** A primary agent at the top, and which agents are working or need your approval. Pinned agents as faces, agents in groups, latest message previews and unread dots. Right-click any agent or chat to pin it, mark it as read, open it in a new window, copy its conversation ID, hide it or delete it. Agents can also be edited and moved between groups, and chats renamed.
-- **Apps (MCP).** Connect MCP servers: Notion, Linear, Atlassian, Sentry, Vercel, GitHub, Stripe, Google's apps ([set up once](#connect-google-apps)), a folder on this computer, web pages, or any server by command or URL. Choose which apps each agent can use. Agents ask before every tool call (or not, for tools you always allow or that Auto review lets through), and each call shows in the chat with its input and result.
+- **Apps (MCP).** Connect MCP servers: Notion, Linear, Atlassian, Sentry, Vercel, GitHub, Stripe, Google's apps ([set up once](#connect-google-apps)), a folder on this computer, web pages, or any server by command or URL. Choose which apps each agent can use. Agents ask before every tool call (or not, for tools you always allow, that Auto review lets through, or that ["Let agents work on their own"](#connect-google-apps) covers), and each call shows in the chat with its input and result.
 - **Windows installer.** `packaging\build.ps1` builds `Index-Setup.exe` (see below).
 - **Search** across every conversation (Ctrl+K), along with commands and agents.
 - **Local and cloud are labelled.** A monitor icon means the model runs on this computer; a cloud icon means messages leave it.
@@ -68,8 +68,15 @@ Index can connect Google Calendar, Gmail, Drive, Docs, Sheets and Slides. Google
 3. Choose **Connect**, sign in at Google and tick every permission. One sign-in covers all six apps. An app that lacks a permission stays off.
 
 - **It works only for your own Google account.** A client made with this personal setup refuses everyone else's.
-- **Changes always ask you.** You can't set those tools to "Always allow", and Auto review doesn't approve them. In Gmail, agents can write drafts but currently can't send them.
-- **What an agent reads goes to its model provider.** Mail and shared documents can also contain hidden instructions meant to trick an agent, so read each approval.
+- **Agents do some things here without asking.** "Let agents work on their own" in Settings is on by default. It covers only Google's apps. Without asking, agents can:
+  - read your mail, calendar and files
+  - create documents, sheets, presentations, text files and folders, and change them later in the same chat. In a later reply, they ask first if someone else has access by then
+  - add events without guests to your main calendar, and change them in the same chat
+  - write plain-text mail drafts without Bcc, create labels, and set or remove your own labels, stars and "important"
+  - turn on Drive, Docs, Sheets or Slides for themselves, if your Google sign-in covers it and you didn't turn it off for that agent
+- **Other changes still ask.** For any other document, agents ask once per reply before ordinary changes. They ask every time before adding images or unusual formulas, sharing, moving, copying, renaming or deleting files, inviting people, answering invitations, and archiving or trashing mail. Index currently can't send mail.
+- **To be asked before every change,** turn that setting off. You can't set changes in Google apps to "Always allow", and Auto review doesn't approve them. If Auto review is on, your "Always ask me about" rules also apply to what agents do on their own.
+- **What an agent reads goes to its model provider.** Mail and shared documents can also contain hidden instructions meant to trick an agent, so read each approval. While "Let agents work on their own" is on, a chat in which an agent has read from a Google app is more careful: tools of other apps that you set to "Always allow" then ask once per app in every reply. This also goes for the chat of an agent that gets a message from there, and for older chats that used any app.
 - **Ending access.** Choose **Disconnect Google**, or remove the last Google app. Index then deletes its sign-in and asks Google to end its access. To be sure, or if Google couldn't be reached, check [your Google account](https://myaccount.google.com/connections).
 
 ### Build the Windows installer

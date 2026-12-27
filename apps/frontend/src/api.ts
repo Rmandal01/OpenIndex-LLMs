@@ -47,6 +47,11 @@ export interface ToolRun {
   name: string // what the model calls it; 'connect' when its app couldn't be reached
   status: 'waiting' | 'running' | 'done' | 'error' | 'denied' | 'stopped'; result: string
   reason?: string // why it needs approval, from Auto review
+  why?: string // why it needs approval, from Index itself
+  for_reply?: boolean // allowing it also covers further changes to this document until the reply ends
+  document?: { title: string; others: boolean } // that document; no title: unknown. others: other people may see it
+  other_way?: boolean // not run, because Index told the agent a better way. Its status is 'error', but nothing went wrong
+  made?: { id: string; kind: string } // what it created in a Google app: 'document', 'event' and so on
   can_always_allow?: boolean // false: it asks every time. Missing in older chats
   connect?: { name: string; agent: string; connected: boolean; always_allow?: string[]; google?: string[] } // asks to connect an app; always_allow: tools that already run without asking; google: the apps its sign-in at Google covers, if it needs one
   sign_in?: { id: string; url: string } // while a hosted Index waits for the user to sign in to that app
@@ -70,6 +75,8 @@ export interface SearchHit { id: string; title: string; snippet: string }
 export interface Settings {
   name: string; theme?: 'dark' | 'light'; last_model?: ModelChoice
   auto_review?: boolean // off unless turned on
+  act_alone?: boolean // agents do harmless things in Google apps without asking; always sent, on unless changed, and off for friends and guests
+  act_alone_locked?: boolean // friends and guests can't change it
   execution?: 'ask' | 'always' | 'never' // commands on this computer; 'ask' unless changed
   execution_locked?: boolean; providers_locked?: boolean // what the owner of this Index has decided for its user
   guest?: boolean // came by an open link, and can only chat: no apps, routines, commands or own providers

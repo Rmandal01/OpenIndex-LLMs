@@ -2,7 +2,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test } from 'vitest'
 import type { ToolRun } from './api'
-import { ToolCard } from './Tools'
+import { ReplyBody, ToolCard } from './Tools'
 
 const card = (more: Partial<ToolRun>) => renderToStaticMarkup(createElement(ToolCard, {
   run: { id: 'r', app: 'Gmail', tool: 'create_draft', args: {}, at: 0, name: 'n', status: 'waiting', result: '', ...more },
@@ -11,7 +11,7 @@ const card = (more: Partial<ToolRun>) => renderToStaticMarkup(createElement(Tool
 test('a tool that must always ask offers no "Always allow", and says why', () => {
   const html = card({ can_always_allow: false })
   expect(html).not.toContain('Always allow')
-  expect(html).toContain('Changes in Google apps always ask.')
+  expect(html).toContain('This kind of change in Google asks every time.')
   expect(html).toContain('Allow once')
 })
 
@@ -82,4 +82,41 @@ test("letters written from right to left can't change the order of a list", () =
 
 test('a field without a name is not left unmarked', () => {
   expect(card({ args: { '': 'x' } })).toMatch(/<dt[^>]*>&quot;&quot;<\/dt>/)
+})
+
+const reply = (...tools: Partial<ToolRun>[]) => renderToStaticMarkup(createElement(ReplyBody, {
+  text: '', tools: tools.map((more, i) => ({ id: `r${i}`, app: 'Google Drive', tool: 'create_file', args: {}, at: 0, name: 'n', status: 'done' as const, result: '', ...more })),
+}))
+const outside = (html: string) => html.replace(/<details.*?<\/details>/gs, '')
+
+test('a file that was created or edited opens without a click on the step, once for each file', () => {
+  const made = { id: 'n1', kind: 'document' as const }
+  const edit = { app: 'Google Docs', tool: 'update_doc', args: { documentId: 'n1' } }
+  expect(outside(reply({ made }))).toContain('href="https://docs.google.com/document/d/n1/edit"')
+  expect(outside(reply({ made }, edit, edit)).match(/<a /g)).toHaveLength(1)
+  expect(outside(reply({ made }, { ...edit, args: { documentId: 'n2' } })).match(/<a /g)).toHaveLength(2)
+  expect(outside(reply({ made }, { ...edit, status: 'error' })).match(/<a /g)).toHaveLength(1)
+  for (const bad of [{ id: '../x', kind: 'document' }, { id: 'a', kind: 'toString' }, { id: 'a', kind: 'event' }, { id: 5, kind: 'document' }]) expect(reply({ made: bad as never })).not.toContain('<a ')
+})
+
+test('an approval for the whole reply says so, and why it is needed', () => {
+  const html = card({ app: 'Google Docs', args: { documentId: 'a' }, can_always_allow: false, for_reply: true, why: 'Not made\u202e here.', document: { title: '<b>Plan\u202e\nx', others: false } })
+  for (const text of ['>Allow for this reply<', ' until this reply ends.', '>&lt;b&gt;Plan\\u{202e}\\nx<', '>Not made\\u{202e} here.<']) expect(html).toContain(text)
+  for (const text of ['Allow once', 'every time', 'Auto review', 'Others may']) expect(html).not.toContain(text)
+  expect(card({ for_reply: true, document: { title: 'x'.repeat(300), others: false } })).toContain(`${'x'.repeat(200)}…</bdi>`)
+  const unknown = card({ app: 'Google Sheets', args: { spreadsheetId: 'a' }, can_always_allow: false, for_reply: true, document: { title: '', others: true } })
+  expect(unknown).toMatch(/Allows changes to (<!-- -->)?this spreadsheet(<!-- -->)? until this reply ends\.(<!-- -->)? Others may be able to see it\./)
+})
+
+test('a step that Index turned down for a better way is no failure', () => {
+  const html = card({ status: 'error', other_way: true, result: 'Create it empty first.' })
+  expect(html).toContain('Tried another way')
+  for (const text of ['Failed', 'text-red']) expect(html).not.toContain(text)
+  expect(html.split('</details>')[1]).not.toContain('Create it')
+})
+
+test('an app on "Always allow" that asks once says why, and nothing about Google changes', () => {
+  const html = card({ app: 'Lamps', can_always_allow: false, why: 'This chat has read from your Google account.' })
+  expect(html).toContain('This chat has read')
+  expect(html).not.toContain('This kind of change')
 })

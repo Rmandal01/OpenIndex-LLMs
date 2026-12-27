@@ -375,7 +375,7 @@ export function App({ initial }: { initial: Initial }) {
         {view.page === 'agents' && (
           <AgentsPage
             providers={providers} models={models} onConnect={() => setConnecting('models')}
-            key={view.id} agents={agents} apps={apps} id={view.id} guest={guest} onConnectApps={() => setConnecting('apps')} onChat={(id) => openAgent(agents.find((a) => a.id === id)!)}
+            key={view.id} agents={agents} apps={apps} id={view.id} guest={guest} actAlone={!!settings.act_alone} onConnectApps={() => setConnecting('apps')} onChat={(id) => openAgent(agents.find((a) => a.id === id)!)}
             onChange={async (openId) => {
               await refresh()
               setView((now) => (now === view ? { page: 'agents', id: openId } : now)) // unless the user has moved on

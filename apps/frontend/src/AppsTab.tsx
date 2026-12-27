@@ -218,7 +218,7 @@ export function AppsTab({ apps, query, onChanged, onSignedOut }: { apps: App[]; 
   return (
     <div className="overflow-y-auto px-8 pb-8">
       <p className="mb-5 text-muted">
-        Apps give agents tools: reading your issues, searching your files, fetching pages. Choose which apps each agent can use on its page. Agents ask before each tool call.
+        Apps give agents tools: reading your issues, searching your files, fetching pages. Choose which apps each agent can use on its page. Agents ask before a tool runs, unless your settings let it run without asking.
       </p>
 
       {(apps.filter(matches).length > 0 || connectedGoogle) && (
@@ -372,7 +372,7 @@ export function AppsTab({ apps, query, onChanged, onSignedOut }: { apps: App[]; 
                         {form.client.client_id && <p>A different client ID signs out the Google apps you have connected, so you'll need to connect them again.</p>}
                         <p className="text-xs text-muted">
                           What an agent reads goes to your model provider and stays in the chat history and backups. Mail and shared documents can contain
-                          hidden instructions meant to trick an agent, so read each approval, above all who it goes to. If your Google project's status is
+                          hidden instructions meant to trick an agent, so read each approval, above all who it goes to, and check what agents did on their own. If your Google project's status is
                           “Testing”, Google ends the sign-in after 7 days, and you sign in again. Google may leave some results out of searches, so check
                           for yourself if an agent says that something isn't there.
                         </p>

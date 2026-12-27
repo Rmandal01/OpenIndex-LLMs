@@ -254,11 +254,22 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
           {failed('execution')}
         </fieldset>}
 
+        {!settings.guest && !settings.act_alone_locked && <section>
+          <div className="flex items-center justify-between gap-6">
+            <div>
+              <h2 className="font-semibold">Let agents work on their own</h2>
+              <p className="text-muted">When this is on, agents do these things in your Google apps without asking: read, create files and change them in the same chat, write drafts, label mail, add events without guests, and turn on Drive, Docs, Sheets or Slides for themselves. They still ask before anything else there, such as sharing, deleting or inviting people, and once per reply before changing any other file.</p>
+            </div>
+            <button className="btn" role="switch" aria-checked={!!settings.act_alone} aria-label="Let agents work on their own" onClick={() => save('alone', { act_alone: !settings.act_alone })}>{settings.act_alone ? 'On' : 'Off'}</button>
+          </div>
+          {failed('alone')}
+        </section>}
+
         {!settings.guest && <section>
           <div className="flex items-center justify-between gap-6">
             <div>
               <h2 className="font-semibold">Auto review</h2>
-              <p className="text-muted">The agent's model checks each app action and asks you only when it seems needed. It can make mistakes. It never approves commands{!hosted && ' on this computer'}, and changes in Google apps always ask.</p>
+              <p className="text-muted">The agent's model checks each app action and asks you only when it seems needed. It can make mistakes. It never approves commands{!hosted && ' on this computer'} or changes in Google apps.</p>
             </div>
             <button className="btn" role="switch" aria-checked={!!settings.auto_review} aria-label="Auto review" onClick={() => save('review', { auto_review: !settings.auto_review })}>{settings.auto_review ? 'On' : 'Off'}</button>
           </div>

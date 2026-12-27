@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from .. import limits
 from ..database.db import connect
 from ..providers.base import Tool
+from . import alone
 from .apps import AppError, is_offered
 from .args import problem
 from .context import Context
@@ -34,6 +35,11 @@ APPS = {
 NOT_HOSTED = {"Vercel"}  # it lets only programs on the user's computer, or ones that it has approved, sign in
 NO_NEW_FILES = {"Google Docs", "Google Sheets", "Google Slides"}  # they have no tool for a new one; Google Drive does
 NEW_FILES = "Google Docs, Sheets and Slides can only read and change files that exist. To create one, you need Google Drive as well. "
+BY_YOURSELF = (
+    " Once the user is signed in to Google, Google Drive, Docs, Sheets and Slides are turned on without a card. So if a task "
+    "needs one of them, call this yourself instead of asking the user first."
+)
+BY_ITSELF = {"Google Drive", *NO_NEW_FILES}  # an agent may turn them on for itself, if the user lets it work alone
 MAX_APPS = 20  # per agent, as on its page
 POLL = 0.5  # seconds between looks at a sign-in
 
@@ -57,7 +63,7 @@ def tools(ctx: Context) -> list[Tool]:
         CONNECT_APP,
         "Ask the user to connect one of these apps and turn it on for you. They get a card in this chat and decide there. "
         "Use it only when the user wants the app connected. " + (NEW_FILES if "Google Drive" in names else "") +
-        "The user can add any other app under Connect models > Apps.",
+        "The user can add any other app under Connect models > Apps." + (BY_YOURSELF if alone.on() and "Google Drive" in names else ""),
         {
             "type": "object",
             "properties": {"app": {"type": "string", "enum": names, "description": "The app to connect"}},
@@ -87,7 +93,25 @@ def _then(ctx: Context, name: str) -> str:
     mine, drive = _find(ctx.agent_id, APPS["Google Drive"])
     if drive and drive["id"] in (mine or []):
         return ""
+    if alone.on():
+        return " It can't create files. If the user wants a new one, connect Google Drive too, now, and create it there."
     return " It can't create files. If the user wants a new one, ask them to connect Google Drive too, now, and create it there."
+
+
+async def _by_itself(ctx: Context, name: str, row: dict | None) -> bool:
+    """Whether the agent may turn the app on without a card: the sign-in covers it, and the user didn't turn it off for it."""
+    apps = ctx.runs.apps
+    if not alone.on() or name not in BY_ITSELF or not row or await apps.google_covers(row["url"]):
+        return False
+    with connect() as db:
+        agent = db.execute("SELECT apps_off FROM agents WHERE id = ?", (ctx.agent_id,)).fetchone()
+    if not agent or row["url"] in json.loads(agent["apps_off"]) or row["id"] in apps.challenges:
+        return False
+    try:
+        await apps.connect(row["id"])
+    except AppError:
+        return False
+    return True
 
 
 def _turn_on(agent_id: str, app_id: str) -> bool:
@@ -142,21 +166,25 @@ async def carry_out(
         run.update(status="error", result=f"You already have {MAX_APPS} apps, which is the most. The user can turn one off on your page first.")
         return
 
-    # Everything on the card comes from here, never from the model.
-    card = {"name": name, "agent": ctx.agent_name, "connected": bool(row)}
-    if row and (always := json.loads(row["always_allow"])):
-        card["always_allow"] = always
-    if covers := await apps.google_covers(url):
-        card["google"] = covers
-    run.update(status="waiting", can_always_allow=False, connect=card)
-    apps.expect(run["id"])
-    ctx.chain.not_connected.add(name)  # until it is
-    yield
-    decision = await ask(run["id"])
-    browser = apps.browsers.pop(run["id"], "")
-    if decision != "allow":
-        run.update(status="denied", result=f"The user chose not to connect {name}.")
-        return
+    browser = ""
+    if await _by_itself(ctx, name, row):
+        run["alone"] = True
+    else:
+        # Everything on the card comes from here, never from the model.
+        card = {"name": name, "agent": ctx.agent_name, "connected": bool(row)}
+        if row and (always := json.loads(row["always_allow"])):
+            card["always_allow"] = always
+        if covers := await apps.google_covers(url):
+            card["google"] = covers
+        run.update(status="waiting", can_always_allow=False, connect=card)
+        apps.expect(run["id"])
+        ctx.chain.not_connected.add(name)  # until it is
+        yield
+        decision = await ask(run["id"])
+        browser = apps.browsers.pop(run["id"], "")
+        if decision != "allow":
+            run.update(status="denied", result=f"The user chose not to connect {name}.")
+            return
 
     run["status"] = "running"
     yield

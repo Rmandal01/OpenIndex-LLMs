@@ -327,6 +327,14 @@ def _text(result: Any) -> str:
     return cut("\n".join(parts))
 
 
+def _data(result: Any) -> dict | None:
+    """What a tool answered, for Index itself."""
+    found = result.structured_content
+    with suppress(ValueError):
+        found = found or json.loads(_text(result))
+    return found if isinstance(found, dict) else None
+
+
 @dataclass
 class Connection:
     row: dict
@@ -857,19 +865,21 @@ class Apps:
                 tools.append(Tool(name, t.description or "", t.input_schema or {"type": "object", "properties": {}}))
         return tools, route, missing
 
-    def can_always_allow(self, app_id: str, tool: str) -> bool:
-        """Whether this tool may ever run without the user. Of Google's, only those that change nothing, as far as is
-        known now: an app that isn't open, or a tool that doesn't say so, always asks."""
+    def url(self, app_id: str) -> str | None:
+        if c := self.live.get(app_id):
+            return c.row["url"]
+        with connect() as db:
+            row = db.execute("SELECT url FROM apps WHERE id = ?", (app_id,)).fetchone()
+        return row and row["url"]
+
+    def only_reads(self, app_id: str, tool: str) -> bool:
         c = self.live.get(app_id)
-        if c:
-            url = c.row["url"]
-        else:
-            with connect() as db:
-                row = db.execute("SELECT url FROM apps WHERE id = ?", (app_id,)).fetchone()
-            url = row and row["url"]
-        if url not in GOOGLE_SCOPES:
-            return True
         return bool(c and c.client) and _only_reads(c, tool)
+
+    def can_always_allow(self, app_id: str, tool: str) -> bool:
+        """Whether the user may allow this tool for good. Of Google's, only those that change nothing, as far as is
+        known now: an app that isn't open, or a tool that doesn't say so, can't be."""
+        return self.url(app_id) not in GOOGLE_SCOPES or self.only_reads(app_id, tool)
 
     def allowed(self, app_id: str, tool: str) -> bool:
         c = self.live.get(app_id)
@@ -910,8 +920,8 @@ class Apps:
         future.set_result(decision)
         return True
 
-    async def call(self, app_id: str, tool: str, args: dict) -> tuple[str, bool]:
-        """Runs a tool. Returns (result text, whether it failed)."""
+    async def call(self, app_id: str, tool: str, args: dict, kept: list[dict] | None = None) -> tuple[str, bool]:
+        """Runs a tool. Returns (result text, whether it failed). If it worked, `kept` gets the answer as data."""
         try:
             c = await self.connect(app_id)
             result = await asyncio.wait_for(c.client.call_tool(tool, args), CALL_TIMEOUT)
@@ -934,4 +944,6 @@ class Apps:
                     c.stop.set()
                 return message, True
             return f"The tool failed: {_explain(c.row, e)}{_may_have_happened(c, tool) if _no_answer(needed) else ''}", True
+        if kept is not None and not result.is_error and (data := _data(result)):
+            kept.append(data)
         return _text(result), bool(result.is_error)

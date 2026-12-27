@@ -4,6 +4,7 @@ import json
 
 from ..database.db import connect
 from ..providers.base import Tool
+from .alone import marks, saw
 from .context import Context
 
 MESSAGE_AGENT = "message_agent"
@@ -70,5 +71,6 @@ async def call(name: str, args: dict, ctx: Context) -> tuple[str, bool]:
         return f"Not sent: agents have already written {MAX_MESSAGES} messages about this. Tell the user where things stand.", True
     ctx.chain.messages += 1
     conversation_id = ctx.runs.agent_conversation(named[0]["id"])
+    saw(conversation_id, *marks(ctx.conversation_id))  # the message may hold some of it
     ctx.runs.start(conversation_id, message, "agent", ctx.agent_name, ctx.hops + 1, ctx.chain)
     return f"Sent to {named[0]['name']}. If they answer, it arrives as a new message.", False

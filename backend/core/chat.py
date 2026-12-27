@@ -13,6 +13,7 @@ from ..database.db import connect
 from ..providers.base import Message, ProviderError, ToolCall, Usage
 from ..providers.registry import from_row
 from . import computer, connect_app, direct, memory, review, routines, skills
+from .alone import Alone, Verdict, remembers, saw
 from .apps import AppError, Apps
 from .context import Chain, Context
 from .groups import HAND_OFF, MAX_REPLIES, Queued, Speaker, hand_off, hand_off_tool, instructions, mentioned, view
@@ -322,6 +323,7 @@ async def _reply(
         system = "\n\n".join(
             filter(None, [speaker.system, *prompts, (tools or used_tools) and UNTRUSTED, notes and NOT_THE_USER])
         )
+        alone = Alone(turn.conversation_id, speaker.agent_id, apps, runs)
         for _ in range(MAX_ROUNDS):
             calls: list[ToolCall] = []
             start = len("".join(text))
@@ -368,15 +370,23 @@ async def _reply(
                         tools = [*tools, *(t for t in added if t.name not in known)]
                         route = {**routes, **route}
                 else:
+                    verdict = Verdict()
+                    if not module and _still_on(speaker.agent_id, app_id):
+                        verdict = await alone.judge(app_id, tool, call.args)
                     allowed = not module.needs_approval(tool, call.args) if module else apps.allowed(app_id, tool)
+                    allowed = verdict.free or allowed and not verdict.must_ask
                     must_ask, reason = not allowed, ""
                     can_always_allow = not module and apps.can_always_allow(app_id, tool)
-                    # Commands and files follow only their own setting, and what can't be always allowed asks every time.
-                    if module is not computer and (module or can_always_allow):
+                    # Commands and files follow only their own setting, and what can't be always allowed asks every time,
+                    # unless the agent may do it alone. The user's own rules for when to ask still come first.
+                    if verdict.hint:
+                        must_ask = False
+                        run.update(status="error", result=verdict.hint, other_way=True)  # nothing went wrong, so the page shows it quietly
+                    elif module is not computer and not verdict.must_ask and (module or can_always_allow or verdict.free):
                         said = [r["text"] for r in turn.rows if r["role"] == r["source"] == "user"]
                         must_ask, reason = await review.review(ctx, app_name, tool, call.args, allowed, said)
                     if must_ask:
-                        run.update(status="waiting", can_always_allow=can_always_allow)
+                        run.update(verdict.card, status="waiting", can_always_allow=can_always_allow and not verdict.covers)
                         if reason:
                             run["reason"] = reason
                         apps.expect(run["id"])
@@ -385,18 +395,28 @@ async def _reply(
                         if decision == "always" and app_id:
                             apps.allow_always(app_id, tool)
                         run["status"] = "running" if decision in ("allow", "always") else "denied"
+                        if run["status"] == "running":
+                            alone.agree(verdict)
                         if decision == "expired":
                             run["result"] = "Nobody answered the approval request in time, so this tool wasn't run."
                         elif decision == "deny":
                             run["result"] = "The user declined to run this tool."
+                    elif verdict.free:
+                        run["alone"] = True
                 if run["status"] == "running":
                     yield {"type": "tool", "run": {**run}}
                     if module:
                         result, failed = await module.call(tool, call.args, ctx)
+                        if module is computer:
+                            saw(turn.conversation_id, private=False, outside=True)
+                        elif module is memory and tool == "remember":
+                            remembers(speaker.agent_id, turn.conversation_id)
                     elif not _still_on(speaker.agent_id, app_id):
                         result, failed = f"The user turned off {app_name} for you", True
                     else:
-                        result, failed = await apps.call(app_id, tool, call.args)
+                        kept: list[dict] = []
+                        result, failed = await apps.call(app_id, tool, call.args, kept)
+                        alone.done(run, app_id, kept[0] if kept else None)
                     run.update(status="error" if failed else "done", result=_clean(result))
                 yield {"type": "tool", "run": {**run}}
                 history.append(Message("tool", run["result"] or "(no output)", call_id=call.id))
