@@ -5,7 +5,7 @@
 ```
 apps/frontend      React + TypeScript + Tailwind. The whole interface.
 backend/api        FastAPI routes: validation, auth, and reading and writing simple records.
-backend/core       Orchestration: builds the context for a turn, runs the tool loop, saves it. chat.py runs a turn, runs.py decides when, apps.py holds MCP connections, groups.py the rules of group chats. The tools every agent has are in memory.py, skills.py, routines.py, direct.py and computer.py; review.py is Auto review.
+backend/core       Orchestration: builds the context for a turn, runs the tool loop, saves it. chat.py runs a turn, runs.py decides when, apps.py holds MCP connections, groups.py the rules of group chats, past.py what earlier replies look like to the model. The tools every agent has are in memory.py, skills.py, routines.py, direct.py, computer.py and connect_app.py; review.py is Auto review, and alone.py decides what needs no approval in Google's apps.
 backend/providers  One adapter per wire format, behind the Provider protocol.
 backend/database   SQLite connection helper and numbered SQL migrations.
 hosted             The gateway of the hosted version: sign-in, proxy, waking and sleeping. Not used locally.
@@ -25,7 +25,7 @@ tests              pytest (backend) and Vitest (apps/frontend/src/*.test.ts)
 
 ### Hosted version
 
-`hosted/` is a gateway that runs as a Vercel Function in front of Index, which runs in a persistent Vercel Sandbox with `python -m backend --hosted`. It is for one user.
+`hosted/` is a gateway that runs as a Vercel Function in front of Index, which runs in a persistent Vercel Sandbox with `python -m backend --hosted`. This section describes the owner's Index. `hosted/people.py` can give invited people a separate one each, with its own sandbox, keys, backups and limits (`backend/limits.py`); that is still being tested.
 
 - **Sign-in.** One password, stored as an scrypt hash, with at most 5 wrong tries per address in 15 minutes. The session is a signed `__Host-` cookie (HttpOnly, Secure, SameSite=Strict) for 14 days. Every request that changes something must come from the gateway's own origin.
 - **Proxy.** The gateway serves the page itself, marked with `<meta name="index-hosted">`, and passes on only `/api`. The browser never sees Index's token: the gateway adds it, and derives a new one for each start. Index refuses every request without it, because anyone who knows the sandbox's address can reach it.
@@ -39,7 +39,7 @@ tests              pytest (backend) and Vitest (apps/frontend/src/*.test.ts)
 
 `packaging\build.ps1` builds the interface, bundles Python and the backend into `Index.exe` with PyInstaller (`packaging/index.py` is the entry point), and wraps that in a per-user Inno Setup installer, `build\installer\Index-Setup.exe`. The packaged app has no console, so its output goes to `%LOCALAPPDATA%\Index\index.log`. The window is still Edge or Chrome in app mode.
 
-Tauri, which the spec asked for, would replace only that window. It needs the Rust toolchain and the Visual Studio C++ build tools, which aren't installed, so it stays on the roadmap.
+Tauri could replace that window later. It needs the Rust toolchain and the Visual Studio C++ build tools, so it stays on the roadmap.
 
 ### Security boundaries
 
@@ -55,8 +55,8 @@ Migrations are numbered SQL files in `backend/database/migrations`, and `PRAGMA 
 | Table | Holds |
 |---|---|
 | `providers` | id, kind (`openai` or `anthropic` wire format), name, base_url. No keys. |
-| `agents` | name, instructions, visi head/body, colour shift, resting mood, pinned, group_name (its sidebar heading, not a group chat), hidden, label (a line under its name), provider_id and model (what it uses in group chats and background work; no provider means the chat's model, or the last one picked), apps (JSON list of the app ids it may use) |
-| `conversations` | title, agent_id (null for plain and group chats), pinned, hidden, read_at (a reply newer than this shows as unread), timestamps |
+| `agents` | name, instructions, visi head/body, colour shift, resting mood, pinned, group_name (its sidebar heading, not a group chat), hidden, label (a line under its name), provider_id and model (what it uses in group chats and background work; no provider means the chat's model, or the last one picked), apps (JSON list of the app ids it may use), apps_off (Google's apps the user turned off for it), saw_private and saw_outside (as for conversations, from chats in which it saved a memory) |
+| `conversations` | title, agent_id (null for plain and group chats), pinned, hidden, read_at (a reply newer than this shows as unread), saw_private and saw_outside (whether it has read the user's data in Google's apps, or anything others may have written), timestamps |
 | `conversation_agents` | the agents in a group chat and their position; position 0 leads. Other chats have no rows here. |
 | `messages` | seq (order), id (UUID), role, content, status (`complete`/`stopped`/`error`), the provider name and model that wrote it, token counts, tools (JSON list of the tool calls in a reply), and in group chats the agent_id and agent_name of the author. The name is kept so the transcript still reads after the agent is deleted. source (`user`/`routine`/`agent`) and source_name say who a user message really came from. |
 | `memories` | content, agent_id (null: shared by all agents) |
@@ -66,7 +66,8 @@ Migrations are numbered SQL files in `backend/database/migrations`, and `PRAGMA 
 | `approval_rules` | Auto review's rules: effect (`allow`/`ask`), content |
 | `messages_fts` | FTS5 index over message content, kept in sync by triggers |
 | `apps` | MCP servers: name, transport (`stdio` command or `http` URL), command and args, URL, sign-in kind (`none`/`token`/`oauth`), tools allowed without asking. No secrets. |
-| `settings` | key/value JSON (display name, theme, last model, primary agent, timezone, notifications, commands on this computer, Auto review) |
+| `settings` | key/value JSON (display name, theme, last model, primary agent, timezone, notifications, commands on this computer, Auto review, whether agents work on their own in Google's apps) |
+| `shared_usage` | only for invited people: how much of a model provider the owner pays for was used per day |
 
 Each message stores the model that wrote it, so a conversation can mix models and still show who said what.
 
@@ -94,6 +95,8 @@ Messages carry tool calls (`calls`) and tool results (role `tool`, `call_id`) in
 - The reply is saved once the stream ends, even if it was stopped part-way (`stopped`) or failed after some text arrived (`error`).
 - A regenerated reply replaces the old one only once new text exists, so a failed regeneration loses nothing.
 - A turn goes on if the window disconnects. It ends early only with `POST /api/conversations/{id}/stop`, when its chat is deleted, or when Index closes; each cancels the upstream request.
+
+**Messages during a turn.** `POST /api/conversations/{id}/messages` with `{id, content}` hands a message to the turn in progress, or answers 409 if there is none. The agent reads it before its next step; an open approval card closes without running. Sending the same `id` again adds nothing. Once the user declines a change in an app, further changes there that need approval are refused in that chat without asking, until the user writes.
 
 Every turn goes through `Runs` (`core/runs.py`), which allows one at a time per conversation. A turn is a task of its own that publishes its events, so windows can leave and follow it again: `GET /api/conversations/{id}/watch` sends a `snapshot` of the messages, then the live events, or the `error` the last turn ended with. The window polls `/conversations` and `/agents` every 5 seconds; each conversation's `activity` is `working`, `waiting` (for an approval) or null.
 
@@ -131,6 +134,7 @@ Every agent has built-in tools, shown as the app "Index". A chat without an agen
 | `routines.py` | `create_routine`, `list_routines`, `delete_routine` | to create or delete |
 | `direct.py` | `message_agent` (one-to-one chats only) | never |
 | `computer.py` | `run_command`, `read_file`, `write_file` | to run or write, unless the setting says otherwise |
+| `connect_app.py` | `connect_app` | to connect an app, on a card in the chat; for some of Google's apps not if the user is signed in and lets agents work on their own |
 
 The system prompt lists all of an agent's own and shared memories, and the name and description of every skill. A skill's instructions are loaded only when the agent reads it. Agents follow skills, unlike other tool results, because the user wrote or approved each one.
 
@@ -161,10 +165,10 @@ Each open app is held by its own background task (`core/apps.py`), because the S
 
 An agent lists the apps it may use. In a turn with apps, the model gets their tools, named `<App>__<tool>`, and a system note that tool results are data, not instructions. The tool loop (`core/chat.py`, up to 25 rounds):
 
-- Each call streams a `tool` event. Unless the user chose "Always allow" for that tool, or Auto review lets the call through, it waits for `POST /api/approvals/{call_id}` with `allow`, `always` or `deny`. The server registers for the answer before it asks.
+- Each call streams a `tool` event. Unless the user chose "Always allow" for that tool, Auto review lets the call through, or `alone.py` finds it harmless in one of Google's apps, it waits for `POST /api/approvals/{call_id}` with `allow`, `always` or `deny`. The server registers for the answer before it asks.
 - Results go back to the model, cut to 20,000 characters. A denied call tells the model the user declined.
 - The reply is saved with its calls in `messages.tools`, each with the position in the text where it happened, so the transcript shows them in place.
-- Later turns get past tool calls as text inside the reply, so a conversation can change model or agent whatever tools are available.
+- Later turns get an agent's own past tool calls as real calls with their results, up to 2,000 characters each (`core/past.py`), or as a JSON record in a user message for providers that don't accept that. Other agents' calls come as notes. As text inside a reply, models imitated them instead of calling a tool.
 
 The frontend keeps each conversation's live state outside React (`sessions.ts`). Only the open chat holds a stream: a browser allows about 6 connections to one address, shared by all windows. Leaving a chat closes its stream while the turn goes on, polling shows its state in the sidebar, and returning follows it with `/watch`. A dropped connection is picked up the same way.
 

@@ -1,7 +1,7 @@
 """The owner's hosted Index goes on working with the data it already has.
 
-hosted_099fd55.txt is the data folder of a hosted Index that commit 099fd55 made: a provider, a client at Google, an
-app with its sign-in, an agent with a routine, a chat and settings. Everything in it is made up. Don't make it again with
+hosted_099fd55.txt is the data folder of a hosted Index that commit 568102c made (099fd55 before the history was rewritten): a
+provider, a client at Google, an app with its sign-in, an agent with a routine, a chat and settings. Everything in it is made up. Don't make it again with
 newer code: that would test nothing.
 """
 

@@ -10,6 +10,7 @@ Index is a private desktop workspace for AI models. Bring your own API key for a
 - **Models are discovered, not hardcoded.** The picker lists the chat models each provider offers. You can also type any model ID.
 - **Switch models mid-conversation.** The whole conversation goes to whichever model you pick next.
 - **Streaming replies**, with stop (Esc), regenerate, edit-and-resend, copy, and Markdown export.
+- **Write while an agent works.** It reads your message at its next step. An approval card that was open closes, and nothing on it runs. If you decline a change in an app, agents can't ask for another change there in that chat until you write again.
 - **Markdown, code and math.** Code blocks get syntax highlighting and copy buttons, and math is rendered with KaTeX.
 - **Agents.** Each agent has a name, instructions and a [visi](https://github.com/joshkim456/visi) figure. The figure listens while you type, thinks while waiting, and moves while it replies.
 - **Group chats.** Put 2–6 agents in one chat. Type @ to choose who answers; otherwise the group's lead does. Agents answer one at a time and can hand work to each other, up to 8 replies per message. Each can use its own model and its own apps. Tools you always allow also run without asking when an agent is working on a task another agent handed it.
@@ -105,9 +106,13 @@ uv run pytest
 npm --prefix apps/frontend test
 ```
 
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how Index is built, and [docs/DESIGN.md](docs/DESIGN.md) how it should look.
+
 ## Host your own
 
-You can run a private Index on your own Vercel account and use it from any device. It is for one person: you sign in with one password, and there are no other accounts.
+You can run a private Index on your own Vercel account and use it from any device. It is for you alone: you sign in with one password.
+
+This part is for people who already know Vercel, because there is no step-by-step guide yet. The code can also make a separate Index for each person you invite (`hosted/people.py`), but that is still being tested, so don't rely on it yet.
 
 **How it differs from Index on your computer**
 
