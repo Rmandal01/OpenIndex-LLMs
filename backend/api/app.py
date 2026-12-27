@@ -3,29 +3,45 @@
 import getpass
 import json
 import secrets
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import aclosing, asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
+from sqlite3 import Connection
 from typing import Annotated, Literal
 from uuid import uuid4
+from zoneinfo import available_timezones
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from keyring.errors import KeyringError
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, field_validator
+from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from ..core import chat
-from ..core.apps import AppError, Apps, delete_secret, save_secret
-from ..database.db import connect, migrate
-from ..providers import registry
+from .. import limits
+from ..core import alone, computer, connect_app
+from ..core.apps import (
+    CONSENT, GOOGLE_SCOPES, AppError, Apps, SignIn, delete_secret, google_client, has_consent, included_ai, offered_google, save_consent, save_secret,
+)
+from ..core.chat import TurnError
+from ..core.routines import Scheduler
+from ..core.runs import Runs
+from ..database.db import connect, data_dir, migrate
+from ..limits import Limits
+from ..providers import registry, shared
 from ..providers.base import ProviderError
+from . import hosted as hosting
+from . import memory, review, routines, skills
 
 DIST = Path(__file__).parents[2] / "apps" / "frontend" / "dist"
 CSP = (
     "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; "
     "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
+NO_STORE = {"Cache-Control": "no-store"}  # chats must not end up in the browser's cache on disk
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 Head = Literal["small", "capsule", "big", "block", "pebble", "drop", "dome", "loaf"]
@@ -52,9 +68,13 @@ class AgentIn(BaseModel):
     pinned: bool = False
     group_name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=40)] = ""
     apps: Annotated[list[str], Field(max_length=20)] = []
+    provider_id: str | None = None
+    model: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] = ""
+    label: Annotated[str, StringConstraints(strip_whitespace=True, max_length=80)] = ""
 
 
 Arg = Annotated[str, StringConstraints(max_length=2000)]
+Browser = Annotated[str, StringConstraints(max_length=100)]  # ties a hosted app's sign-in to the browser it began in
 
 
 class AppIn(BaseModel):
@@ -66,6 +86,32 @@ class AppIn(BaseModel):
     url: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] = ""
     auth: Literal["none", "token", "oauth"] = "none"
     token: Annotated[str, StringConstraints(strip_whitespace=True, max_length=5000)] = ""
+    browser: Browser = ""
+
+
+class ConnectIn(BaseModel):
+    browser: Browser = ""
+
+
+class GoogleClientIn(BaseModel):
+    client_id: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
+    client_secret: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
+
+
+class ConsentIn(BaseModel):
+    version: int
+    apps: list[str]  # the names of those on offer, as the page got them, like `ai`
+    ai: str | None = None
+
+
+class BrowserIn(BaseModel):
+    browser: Browser = ""
+
+
+class SignInCallback(BaseModel):
+    browser: Browser
+    path: Annotated[str, StringConstraints(max_length=200, pattern=r"^/oauth/[0-9a-f]{32}/callback$")]
+    query: Annotated[str, StringConstraints(max_length=20_000)]
 
 
 class AppPatch(BaseModel):
@@ -74,10 +120,17 @@ class AppPatch(BaseModel):
 
 class Decision(BaseModel):
     decision: Literal["allow", "always", "deny"]
+    browser: Browser = ""  # when the call connects an app
 
 
 class ConversationIn(BaseModel):
     agent_id: str | None = None
+    agent_ids: list[str] | None = None  # makes it a group chat, lead first
+    title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=80)] = ""
+
+
+class MembersIn(BaseModel):
+    agent_ids: list[str]
 
 
 class AgentPatch(BaseModel):
@@ -92,11 +145,16 @@ class ConversationPatch(BaseModel):
     hidden: bool | None = None
 
 
+class SearchIn(BaseModel):
+    q: Annotated[str, StringConstraints(max_length=1000)]
+
+
 class ChatIn(BaseModel):
     provider_id: str
     model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
     content: Annotated[str, StringConstraints(max_length=2_000_000, pattern=r"\S")] | None = None
     from_id: str | None = None
+    seen: int = 0  # how many messages from routines and agents the window shows after from_id
 
 
 class LastModel(BaseModel):
@@ -109,11 +167,28 @@ class Settings(BaseModel):
     theme: Literal["dark", "light"] | None = None
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)] | None = None
     last_model: LastModel | None = None
+    auto_review: bool | None = None
+    act_alone: bool | None = None  # whether agents may do harmless things in Google's apps without asking
+    execution: Literal["ask", "always", "never"] | None = None  # commands on this computer
+    timezone: str | None = None
+    notifications: bool | None = None
+    primary_agent_id: str | None = None
+
+    @field_validator("timezone")
+    @classmethod
+    def known_timezone(cls, value: str | None) -> str | None:
+        if value is not None and value not in available_timezones():
+            raise ValueError("unknown timezone")
+        return value
 
 
 UNREAD = (
     "EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.role = 'assistant' "
     "AND m.created_at > c.read_at)"
+)
+AGENT_IDS = (
+    "(SELECT json_group_array(agent_id) FROM (SELECT agent_id FROM conversation_agents "
+    "WHERE conversation_id = c.id ORDER BY position)) AS agent_ids"
 )
 NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
 
@@ -135,31 +210,99 @@ def run(sql: str, *args) -> None:
             raise HTTPException(404, "Not found")
 
 
-def create_app(token: str) -> FastAPI:
-    migrate()
+def stream(events: AsyncIterator[dict]) -> StreamingResponse:
+    async def lines():
+        async with aclosing(events):  # closed right away when the window goes, so approvals know nobody is following
+            async for event in events:
+                yield json.dumps(event) + "\n"
 
-    def authorize(x_index_token: Annotated[str, Header()] = "") -> None:
+    return StreamingResponse(lines(), media_type="application/x-ndjson", headers=NO_STORE)
+
+
+@dataclass(frozen=True)
+class Hosted:
+    """For an Index on a server of the user's, reached only through a gateway that signs the user in."""
+
+    hosts: list[str]  # the names this server is reached by
+    secret_key: str = field(repr=False)  # opens the file with the API keys; at least 32 characters
+    limits: Limits = Limits(limited=True, guest=True)  # what isn't allowed on purpose, isn't
+
+
+class RequireToken:
+    """Refuses every request without the token, whatever it asks for, before reading its body."""
+
+    def __init__(self, app, token: str):
+        self.app, self.token = app, token.encode()
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "lifespan":
+            sent = Headers(scope=scope).get("x-index-token", "")
+            if not secrets.compare_digest(sent.encode("latin-1"), self.token):
+                return await JSONResponse({"detail": "Not authorized"}, 401)(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hosted | None = None) -> FastAPI:
+    """`quit` ends the program. Pass it when closing the window doesn't, and the interface offers it."""
+    if hosted:
+        from ..core import keys  # a local Index uses the OS credential store
+
+        keys.install(data_dir() / "keys.bin", hosted.secret_key)
+    migrate()
+    limits.start(hosted.limits if hosted else Limits())
+    shared.set_up(limits.current.provider)
+    if hosted:  # commands are off until the user allows them, also if the data comes from a local Index
+        with connect() as db:
+            db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('execution', '\"never\"')")
+            db.execute("UPDATE settings SET value = '\"never\"' WHERE key = 'execution' AND value = '\"always\"'")
+
+    def authorize(response: Response, x_index_token: Annotated[str, Header()] = "") -> None:
         if not secrets.compare_digest(x_index_token.encode(), token.encode()):
             raise HTTPException(401, "Not authorized")
+        response.headers.update(NO_STORE)
 
-    apps = Apps()
+    apps = Apps(hosted.hosts[0] if hosted else None)
+    runs = Runs(apps)
+    scheduler = Scheduler(runs)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        scheduler.start()
         yield
+        await scheduler.close()
+        await runs.close()
         await apps.close_all()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])  # blocks DNS rebinding
-    api = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
+    app.state.scheduler = scheduler
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", *(hosted.hosts if hosted else [])])  # blocks DNS rebinding
+    if hosted:
+        app.add_middleware(RequireToken, token=token)
+
+    @app.exception_handler(RequestValidationError)
+    def invalid(_, e: RequestValidationError) -> Response:
+        """FastAPI's own answer, without the rejected input: it may be a key, or text that can't be encoded."""
+        detail = [{k: x[k] for k in ("type", "loc", "msg")} for x in e.errors()]
+        return Response(json.dumps({"detail": detail}), 422, media_type="application/json")
+
+    api = APIRouter(prefix="/api", dependencies=[Depends(authorize), Depends(hosting.seen)])
 
     @api.get("/health")
     def health() -> dict:
+        return {"ok": True, "can_quit": quit is not None, "hosted": bool(hosted)}
+
+    @api.post("/quit")
+    def quit_index(after: BackgroundTasks) -> dict:
+        if not quit:
+            raise HTTPException(404, "Not found")
+        after.add_task(quit)  # once the answer is sent
         return {"ok": True}
 
     # Providers
 
     def provider_out(row: dict) -> dict:
+        if row["id"] == shared.SHARED and (p := limits.current.provider):
+            return {**row, "base_url": p.base_url, "local": False, "managed": True, "default_model": p.first_model, "usage": shared.usage()}
         return {**row, "local": registry.is_local(row["base_url"])}
 
     @api.get("/presets")
@@ -172,12 +315,16 @@ def create_app(token: str) -> FastAPI:
 
     @api.post("/providers")
     async def add_provider(p: ProviderIn) -> dict:
+        if shared.only_shared():
+            raise HTTPException(400, shared.why_only_shared())
         try:
             url = registry.check_url(p.base_url.strip())
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
         if not p.key and not registry.is_local(url):
             raise HTTPException(400, "Enter an API key")
+        if not p.key.isascii():  # it goes in a header, which can't hold it; often a masked key, like sk-••••
+            raise HTTPException(400, "That isn't a full API key. Copy it again from the provider.")
         try:
             await registry.build(p.kind, p.name, url, p.key).validate()
         except ProviderError as e:
@@ -196,6 +343,8 @@ def create_app(token: str) -> FastAPI:
     @api.delete("/providers/{pid}")
     def delete_provider(pid: str) -> None:
         one("SELECT id FROM providers WHERE id = ?", pid)
+        if pid == shared.SHARED:
+            raise HTTPException(400, "The owner of this Index provides this one, so it can't be removed.")
         registry.delete_key(pid)
         run("DELETE FROM providers WHERE id = ?", pid)
 
@@ -213,6 +362,8 @@ def create_app(token: str) -> FastAPI:
     # Agents
 
     def agent_out(row: dict) -> dict:
+        for name in ("apps_off", "saw_private", "saw_outside"):
+            row.pop(name)
         return {
             **row, "pinned": bool(row["pinned"]), "hidden": bool(row["hidden"]), "apps": json.loads(row["apps"]),
             **({"unread": bool(row["unread"])} if "unread" in row else {}),
@@ -234,22 +385,41 @@ def create_app(token: str) -> FastAPI:
             """
         )]
 
+    def agent_model(a: AgentIn) -> tuple[str | None, str]:
+        if not a.provider_id:
+            return None, ""
+        if not rows("SELECT id FROM providers WHERE id = ?", a.provider_id):
+            raise HTTPException(400, "That model provider no longer exists")
+        return a.provider_id, a.model
+
     @api.post("/agents")
     def add_agent(a: AgentIn) -> dict:
         aid = str(uuid4())
         run(
-            "INSERT INTO agents (id, name, instructions, head, body, hue, mood, pinned, group_name, apps) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO agents (id, name, instructions, head, body, hue, mood, pinned, group_name, apps, provider_id, model, label) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             aid, a.name, a.instructions, a.head, a.body, a.hue % 360, a.mood, a.pinned, a.group_name, json.dumps(a.apps),
+            *agent_model(a), a.label,
         )
         return agent_out(one("SELECT * FROM agents WHERE id = ?", aid))
 
     @api.put("/agents/{aid}")
     def update_agent(aid: str, a: AgentIn) -> dict:
+        others = rows(
+            "SELECT DISTINCT a.name FROM conversation_agents mine JOIN conversation_agents o USING (conversation_id) "
+            "JOIN agents a ON a.id = o.agent_id WHERE mine.agent_id = ? AND o.agent_id != ?", aid, aid,
+        )
+        if a.name.casefold() in {o["name"].casefold() for o in others}:
+            raise HTTPException(400, f"This agent is in a group with another agent called {a.name}. Choose a different name.")
+        old = one("SELECT apps, apps_off FROM agents WHERE id = ?", aid)
+        google = {r["id"]: r["url"] for r in rows("SELECT id, url FROM apps") if r["url"] in GOOGLE_SCOPES}
+        before, now = ({google[i] for i in ids if i in google} for ids in (json.loads(old["apps"]), a.apps))
+        off = sorted({*json.loads(old["apps_off"]), *before} - now)
         run(
             "UPDATE agents SET name = ?, instructions = ?, head = ?, body = ?, hue = ?, mood = ?, pinned = ?, "
-            "group_name = ?, apps = ? WHERE id = ?",
-            a.name, a.instructions, a.head, a.body, a.hue % 360, a.mood, a.pinned, a.group_name, json.dumps(a.apps), aid,
+            "group_name = ?, apps = ?, apps_off = ?, provider_id = ?, model = ?, label = ? WHERE id = ?",
+            a.name, a.instructions, a.head, a.body, a.hue % 360, a.mood, a.pinned, a.group_name, json.dumps(a.apps), json.dumps(off),
+            *agent_model(a), a.label, aid,
         )
         return agent_out(one("SELECT * FROM agents WHERE id = ?", aid))
 
@@ -263,22 +433,63 @@ def create_app(token: str) -> FastAPI:
         return agent_out(one("SELECT * FROM agents WHERE id = ?", aid))
 
     @api.delete("/agents/{aid}")
-    def delete_agent(aid: str) -> None:
+    async def delete_agent(aid: str) -> None:
+        chats = rows("SELECT id FROM conversations WHERE agent_id = ?", aid)
         run("DELETE FROM agents WHERE id = ?", aid)
+        for c in chats:
+            await runs.stop(c["id"])
 
     # Conversations
 
+    def conversation_out(row: dict) -> dict:
+        return {**row, "agent_ids": json.loads(row["agent_ids"]), "activity": runs.state(row["id"])}
+
+    def conversation(cid: str) -> dict:
+        return conversation_out(one(f"SELECT c.*, {AGENT_IDS} FROM conversations c WHERE id = ?", cid))
+
+    def set_members(db: Connection, cid: str, agent_ids: list[str]) -> None:
+        if not 2 <= len(agent_ids) <= 6 or len(set(agent_ids)) < len(agent_ids):
+            raise HTTPException(400, "Choose 2 to 6 different agents")
+        names = set()
+        for aid in agent_ids:
+            agent = db.execute("SELECT name FROM agents WHERE id = ?", (aid,)).fetchone()
+            if not agent:
+                raise HTTPException(400, "One of these agents no longer exists")
+            if agent["name"].casefold() in names:
+                raise HTTPException(400, f"Two of these agents are called {agent['name']}. Rename one first.")
+            names.add(agent["name"].casefold())
+        db.execute("DELETE FROM conversation_agents WHERE conversation_id = ?", (cid,))
+        db.executemany(
+            "INSERT INTO conversation_agents (conversation_id, agent_id, position) VALUES (?, ?, ?)",
+            [(cid, aid, i) for i, aid in enumerate(agent_ids)],
+        )
+
     @api.get("/conversations")
     def list_conversations() -> list[dict]:
-        return rows(f"SELECT c.*, {UNREAD} AS unread FROM conversations c ORDER BY pinned DESC, updated_at DESC")
+        return [conversation_out(r) for r in rows(
+            f"SELECT c.*, {UNREAD} AS unread, {AGENT_IDS} FROM conversations c ORDER BY pinned DESC, updated_at DESC"
+        )]
 
     @api.post("/conversations")
     def add_conversation(c: ConversationIn) -> dict:
+        cid = str(uuid4())
+        if c.agent_ids is not None:
+            with connect() as db:
+                db.execute("INSERT INTO conversations (id, title) VALUES (?, ?)", (cid, c.title))
+                set_members(db, cid, c.agent_ids)
+            return conversation(cid)
         if c.agent_id:
             one("SELECT id FROM agents WHERE id = ?", c.agent_id)
-        cid = str(uuid4())
         run("INSERT INTO conversations (id, agent_id) VALUES (?, ?)", cid, c.agent_id)
-        return one("SELECT * FROM conversations WHERE id = ?", cid)
+        return conversation(cid)
+
+    @api.put("/conversations/{cid}/agents")
+    def update_members(cid: str, m: MembersIn) -> dict:
+        if not conversation(cid)["agent_ids"]:
+            raise HTTPException(400, "This chat isn't a group")
+        with connect() as db:
+            set_members(db, cid, m.agent_ids)
+        return conversation(cid)
 
     @api.patch("/conversations/{cid}")
     def update_conversation(cid: str, c: ConversationPatch) -> dict:
@@ -287,28 +498,36 @@ def create_app(token: str) -> FastAPI:
             "hidden = COALESCE(?, hidden) WHERE id = ?",
             c.title, c.pinned, c.hidden, cid,
         )
-        return one("SELECT * FROM conversations WHERE id = ?", cid)
+        return conversation(cid)
 
     @api.post("/conversations/{cid}/read")
     def mark_read(cid: str) -> None:
         run(f"UPDATE conversations SET read_at = {NOW} WHERE id = ?", cid)
 
     @api.delete("/conversations/{cid}")
-    def delete_conversation(cid: str) -> None:
+    async def delete_conversation(cid: str) -> None:
         run("DELETE FROM conversations WHERE id = ?", cid)
+        await runs.stop(cid)  # after deleting, so a turn waiting for this one can't start
+        runs.failed.pop(cid, None)
 
     @api.delete("/conversations")
-    def delete_all_conversations() -> None:
+    async def delete_all_conversations() -> None:
         with connect() as db:
             db.execute("DELETE FROM conversations")
+        for cid in list(runs.live):
+            await runs.stop(cid)
+        runs.failed.clear()
 
     @api.get("/conversations/{cid}/messages")
     def list_messages(cid: str) -> list[dict]:
         one("SELECT id FROM conversations WHERE id = ?", cid)
         return [{**m, "tools": json.loads(m["tools"])} for m in rows("SELECT * FROM messages WHERE conversation_id = ? ORDER BY seq", cid)]
 
-    @api.get("/search")
-    def search(q: str) -> list[dict]:
+    @api.post("/search")  # what the user types stays out of addresses, which servers on the way may log
+    def search(s: SearchIn) -> list[dict]:
+        q = s.q
+        if "\0" in q:  # it would end the query early
+            raise HTTPException(400, "The search has a character that can't be searched for")
         terms = q.split()[:20]
         if not terms:
             return []
@@ -330,17 +549,22 @@ def create_app(token: str) -> FastAPI:
         )
 
     @api.post("/conversations/{cid}/chat")
-    def send(cid: str, body: ChatIn) -> StreamingResponse:
+    async def send(cid: str, body: ChatIn) -> StreamingResponse:
         try:
-            turn = chat.prepare(cid, body.provider_id, body.model, body.content, body.from_id)
-        except chat.TurnError as e:
+            return stream(await runs.stream(cid, body.provider_id, body.model, body.content, body.from_id, body.seen))
+        except TurnError as e:
             raise HTTPException(400, str(e)) from e
 
-        async def lines():
-            async for event in chat.run(turn, apps):
-                yield json.dumps(event) + "\n"
+    @api.get("/conversations/{cid}/watch")
+    async def watch(cid: str) -> StreamingResponse:
+        if not runs.state(cid) and cid not in runs.failed:
+            raise HTTPException(404, "This chat has no reply in progress")
+        return stream(runs.watch(cid))
 
-        return StreamingResponse(lines(), media_type="application/x-ndjson")
+    @api.post("/conversations/{cid}/stop")
+    async def stop(cid: str) -> None:
+        one("SELECT id FROM conversations WHERE id = ?", cid)
+        await runs.stop(cid)
 
     # Apps: MCP servers that agents can use
 
@@ -353,6 +577,8 @@ def create_app(token: str) -> FastAPI:
 
     @api.post("/apps")
     async def add_app(a: AppIn) -> dict:
+        if limits.current.guest:
+            raise HTTPException(400, f"Apps {limits.NOT_FOR_GUESTS}")
         url = ""
         if a.transport == "stdio" and not a.command:
             raise HTTPException(400, "Enter the command that starts the server")
@@ -361,6 +587,8 @@ def create_app(token: str) -> FastAPI:
                 url = registry.check_url(a.url)
             except ValueError as e:
                 raise HTTPException(400, str(e)) from e
+            if url in GOOGLE_SCOPES:  # they open without a sign-in, but then no tool works
+                a.auth = "oauth"
             if a.auth == "token" and not a.token:
                 raise HTTPException(400, "Enter the token")
         aid = str(uuid4())
@@ -369,45 +597,126 @@ def create_app(token: str) -> FastAPI:
             save_secret(aid, keys)
         except KeyringError as e:
             raise HTTPException(500, "Your system's credential store refused the secret, so nothing was saved") from e
-        run(
-            "INSERT INTO apps (id, name, transport, command, args, url, auth) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            aid, a.name, a.transport, a.command if a.transport == "stdio" else "", json.dumps(a.args if a.transport == "stdio" else []),
-            url, a.auth if a.transport == "http" else "none",
-        )
+        row = {
+            "id": aid, "name": a.name, "transport": a.transport, "command": a.command if a.transport == "stdio" else "",
+            "args": json.dumps(a.args if a.transport == "stdio" else []), "url": url,
+            "auth": a.auth if a.transport == "http" else "none",
+        }
         try:
-            await apps.connect(aid)
+            if sign_in := await apps.open(row, a.browser, new=True):
+                return {"sign_in": sign_in}
         except AppError as e:
-            run("DELETE FROM apps WHERE id = ?", aid)
             delete_secret(aid)
             raise HTTPException(400, str(e)) from e
         return app_out(one("SELECT * FROM apps WHERE id = ?", aid))
 
+    # Signing in to an app when hosted: the page opens the address it gets from `sign_in`, and then asks how it went
+
+    def sign_in_out(s: SignIn | None) -> dict:
+        if not s:
+            raise HTTPException(404, "The sign-in was interrupted. Try again.")
+        return {"state": s.state, "error": s.error}
+
+    @api.post("/apps/sign-in/callback")
+    async def finish_sign_in(b: SignInCallback) -> dict:
+        """From the gateway's page that the app sent the user back to."""
+        return sign_in_out(await apps.finish_sign_in(b.browser, b.path, b.query))
+
+    @api.get("/apps/sign-in/{sid}")
+    def get_sign_in(sid: str) -> dict:
+        return sign_in_out(apps.signing_in(sid))
+
+    @api.delete("/apps/sign-in/{sid}")
+    async def cancel_sign_in(sid: str) -> None:
+        if s := apps.signing_in(sid):
+            apps.cancel_sign_ins(lambda x: x is s)
+
+    # The client that the user made at Google, for Google's apps. The secret is never sent back
+
+    @api.get("/google-client")
+    async def get_google_client() -> dict:
+        names = {url: name for name, url in connect_app.APPS.items()}
+        try:
+            client = {"client_id": google_client().get("client_id", ""), "redirect_uri": apps.google_redirect_uri()}
+        except KeyringError as e:
+            raise HTTPException(500, "Your system's credential store can't be read") from e
+        if limits.current.google_client:
+            client["managed"] = True
+        if limits.current.limited:  # the ones on offer, by name
+            client["apps"] = [names.get(url, url) for url in offered_google()]
+            client["consent"] = {"version": CONSENT, "ai": included_ai(), "agreed": has_consent()}
+        if client["client_id"]:
+            google = await apps.google_status()
+            client["google"] = {**google, "missing": [names.get(url, url) for url in google["missing"]]}
+        return client
+
+    @api.post("/google-consent")
+    async def agree_to_google(c: ConsentIn) -> dict:
+        """The user agreed to the page's text about Google, in this version, with these apps and this AI."""
+        now = await get_google_client()
+        if c.version != CONSENT or c.ai != included_ai() or set(c.apps) != set(now.get("apps", [])):
+            raise HTTPException(400, "This text has changed. Reload the page and read it again.")
+        save_consent()
+        return await get_google_client()
+
+    @api.post("/google")
+    async def connect_google(b: BrowserIn) -> dict:
+        """One sign-in for all of Google's apps on offer. Hosted, the page goes on as with any app's sign-in."""
+        try:
+            sign_in = await apps.connect_google(b.browser)
+        except AppError as e:
+            raise HTTPException(400, str(e)) from e
+        except KeyringError as e:
+            raise HTTPException(500, "Your system's credential store can't be read") from e
+        return {"sign_in": sign_in} if sign_in else {}
+
+    @api.delete("/google")
+    async def disconnect_google() -> dict:
+        """Removes all of Google's apps and the sign-in."""
+        for row in rows("SELECT id, url FROM apps"):
+            if row["url"] in GOOGLE_SCOPES:
+                remove_app(row["id"])
+        try:
+            return {"access_left": await apps.disconnect_google()}
+        except Exception:  # noqa: BLE001 - as in delete_app
+            return {"access_left": True}
+
+    @api.put("/google-client")
+    async def put_google_client(c: GoogleClientIn) -> dict:
+        if limits.current.google_client:
+            raise HTTPException(400, "The owner of this Index has set up Google for you, so there is nothing to enter here.")
+        if not c.client_id or not c.client_secret:
+            raise HTTPException(400, "Enter both the client ID and the client secret.")
+        if not c.client_id.endswith(".apps.googleusercontent.com"):
+            raise HTTPException(400, "That isn't a Google client ID. It ends in .apps.googleusercontent.com.")
+        try:
+            await apps.set_google_client(c.client_id, c.client_secret)
+        except KeyringError as e:
+            raise HTTPException(500, "Your system's credential store refused the client, so it wasn't saved") from e
+        return await get_google_client()
+
     @api.post("/apps/{aid}/connect")
-    async def reconnect_app(aid: str) -> dict:
-        one("SELECT id FROM apps WHERE id = ?", aid)
+    async def reconnect_app(aid: str, b: ConnectIn | None = None) -> dict:
+        row = one("SELECT * FROM apps WHERE id = ?", aid)
         await apps.close(aid)
         try:
-            await apps.connect(aid)
+            if sign_in := await apps.open(row, b.browser if b else ""):
+                return {"sign_in": sign_in}
         except AppError as e:
             raise HTTPException(400, str(e)) from e
         return app_out(one("SELECT * FROM apps WHERE id = ?", aid))
 
     @api.patch("/apps/{aid}")
     def patch_app(aid: str, p: AppPatch) -> dict:
-        run("UPDATE apps SET always_allow = ? WHERE id = ?", json.dumps(sorted(set(p.always_allow))), aid)
+        saved = json.loads(one("SELECT always_allow FROM apps WHERE id = ?", aid)["always_allow"])
+        opened = apps.status(aid)["state"] == "connected"  # if not, nothing is known about its tools, so none are added
+        names = json.dumps(sorted({n for n in p.always_allow if apps.can_always_allow(aid, n) or (n in saved and not opened)}))
+        run("UPDATE apps SET always_allow = ? WHERE id = ?", names, aid)
         if c := apps.live.get(aid):
-            c.row["always_allow"] = json.dumps(sorted(set(p.always_allow)))
+            c.row["always_allow"] = names
         return app_out(one("SELECT * FROM apps WHERE id = ?", aid))
 
-    @api.delete("/apps/{aid}")
-    async def delete_app(aid: str) -> None:
-        row = one("SELECT * FROM apps WHERE id = ?", aid)
-        await apps.close(aid)
-        if row["auth"] == "oauth":
-            try:
-                await apps.sign_out(row["url"])
-            except Exception:  # noqa: BLE001 - the server may be unreachable; the local tokens are still removed
-                pass
+    def remove_app(aid: str) -> None:
         delete_secret(aid)
         with connect() as db:
             for agent in db.execute("SELECT id, apps FROM agents WHERE apps LIKE ?", (f'%"{aid}"%',)).fetchall():
@@ -415,9 +724,25 @@ def create_app(token: str) -> FastAPI:
                 db.execute("UPDATE agents SET apps = ? WHERE id = ?", (json.dumps(kept), agent["id"]))
             db.execute("DELETE FROM apps WHERE id = ?", (aid,))
 
+    @api.delete("/apps/{aid}")
+    async def delete_app(aid: str) -> dict:
+        """`access_left` says that the sign-in is gone here, but the app's side may still have it."""
+        row = one("SELECT * FROM apps WHERE id = ?", aid)
+        apps.cancel_sign_ins(lambda s: s.row["id"] == aid)
+        apps.challenges.pop(aid, None)
+        await apps.close(aid)
+        remove_app(aid)  # before the sign-in: of two apps that are removed at once, the second one ends it
+        left = False
+        if row["auth"] == "oauth":
+            try:
+                left = await apps.sign_out(row)
+            except Exception:  # noqa: BLE001 - the server may be unreachable; the local tokens are still removed
+                left = True
+        return {"access_left": left}
+
     @api.post("/approvals/{call_id}")
     def approve(call_id: str, d: Decision) -> None:
-        if not apps.answer(call_id, d.decision):
+        if not apps.answer(call_id, d.decision, d.browser):
             raise HTTPException(404, "This request is no longer waiting")
 
     # Settings
@@ -425,14 +750,31 @@ def create_app(token: str) -> FastAPI:
     @api.get("/settings")
     def get_settings() -> dict:
         saved = {r["key"]: json.loads(r["value"]) for r in rows("SELECT key, value FROM settings")}
-        return {"name": getpass.getuser(), **saved}
+        locked = {"execution": "never", "execution_locked": True} if limits.current.limited else {}
+        if shared.only_shared():
+            locked["providers_locked"] = True
+        if limits.current.limited:
+            locked["act_alone_locked"] = True
+        if limits.current.guest:
+            locked["guest"] = True
+        return {"name": limits.current.user_name or ("Guest" if limits.current.guest else getpass.getuser()), **saved, "act_alone": alone.on(), **locked}
 
     @api.patch("/settings")
     def set_settings(s: Settings) -> None:
+        if limits.current.limited and s.execution in ("ask", "always"):
+            raise HTTPException(400, computer.LOCKED)
+        if limits.current.limited and s.act_alone:
+            raise HTTPException(400, f"Letting agents work on their own {limits.NOT_HERE}")
+        if hosted and s.execution == "always":
+            raise HTTPException(400, "A hosted Index always asks before it runs a command")
         with connect() as db:
-            for key, value in s.model_dump(exclude_none=True).items():
+            for key, value in s.model_dump(exclude_unset=True).items():
+                if value is None and key != "primary_agent_id":  # the only setting that can be cleared
+                    continue
                 db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, json.dumps(value)))
 
+    for module in (hosting, memory, review, routines, skills):
+        api.include_router(module.router)
     app.include_router(api)
 
     if DIST.exists():
@@ -441,7 +783,7 @@ def create_app(token: str) -> FastAPI:
         @app.get("/")
         def index() -> FileResponse:
             return FileResponse(
-                DIST / "index.html", headers={"Content-Security-Policy": CSP, "Cache-Control": "no-store"}
+                DIST / "index.html", headers={"Content-Security-Policy": CSP, **NO_STORE}
             )
 
     return app

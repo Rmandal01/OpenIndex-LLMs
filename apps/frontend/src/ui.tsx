@@ -22,6 +22,16 @@ export function ConfirmButton({ label, confirm, className, children, onConfirm }
   )
 }
 
+export function Switch({ on, label, onClick }: { on: boolean; label: string; onClick: () => void }) {
+  return (
+    <button type="button" role="switch" aria-checked={on} aria-label={label} onClick={onClick} className="flex flex-none items-center rounded-full pointer-coarse:px-0.5">
+      <span className={`flex h-6 w-10 items-center rounded-full border border-muted px-1 ${on ? 'justify-end bg-fg' : ''}`}>
+        <span className={`size-4 rounded-full ${on ? 'bg-bg' : 'bg-muted'}`} />
+      </span>
+    </button>
+  )
+}
+
 export function CopyButton({ text, label = 'Copy' }: { text: string | (() => string); label?: string }) {
   const [copied, setCopied] = useState(false)
   useEffect(() => {

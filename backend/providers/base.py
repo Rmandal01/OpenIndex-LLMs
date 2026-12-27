@@ -1,7 +1,7 @@
 """The contract every model provider implements."""
 
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 
@@ -10,6 +10,7 @@ class ToolCall:
     id: str
     name: str
     args: dict[str, Any]
+    extra: dict[str, Any] | None = None  # the provider's own data, sent back unchanged with the call (Gemini's signature)
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,7 @@ class Model:
 class Usage:
     input_tokens: int
     output_tokens: int
+    total: int = field(default=0, compare=False)  # as the provider says; it may count more, such as thinking
 
 
 class ProviderError(Exception):
@@ -45,6 +47,10 @@ class ProviderError(Exception):
     def __init__(self, message: str, status: int | None = None):
         super().__init__(message)
         self.status = status
+
+
+def too_often(name: str) -> ProviderError:
+    return ProviderError(f"{name} is limiting how often you can ask. Wait a minute and try again.", 429)
 
 
 class Provider(Protocol):

@@ -60,7 +60,7 @@ export function Menu({ at, onClose, onDone = onClose, label = 'Options', sub = f
   const openSub = (index: number, button: HTMLElement, items: MenuItem[], focus = false) => {
     const r = button.getBoundingClientRect()
     setOpen({ index, at: { x: r.right + 4, y: r.top - 4, items } })
-    if (focus) requestAnimationFrame(() => box.current?.parentElement?.querySelector<HTMLElement>(`[data-sub="${index}"] [role=menuitem]`)?.focus())
+    if (focus) requestAnimationFrame(() => box.current?.parentElement?.querySelector<HTMLElement>(`[data-sub="${index}"] [role=menuitem]:not(:disabled)`)?.focus())
   }
 
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -96,7 +96,7 @@ export function Menu({ at, onClose, onDone = onClose, label = 'Options', sub = f
               onDone()
               item.onSelect?.()
             }}
-            className={`flex h-9 w-full items-center gap-3 rounded-lg px-3 text-left outline-none hover:bg-line focus-visible:bg-line disabled:opacity-40 disabled:hover:bg-transparent ${item.danger ? 'text-red-400' : ''}`}
+            className={`flex h-9 w-full items-center gap-3 rounded-lg px-3 text-left -outline-offset-2 hover:bg-line focus-visible:bg-line disabled:opacity-40 disabled:hover:bg-transparent ${item.danger ? 'text-red-400 [[data-theme=light]_&]:text-red-700' : ''}`}
           >
             <span className="flex size-4 flex-none items-center justify-center">{item.icon}</span>
             <span className="flex-1 truncate">{confirming === i ? item.confirm : item.label}</span>

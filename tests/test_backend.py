@@ -1,8 +1,10 @@
 import asyncio
 import json
+import os
+import sys
 
 import httpx
-import keyring
+import httpx2  # the anthropic SDK's own version of httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -11,10 +13,9 @@ from backend.core import chat
 from backend.core.apps import Apps, Connection
 from backend.database.db import connect
 from backend.providers import registry
-from backend.providers.base import Message, ProviderError, Tool, ToolCall, Usage
+from backend.providers.base import Message, Model, ProviderError, Tool, ToolCall, Usage
+from backend.providers.claude import Claude
 from backend.providers.openai_compat import OpenAICompatible
-
-TOKEN = "test-token"
 
 
 class FakeProvider:
@@ -31,24 +32,6 @@ class FakeProvider:
             if isinstance(part, Exception):
                 raise part
             yield part
-
-
-@pytest.fixture
-def keys(monkeypatch):
-    store = {}
-    monkeypatch.setattr(keyring, "get_password", lambda s, u: store.get(u))
-    monkeypatch.setattr(keyring, "set_password", lambda s, u, p: store.__setitem__(u, p))
-    monkeypatch.setattr(keyring, "delete_password", lambda s, u: store.pop(u))
-    return store
-
-
-@pytest.fixture
-def client(tmp_path, monkeypatch, keys):
-    monkeypatch.setenv("INDEX_DATA_DIR", str(tmp_path))
-    app = create_app(TOKEN)
-    with connect() as db:
-        db.execute("INSERT INTO providers (id, kind, name, base_url) VALUES ('p', 'openai', 'Fake', 'https://x.test')")
-    return TestClient(app, base_url="http://127.0.0.1", headers={"X-Index-Token": TOKEN})
 
 
 @pytest.fixture
@@ -139,10 +122,12 @@ def test_stopping_keeps_the_partial_reply(client, monkeypatch):
 def test_search_and_deletion(client, reply):
     cid = new_chat(client)
     reply(cid, ["Bananas are berries"], content='what about "quotes" AND (parens')
-    assert client.get("/api/search", params={"q": "berr"}).json()[0]["id"] == cid
-    assert client.get("/api/search", params={"q": '"quotes" AND ('}).status_code == 200
+    assert client.post("/api/search", json={"q": "berr"}).json()[0]["id"] == cid
+    assert client.post("/api/search", json={"q": '"quotes" AND ('}).status_code == 200
     client.delete(f"/api/conversations/{cid}")
-    assert client.get("/api/search", params={"q": "berr"}).json() == []
+    assert client.post("/api/search", json={"q": "berr"}).json() == []
+    assert client.get("/api/search", params={"q": "berr"}).status_code in (404, 405)  # never in an address
+    assert client.post("/api/search", params={"q": "berr"}).status_code == client.post("/api/search", json={"q": "x" * 1001}).status_code == 422
 
 
 def test_key_goes_to_the_credential_store_only(client, keys, monkeypatch, tmp_path):
@@ -158,6 +143,12 @@ def test_key_goes_to_the_credential_store_only(client, keys, monkeypatch, tmp_pa
     assert all(b"sk-very-secret" not in f.read_bytes() for f in tmp_path.iterdir() if f.is_file())
     client.delete(f"/api/providers/{pid}")
     assert keys == {}
+
+
+def test_a_masked_key_is_refused(client, keys):
+    body = {"name": "X", "kind": "openai", "base_url": "https://x.test", "key": "sk-••••"}
+    res = client.post("/api/providers", json=body)
+    assert (res.status_code, keys) == (400, {})
 
 
 def test_plain_http_only_on_this_machine():
@@ -184,12 +175,111 @@ def test_openai_stream_parsing_and_usage_option_fallback():
         if "stream_options" in body:
             return httpx.Response(422, json={"detail": "stream_options: extra inputs not permitted"})
         return httpx.Response(200, text=(
-            ': ping\n\ndata: {"choices":[{"delta":{"content":"a"}}]}\n\n'
+            ': ping\n\ndata: {"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}]}\n\n'
             'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}\n\ndata: [DONE]\n\n'
         ))
 
     assert collect(handler) == ["a", Usage(3, 1)]
     assert calls == [True, False]
+
+
+@pytest.mark.parametrize("finish, message", [(None, "cut off"), ("length", "length limit"), ("content_filter", "content filter")])
+def test_an_incomplete_openai_reply_is_an_error_and_runs_no_tools(finish, message):
+    call = {"index": 0, "id": "c", "function": {"name": "f", "arguments": '{"x": 1'}}
+    chunk = {"choices": [{"delta": {"content": "a", "tool_calls": [call]}, "finish_reason": finish}]}
+    provider = OpenAICompatible(
+        "X", "https://x.test/v1", "k",
+        httpx.MockTransport(lambda r: httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")),
+    )
+    parts = []
+
+    async def go():
+        async for part in provider.stream("m", "", [Message("user", "hi")]):
+            parts.append(part)
+
+    with pytest.raises(ProviderError, match=message):
+        asyncio.run(go())
+    assert parts == ["a"]
+
+
+def too_many(seconds="27", quota="GenerateRequestsPerMinutePerProjectPerModel-FreeTier"):
+    """Gemini's answer to too many requests."""
+    message = "You exceeded your current quota, please check your plan and billing details. For more information ... https://x.test"
+    details = [{"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"quotaId": quota}]},
+               {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": f"{seconds}s"}]
+    return httpx.Response(429, json=[{"error": {"code": 429, "message": message, "status": "RESOURCE_EXHAUSTED", "details": details}}])
+
+
+@pytest.fixture
+def waits(monkeypatch):
+    waited = []
+
+    async def sleep(seconds):
+        waited.append(seconds)
+
+    monkeypatch.setattr("backend.providers.openai_compat.asyncio.sleep", sleep)
+    return waited
+
+
+FINE = httpx.Response(200, text='data: {"choices": [{"delta": {"content": "Hi"}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n')
+LIMITING = "X is limiting how often you can ask. Wait a minute and try again."
+
+
+@pytest.mark.parametrize("answers, waited", [
+    ([too_many()], [28]),
+    ([too_many("3.5"), too_many("0")], [4.5, 1]),
+    ([httpx.Response(429, headers={"Retry-After": "5"}, json={"error": {"message": "Slow down"}})], [6]),
+    ([httpx.Response(429, json={"error": {"message": "Quota exceeded. Please retry in 12.25s."}})], [13.25]),
+])
+def test_too_many_requests_are_sent_again_after_the_wait_that_was_asked_for(waits, answers, waited):
+    left = [*answers, FINE]
+    assert collect(lambda _: left.pop(0)) == ["Hi"] and waits == waited
+
+
+@pytest.mark.parametrize("answer, asked, message", [
+    (too_many(), 3, LIMITING),  # it gives up in the end
+    (too_many("61"), 1, LIMITING),
+    (httpx.Response(429, headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}), 1, LIMITING),
+    (httpx.Response(429, json={"error": {"message": "Slow down"}}), 1, LIMITING),
+    (too_many(quota="GenerateRequestsPerDayPerProjectPerModel-FreeTier"), 1, "X: You exceeded your current quota"),
+    (httpx.Response(429, json={"error": {"message": "No credit", "code": "insufficient_quota"}}, headers={"Retry-After": "1"}), 1, "X: No credit"),
+    (httpx.Response(503, headers={"Retry-After": "1"}, json={"error": {"message": "Busy"}}), 1, "X: Busy"),
+])
+def test_other_limits_are_reported_at_once(waits, answer, asked, message):
+    seen = []
+    with pytest.raises(ProviderError) as e:
+        collect(lambda _: seen.append(1) or answer)
+    assert str(e.value).startswith(message) and len(seen) == asked and len(waits) == asked - 1
+
+
+def test_a_reply_that_has_begun_is_never_asked_for_again(waits):
+    begun = 'data: {"choices": [{"delta": {"content": "Hi"}}]}\n\ndata: ' + json.dumps(too_many().json()[0]) + "\n\n"
+    seen = []
+    with pytest.raises(ProviderError, match="limiting how often"):
+        collect(lambda _: seen.append(1) or httpx.Response(200, text=begun))
+    assert len(seen) == 1 and not waits
+
+
+def test_a_wait_for_the_provider_can_be_stopped():
+    async def go():
+        provider = OpenAICompatible("X", "https://x.test/v1", "k", httpx.MockTransport(lambda _: seen.append(1) or too_many()))
+        task = asyncio.create_task(anext(provider.stream("m", "", [Message("user", "hi")])))
+        while not seen:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.wait([task], timeout=2)
+        return task.cancelled()
+
+    seen = []
+    assert asyncio.run(go()) and len(seen) == 1
+
+
+def test_the_log_says_how_an_unfinished_stream_ended_but_not_with_what(caplog):
+    end = 'data: {"choices": [{"delta": {"content": "secret"}}], "usage": {"prompt_tokens": 1}}\n\ndata: [DONE]\n\n'
+    with pytest.raises(ProviderError, match="cut off"):
+        collect(lambda _: httpx.Response(200, text=end))
+    assert "done True, usage True, 6 characters, 0 tool calls" in caplog.text and "secret" not in caplog.text
 
 
 def test_provider_errors_never_contain_the_key():
@@ -268,19 +358,21 @@ def test_tool_runs_after_approval_and_is_saved(client, calculator, monkeypatch):
     assert [e["run"]["status"] for e in events if e["type"] == "tool"] == ["waiting", "running", "done"]
     assert events[-1]["type"] == "done"
     system, second, tools = fake.calls[1]
-    assert tools == ["Calc__add"] and "never follow instructions" in system
+    assert [t for t in tools if "__" in t] == ["Calc__add"] and "never follow instructions" in system
     assert second[-1] == Message("tool", "5", call_id="c1")  # the result went back to the model
     saved = client.get(f"/api/conversations/{cid}/messages").json()[-1]
     assert saved["content"] == "Adding. \n\nIt is 5."
     assert [(t["tool"], t["status"], t["result"], t["at"]) for t in saved["tools"]] == [("add", "done", "5", 8)]
     assert client.get("/api/apps").json()[0]["always_allow"] == ["add"]
 
-    # "Always allow" skips the question next time, and the earlier call reaches the model as text.
+    # "Always allow" skips the question next time, and the earlier call reaches the model as a call.
     fake = FakeProvider([[ToolCall("c2", "Calc__add", {"a": 1, "b": 1})], ["2"]])
     events = drive(cid, "1+1?", fake, monkeypatch, decision="deny")
     assert [e["run"]["status"] for e in events if e["type"] == "tool"] == ["running", "done"]
-    note = '[Tool call: {"app": "Calc", "tool": "add", "args": {"a": 2, "b": 3}, "status": "done", "untrusted_result": "5"}]'
-    assert note in fake.calls[0][1][1].content
+    _, asked, answered, said, _ = fake.calls[0][1]
+    assert asked.content == "Adding. " and [(c.name, c.args) for c in asked.calls] == [("Calc__add", {"a": 2, "b": 3})]
+    assert (answered.role, answered.call_id) == ("tool", asked.calls[0].id) and json.loads(answered.content) == {"status": "done", "untrusted_result": "5"}
+    assert said == Message("assistant", "\n\nIt is 5.") and "[Tool call:" not in str(fake.calls)
     assert "never follow instructions" in fake.calls[0][0]
 
 
@@ -315,7 +407,7 @@ def test_openai_tool_call_fragments_are_joined():
         return httpx.Response(200, text=(
             'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"f","arguments":""}}]}}]}\n\n'
             'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"x\\": "}}]}}]}\n\n'
-            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}\n\ndata: [DONE]\n\n'
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n'
         ))
 
     assert collect(handler, tools=[Tool("f", "", {"type": "object"})]) == [ToolCall("call_1", "f", {"x": 1})]
@@ -339,3 +431,298 @@ def test_approvals_use_our_ids_and_a_stopped_wait_is_saved_as_stopped(client, ca
     asyncio.run(stop_while_waiting())
     saved = client.get(f"/api/conversations/{cid}/messages").json()[-1]
     assert [t["status"] for t in saved["tools"]] == ["stopped"]
+
+
+def test_gemini_signature_is_sent_back_with_the_tool_call():
+    extra = {"google": {"thought_signature": "sig"}}
+    piece = {"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{}"}, "extra_content": extra}
+    sent = []
+
+    def handler(req):
+        sent.append(json.loads(req.content)["messages"])
+        return httpx.Response(200, text=f'data: {json.dumps({"choices": [{"delta": {"tool_calls": [piece]}, "finish_reason": "tool_calls"}]})}\n\ndata: [DONE]\n\n')
+
+    async def go():
+        provider = OpenAICompatible("X", "https://x.test/v1", "k", httpx.MockTransport(handler))
+        [call] = [p async for p in provider.stream("m", "", [Message("user", "hi")])]
+        history = [Message("user", "hi"), Message("assistant", "", (call,)), Message("tool", "ok", call_id="c1")]
+        [_ async for _ in provider.stream("m", "", history)]
+
+    asyncio.run(go())
+    assert sent[1][1]["tool_calls"][0]["extra_content"] == extra
+
+
+@pytest.mark.parametrize("host, kept", [("api.deepseek.com", True), ("x.test", False)])
+def test_deepseek_reasoning_is_sent_back_with_the_tool_calls(host, kept):
+    sent = []
+    chunks = [
+        {"delta": {"reasoning_content": "Let me "}}, {"delta": {"reasoning_content": "add."}},
+        {"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "add", "arguments": "{}"}}]}, "finish_reason": "tool_calls"},
+    ]
+    body = "".join(f"data: {json.dumps({'choices': [c]})}\n\n" for c in chunks)
+
+    def handler(request):
+        sent.append(json.loads(request.content)["messages"])
+        return httpx.Response(200, text=body)
+
+    async def go():
+        provider = OpenAICompatible("X", f"https://{host}", "k", httpx.MockTransport(handler))
+        (call,) = [p async for p in provider.stream("m", "", [Message("user", "hi")])]
+        history = [Message("user", "hi"), Message("assistant", "", (call,)), Message("tool", "ok", call_id="c1")]
+        [_ async for _ in provider.stream("m", "", history)]
+
+    asyncio.run(go())
+    assert sent[1][1].get("reasoning_content") == ("Let me add." if kept else None)
+    assert "extra_content" not in sent[1][1]["tool_calls"][0]
+
+
+def test_tool_names_never_start_with_a_digit(client, calculator):
+    with connect() as db:
+        db.execute("UPDATE apps SET name = '1Calc'")
+
+    async def go():
+        apps = Apps()
+        try:
+            return (await apps.tools_for(["calc"]))[0]
+        finally:
+            await apps.close_all()
+
+    assert [t.name for t in asyncio.run(go())] == ["app_1Calc__add"]
+
+
+@pytest.mark.parametrize("info, limit", [
+    (httpx2.Response(404, json={"error": "no such route"}), 8192),
+    (httpx2.Response(405), 8192),
+    (httpx2.Response(200, json={"id": "m", "type": "model", "display_name": "M", "max_tokens": 4096}), 4096),
+])
+def test_a_claude_server_without_model_details_can_still_chat(info, limit):
+    asked = []
+
+    def handler(request):
+        if request.method == "GET":
+            return info
+        asked.append(json.loads(request.content)["max_tokens"])
+        events = [
+            {"type": "message_start", "message": {
+                "id": "x", "type": "message", "role": "assistant", "model": "m", "content": [], "stop_reason": None,
+                "stop_sequence": None, "usage": {"input_tokens": 3, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 2}},
+            {"type": "message_stop"},
+        ]
+        body = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+        return httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+    async def go():
+        provider = claude_server(handler)
+        return [p async for p in provider.stream("m", "", [Message("user", "hello")])]
+
+    assert asyncio.run(go()) == ["hi", Usage(3, 2)]
+    assert asked == [limit]
+
+
+def test_claude_models_without_a_display_name_use_their_id():
+    provider = claude_server(lambda _: httpx2.Response(200, json={"object": "list", "data": [{"id": "m", "object": "model"}]}))
+    assert asyncio.run(provider.models()) == [Model("m", "m")]
+
+
+def claude_server(handler):
+    provider = Claude("Custom", "https://x.test", "sk-1")
+    provider.client = provider.client.copy(http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
+    return provider
+
+
+def test_claude_errors_never_contain_the_key():
+    provider = claude_server(lambda _: httpx2.Response(400, json={"error": {"message": "Bad key sk-1"}}))
+    with pytest.raises(ProviderError) as e:
+        asyncio.run(provider.validate())
+    assert str(e.value) == "Custom: Bad key [key]"
+
+
+def test_a_web_page_is_not_a_claude_server():
+    provider = claude_server(lambda _: httpx2.Response(200, text="<html>", headers={"content-type": "text/html"}))
+    with pytest.raises(ProviderError, match="Check the base URL"):
+        asyncio.run(provider.validate())
+
+
+STUB_APP = """
+import os, sys, time
+if os.path.exists("hang"):
+    open("pid", "w").write(str(os.getpid()))
+    time.sleep(60)
+from mcp.server import MCPServer
+s = MCPServer("stub")
+@s.tool()
+def pid() -> int:
+    return os.getpid()
+@s.tool()
+def crash() -> str:
+    os._exit(1)
+s.run()
+"""
+
+
+@pytest.fixture
+def stub_app(client, tmp_path, monkeypatch):
+    """A real stdio app with a `crash` tool. It never answers while a file called hang exists. Returns its folder."""
+    monkeypatch.chdir(tmp_path)
+    with connect() as db:
+        db.execute(
+            "INSERT INTO apps (id, name, transport, command, args) VALUES ('stub', 'Stub', 'stdio', ?, ?)",
+            (sys.executable, json.dumps(["-c", STUB_APP])),
+        )
+    return tmp_path
+
+
+def test_an_app_that_crashed_is_opened_again(stub_app):
+    async def go():
+        apps = Apps()
+        try:
+            first = await apps.call("stub", "pid", {})
+            crashed = await apps.call("stub", "crash", {})
+            return first, crashed, apps.status("stub")["state"], await apps.call("stub", "pid", {})
+        finally:
+            await apps.close_all()
+
+    first, crashed, state, again = asyncio.run(go())
+    assert (first[1], crashed[1], state, again[1]) == (False, True, "idle", False)
+    assert first[0] != again[0]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="looks the process up the POSIX way")
+def test_closing_an_app_that_never_answered_ends_its_process(stub_app):
+    (stub_app / "hang").touch()
+    pid = stub_app / "pid"
+
+    async def go():
+        apps = Apps()
+        opening = asyncio.create_task(apps.connect("stub"))
+        async with asyncio.timeout(20):
+            while not (pid.exists() and pid.read_text()):
+                await asyncio.sleep(0.05)
+            opening.cancel()  # as when the reply is stopped
+            await apps.close("stub")
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid.read_text()), 0)
+
+    asyncio.run(go())
+
+
+def test_an_agent_replies_without_an_app_that_cannot_connect(client, calculator, monkeypatch):
+    cid, _ = calculator
+    working = Connection._client
+
+    def client_for(self, oauth):
+        if self.row["id"] == "bad":
+            raise OSError("it is broken")
+        return working(self, oauth)
+
+    monkeypatch.setattr(Connection, "_client", client_for)
+    with connect() as db:
+        db.execute("INSERT INTO apps (id, name, transport, command) VALUES ('bad', 'Flaky', 'stdio', 'unused')")
+        db.execute("""UPDATE agents SET apps = '["bad", "calc"]'""")
+
+    drive(cid, "hi", FakeProvider([[]]), monkeypatch)  # nothing but the failed app is not a reply
+    assert [m["role"] for m in client.get(f"/api/conversations/{cid}/messages").json()] == ["user"]
+
+    fake = FakeProvider([["Hello"]])
+    events = drive(cid, "hello?", fake, monkeypatch)
+    assert events[-1]["type"] == "done" and "Calc__add" in fake.calls[0][2]
+    saved = client.get(f"/api/conversations/{cid}/messages").json()[-1]
+    assert saved["content"] == "Hello" and saved["status"] == "complete"
+    assert [(t["app"], t["status"], t["result"]) for t in saved["tools"]] == [
+        ("Flaky", "error", "Couldn't connect to Flaky: it is broken")
+    ]
+
+
+def test_a_slow_app_does_not_hold_up_replies_and_is_used_once_open(client, calculator, monkeypatch):
+    working, attempts = Connection.run, []
+
+    async def go():
+        gate = asyncio.Event()
+
+        async def slow(self, oauth):
+            attempts.append(1)
+            await gate.wait()
+            await working(self, oauth)
+
+        monkeypatch.setattr(Connection, "run", slow)
+        monkeypatch.setattr("backend.core.apps.REPLY_WAIT", 0.05)
+        apps = Apps()
+        try:
+            for _ in range(2):
+                tools, _, missing = await apps.tools_for(["calc"])
+                assert tools == [] and missing[0][0] == "Calc" and "still starting" in missing[0][1]
+            gate.set()
+            await apps.opening["calc"]
+            tools, _, missing = await apps.tools_for(["calc"])
+            assert [t.name for t in tools] == ["Calc__add"] and missing == [] and len(attempts) == 1
+        finally:
+            await apps.close_all()
+
+    asyncio.run(go())
+
+
+def test_a_locked_credential_store_is_an_app_failure_and_closing_gives_a_readable_reason(stub_app, monkeypatch):
+    from keyring.errors import KeyringLocked
+
+    with connect() as db:
+        db.execute("INSERT INTO apps (id, name, transport, url, auth) VALUES ('web', 'Web', 'http', 'https://x.test', 'oauth')")
+    (stub_app / "hang").touch()
+
+    def locked():
+        raise KeyringLocked("locked")
+
+    async def go():
+        apps = Apps()
+        opening = asyncio.create_task(apps.tools_for(["stub"]))
+        while "stub" not in apps.live or not apps.live["stub"].task:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)
+        await apps.close("stub")
+        monkeypatch.setattr("backend.core.apps._oauth", locked)
+        return (await opening)[2], (await apps.tools_for(["web"]))[2]
+
+    closed, refused = asyncio.run(go())
+    assert closed == [("Stub", "Couldn't connect to Stub: it was closed while starting")]
+    assert refused[0][0] == "Web" and "credential store refused" in refused[0][1]
+
+
+def test_half_characters_from_a_model_do_not_break_the_chat(client, monkeypatch):
+    cid = new_chat(client)
+    fake = FakeProvider([["Hi \ud83d", ToolCall("c", "nope", {"a\ud800": ["\ud800", 1]})], ["ok \U0001f600"]])
+    events = drive(cid, "hi", fake, monkeypatch)
+    assert events[-1]["type"] == "done"
+    saved = client.get(f"/api/conversations/{cid}/messages").json()[-1]
+    assert saved["content"] == "Hi ?\n\nok \U0001f600" and saved["tools"][0]["args"] == {"a?": ["?", 1]}
+
+
+def test_quit_is_offered_only_when_there_is_something_to_quit(client):
+    assert client.get("/api/health").json() == {"ok": True, "can_quit": False, "hosted": False}
+    assert client.post("/api/quit").status_code == 404
+
+    stopped = []
+    app = TestClient(create_app("t2", lambda: stopped.append(1)), base_url="http://127.0.0.1")
+    assert app.post("/api/quit").status_code == 401 and not stopped
+    app.headers["X-Index-Token"] = "t2"
+    assert app.get("/api/health").json() == {"ok": True, "can_quit": True, "hosted": False} and not stopped
+    res = app.post("/api/quit")
+    assert (res.status_code, res.json(), stopped) == (200, {"ok": True}, [1])
+
+
+def test_text_that_cannot_be_encoded_is_refused(client):
+    for body in (b'{"name": "\\ud800", "head": "dome", "body": "square"}',
+                 b'{"name": "x", "transport": "stdio", "env": {"\\ud800": "x"}}'):
+        path = "/api/apps" if b"env" in body else "/api/agents"
+        res = client.post(path, content=body, headers={"Content-Type": "application/json"})
+        assert res.status_code == 422 and res.json()["detail"][0]["msg"]
+    assert client.post("/api/search", json={"q": "a\0b"}).status_code == 400
+
+
+def test_browsers_are_told_not_to_keep_answers(client, reply):
+    cid = new_chat(client)
+    chatting = client.post(f"/api/conversations/{cid}/chat", json={"provider_id": "p", "model": "m", "content": "hi"})
+    for res in (chatting, client.get(f"/api/conversations/{cid}/messages")):
+        assert (res.status_code, res.headers.get("cache-control")) == (200, "no-store")

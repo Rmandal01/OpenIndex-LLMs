@@ -1,4 +1,4 @@
-import type { Conversation, Message } from './api'
+import type { Conversation, Message, Schedule } from './api'
 
 /** Groups recent-first conversations under the headings shown in the sidebar. */
 export function groupByDate(conversations: Conversation[], now = new Date()): [string, Conversation[]][] {
@@ -31,7 +31,24 @@ export function normalizeMath(text: string): string {
 }
 
 export function toMarkdown(title: string, messages: Message[], agentName?: string): string {
-  return [`# ${title}`, ...messages.map((m) => `**${m.role === 'user' ? 'You' : (agentName ?? m.model ?? 'Assistant')}**\n\n${m.content}`)].join('\n\n') + '\n'
+  return [`# ${title}`, ...messages.map((m) => `**${m.role === 'user' ? (m.source_name ?? 'You') : (m.agent_name ?? agentName ?? m.model ?? 'Assistant')}**\n\n${m.content}`)].join('\n\n') + '\n'
+}
+
+const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+
+/** A routine's schedule in plain words: "Every 30 minutes", "Weekdays at 08:00". */
+export function scheduleText(schedule: Schedule): string {
+  if ('every_minutes' in schedule) {
+    const m = schedule.every_minutes
+    return m === 60 ? 'Every hour' : m % 60 ? `Every ${m} minutes` : `Every ${m / 60} hours`
+  }
+  const days = [...schedule.days].sort()
+  const names = days.map((d) => DAYS[d])
+  const when = days.length === 7 ? 'Every day'
+    : days.join() === '0,1,2,3,4' ? 'Weekdays'
+    : days.join() === '5,6' ? 'Weekends'
+    : names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0]
+  return `${when} at ${schedule.time}`
 }
 
 export function download(filename: string, text: string) {
@@ -41,3 +58,7 @@ export function download(filename: string, text: string) {
   a.click()
   URL.revokeObjectURL(a.href)
 }
+
+/** Shows characters that are invisible or reorder text, so what the user approves can't look like something else. */
+export const reveal = (text: string) =>
+  text.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\u115f\u1160\u3164\uffa0]/gu, (c) => (c === '\n' || c === '\t' ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`))

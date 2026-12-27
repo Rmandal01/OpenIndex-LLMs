@@ -2,28 +2,37 @@
 
 Your intelligence, indexed.
 
-Index is a private desktop workspace for AI models. Bring your own API key for any provider, chat with any of its models, switch models mid-conversation, and give agents a face. Everything you write stays in a database on your computer; messages go only to the provider you pick.
+Index is a private desktop workspace for AI models. Bring your own API key for any provider, chat with any of its models, switch models mid-conversation, and give agents a face. Everything you write stays in a database on your computer; messages go only to the model providers and apps you connect. Index runs in its own window or in a tab of your browser. You can also [host a private copy](#host-your-own) and reach it from any device.
 
 ## What works today
 
 - **Any provider.** OpenAI, Anthropic, xAI, Google Gemini, DeepSeek, Mistral and OpenRouter are one click away. Any other OpenAI- or Anthropic-compatible server works through **Custom**, including servers running on your own computer (Ollama, LM Studio, llama.cpp).
-- **Models are discovered, not hardcoded.** The picker lists what each provider offers. You can also type any model ID.
+- **Models are discovered, not hardcoded.** The picker lists the chat models each provider offers. You can also type any model ID.
 - **Switch models mid-conversation.** The whole conversation goes to whichever model you pick next.
 - **Streaming replies**, with stop (Esc), regenerate, edit-and-resend, copy, and Markdown export.
 - **Markdown, code and math.** Code blocks get syntax highlighting and copy buttons, and math is rendered with KaTeX.
 - **Agents.** Each agent has a name, instructions and a [visi](https://github.com/joshkim456/visi) figure. The figure listens while you type, thinks while waiting, and moves while it replies.
-- **A sidebar like a messaging app.** Pinned agents as faces, agents in groups, latest message previews and unread dots. Right-click any agent or chat to pin, move, mark as read, open in a new window, copy its ID, hide or delete it.
-- **Apps (MCP).** Connect MCP servers: Notion, Linear, Atlassian, Sentry, Vercel, GitHub, Stripe, a folder on this computer, web pages, or any server by command or URL. Choose which apps each agent can use. Agents ask before every tool call (or not, for tools you always allow), and each call shows in the chat with its input and result.
+- **Group chats.** Put 2–6 agents in one chat. Type @ to choose who answers; otherwise the group's lead does. Agents answer one at a time and can hand work to each other, up to 8 replies per message. Each can use its own model and its own apps. Tools you always allow also run without asking when an agent is working on a task another agent handed it.
+- **Memory.** Agents save lasting preferences, rules and facts, for themselves or for all agents, and use them in later chats. Click an agent's name in a chat to see its memories and delete any of them.
+- **Skills.** Reusable instructions that all agents share. Write them on the Skills page or approve one an agent wants to save, and type @ in a message to point an agent to one.
+- **Routines.** Agents do work on a schedule, at a time of day or every few minutes, and post the result in their chat. The Routines page has the run history, with the reason for each failure. **Routines only run while Index is running.** If Index was closed at the time, a missed routine runs once when you open it again.
+- **Agents that message each other.** An agent can write to another agent, which works on it in its own chat and can write back.
+- **Commands on this computer.** Agents can run commands, and read and write files in a workspace folder. **Commands run on your own computer with your access, not in a sandbox:** they start in the workspace folder but can read, change or delete anything you can. You approve each command and file change unless you choose otherwise in Settings, where you can also turn all of this off.
+- **Auto review.** Off by default. When it's on, the agent's own model checks actions that would need your approval against what you asked for and your rules, and asks you only when it isn't sure. It can make mistakes. It never approves commands or file changes. See [Privacy](#privacy) for what it sends.
+- **A sidebar like a messaging app.** A primary agent at the top, and which agents are working or need your approval. Pinned agents as faces, agents in groups, latest message previews and unread dots. Right-click any agent or chat to pin it, mark it as read, open it in a new window, copy its conversation ID, hide it or delete it. Agents can also be edited and moved between groups, and chats renamed.
+- **Apps (MCP).** Connect MCP servers: Notion, Linear, Atlassian, Sentry, Vercel, GitHub, Stripe, Google's apps ([set up once](#connect-google-apps)), a folder on this computer, web pages, or any server by command or URL. Choose which apps each agent can use. Agents ask before every tool call (or not, for tools you always allow, that Auto review lets through, or that ["Let agents work on their own"](#connect-google-apps) covers), and each call shows in the chat with its input and result.
 - **Windows installer.** `packaging\build.ps1` builds `Index-Setup.exe` (see below).
 - **Search** across every conversation (Ctrl+K), along with commands and agents.
 - **Local and cloud are labelled.** A monitor icon means the model runs on this computer; a cloud icon means messages leave it.
+- **Desktop notifications** when an agent finishes or needs approval while you're in another window. Turn them on in Settings.
+- **Keyboard shortcuts.** Ctrl+/ lists them.
 - **Dark and light themes.**
 
-Planned, and not built yet: file attachments, a knowledge base, memory, side-by-side model comparison, backup/restore, code signing, and macOS and Linux packages. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#roadmap).
+Planned, and not built yet: file attachments, a knowledge base, side-by-side model comparison, backup/restore, code signing, and macOS and Linux packages. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#roadmap).
 
 ## Run it
 
-You need Python 3.12+ with [uv](https://docs.astral.sh/uv/), Node.js 20+, and Microsoft Edge or Google Chrome.
+You need Python 3.12+ with [uv](https://docs.astral.sh/uv/), Node.js 20.19+ or 22.12+, and Microsoft Edge or Google Chrome (or Chromium on macOS and Linux). Without one of those browsers, Index opens in your default browser instead of its own window.
 
 ```sh
 cd apps/frontend
@@ -35,6 +44,41 @@ uv run python -m backend
 
 Index opens in its own window. Click your name at the bottom left, choose **Connect models**, add a provider, pick a model, and start a chat.
 
+### Use it in your browser
+
+```sh
+uv run python -m backend --browser
+```
+
+This opens Index in a tab of your default browser, with the same data and features. If Index is already running, it only opens another tab.
+
+- **Closing the tab doesn't quit.** Index keeps running, and so do its routines. To quit, click your name at the bottom left and choose **Quit Index**, or press Ctrl+C in the terminal.
+- **Coming back.** While Index runs, you can bookmark <http://127.0.0.1:28765/> and open it in the same browser. After a restart, an old tab or bookmark says "Index was restarted" until you open Index with the command above again. If another program is using port 28765, Index picks a different port each time, and bookmarks won't work.
+- **Only on this computer.** The address answers only here, not on your network or the internet. Index can read your chats, use your API keys and run commands you allow, so other devices must not reach it. For those, [host your own](#host-your-own).
+- **Install it as an app.** Chrome and Edge can install it from the address bar. That gives it a window and an icon, but doesn't start Index: run the command first.
+- **Some shortcuts differ**, because browsers keep Ctrl+N, Ctrl+Shift+N and Ctrl+1 to 9 for themselves. On Windows and Linux, use Alt+N for a new agent, Alt+Shift+N for a new group and Alt+1 to 9 to open an agent. An installed app uses the Ctrl keys. Ctrl+/ lists the right ones.
+- **Tab titles** show the agent or page, not the names of chats and groups, because browsers keep titles in their history.
+
+### Connect Google apps
+
+Index can connect Google Calendar, Gmail, Drive, Docs, Sheets and Slides. Google doesn't let Index register itself, so you first make a client ID. You do this once, for all six.
+
+1. Click your name at the bottom left, choose **Connect apps**, and choose **Connect** next to **Google**. Index shows the steps, with a link to Google's setup page.
+2. Follow them, and make sure **Use this client for an AI-powered agent** is on at Google. Copy the client ID and secret into Index.
+3. Choose **Connect**, sign in at Google and tick every permission. One sign-in covers all six apps. An app that lacks a permission stays off.
+
+- **It works only for your own Google account.** A client made with this personal setup refuses everyone else's.
+- **Agents do some things here without asking.** "Let agents work on their own" in Settings is on by default. It covers only Google's apps. Without asking, agents can:
+  - read your mail, calendar and files
+  - create documents, sheets, presentations, text files and folders, and change them later in the same chat. In a later reply, they ask first if someone else has access by then
+  - add events without guests to your main calendar, and change them in the same chat
+  - write plain-text mail drafts without Bcc, create labels, and set or remove your own labels, stars and "important"
+  - turn on Drive, Docs, Sheets or Slides for themselves, if your Google sign-in covers it and you didn't turn it off for that agent
+- **Other changes still ask.** For any other document, agents ask once per reply before ordinary changes. They ask every time before adding images or unusual formulas, sharing, moving, copying, renaming or deleting files, inviting people, answering invitations, and archiving or trashing mail. Index currently can't send mail.
+- **To be asked before every change,** turn that setting off. You can't set changes in Google apps to "Always allow", and Auto review doesn't approve them. If Auto review is on, your "Always ask me about" rules also apply to what agents do on their own.
+- **What an agent reads goes to its model provider.** Mail and shared documents can also contain hidden instructions meant to trick an agent, so read each approval. While "Let agents work on their own" is on, a chat in which an agent has read from a Google app is more careful: tools of other apps that you set to "Always allow" then ask once per app in every reply. This also goes for the chat of an agent that gets a message from there, and for older chats that used any app.
+- **Ending access.** Choose **Disconnect Google**, or remove the last Google app. Index then deletes its sign-in and asks Google to end its access. To be sure, or if Google couldn't be reached, check [your Google account](https://myaccount.google.com/connections).
+
 ### Build the Windows installer
 
 Also needs [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`).
@@ -43,7 +87,7 @@ Also needs [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JR
 packaging\build.ps1
 ```
 
-This writes `build\installer\Index-Setup.exe`, a per-user install that needs no administrator rights. Index still needs Edge or Chrome on the computer to draw its window. Conversations live in `%LOCALAPPDATA%\Index` and keys in Windows Credential Manager. Uninstalling leaves both, so reinstalling keeps everything. If the app fails to start, `%LOCALAPPDATA%\Index\index.log` has the error.
+This writes `build\installer\Index-Setup.exe`, a per-user install that needs no administrator rights. Index still needs Edge or Chrome on the computer to have its own window. Conversations live in `%LOCALAPPDATA%\Index` and keys in Windows Credential Manager. Uninstalling leaves both, so reinstalling keeps everything. If the app fails to start, `%LOCALAPPDATA%\Index\index.log` has the error.
 
 ### Develop
 
@@ -54,16 +98,40 @@ uv run python -m backend --dev   # API on port 8765
 npm --prefix apps/frontend run dev
 ```
 
-Tests:
+Tests (the interface's need Node.js 22.12+, 24 or 26+):
 
 ```sh
 uv run pytest
 npm --prefix apps/frontend test
 ```
 
+## Host your own
+
+You can run a private Index on your own Vercel account and use it from any device. It is for one person: you sign in with one password, and there are no other accounts.
+
+**How it differs from Index on your computer**
+
+- **Its data is separate.** Chats, agents, keys and settings don't sync with the Index on your computer.
+- **Your data is on Vercel.** Chats are on a private machine in your Vercel account. API keys are kept there in an encrypted file.
+- **It sleeps.** After about 10 minutes without use it stops, unless a reply is running or a routine is due soon. Opening it takes about 5 to 7 seconds then. It wakes up by itself for routines.
+- **It costs money.** You need a Vercel Pro plan. Vercel charges for the time the machine is awake, even when it does nothing, and for storage. Frequent routines keep it awake. Your model providers charge separately.
+- **Apps connect a little differently.** For apps such as Notion and Linear, **Connect** opens the app's own sign-in page in a new tab. You have 10 minutes to sign in there. The sign-in is kept in an encrypted file on the machine. Removing the app in Index deletes it, and also asks the service to end it if the service supports that. Backups don't include sign-ins, so after restoring one on a new machine you sign in to each app again. Vercel works only in Index on your computer. Files, Web pages and other apps that run a command need commands turned on (see below).
+- **Models on your own computer** can't be reached from there.
+- **Signing out only signs out that browser.** If you think someone copied your session, change the password; that signs out every device. To do that, run `hosted/auth.py` again, replace only `INDEX_PASSWORD_HASH`, and deploy again.
+- **Erasing isn't immediate everywhere.** After you delete chats, up to 7 backups and 3 machine snapshots can still hold them.
+
+**Leave commands off.** Commands and apps that run on the machine are off by default there, and we recommend leaving them off. If you turn on commands or local apps, a harmful one can read your chats, pretend to be Index, and see what you type, including new API keys. Turning them off again may not undo that.
+
+The code is in [`hosted/`](hosted). `hosted/provision.py` creates the machine or updates the code on it; chats survive sleeping and updates. `hosted/auth.py` makes the password and the secrets, and prints them once. Keep the password in a password manager. `INDEX_SECRET_KEY` must stay the same, or the saved API keys can't be read. Vercel doesn't show it again, so if it is lost, enter your API keys again. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#hosted-version) explains the design.
+
 ## Privacy
 
-- Conversations, agents and settings live in `index.sqlite` in your local app data folder (`%LOCALAPPDATA%\Index` on Windows). Deleted conversations are overwritten, not just unlinked.
+This is about Index on your computer. [Host your own](#host-your-own) says what is different there.
+
+- Conversations, agents and settings live in `index.sqlite` in your local app data folder: `%LOCALAPPDATA%\Index` on Windows, `~/Library/Application Support/Index` on macOS, `~/.local/share/index` on Linux. Deleted conversations are overwritten, not just unlinked.
 - API keys are stored only in your system's credential store (Windows Credential Manager, macOS Keychain, or Secret Service on Linux), never in the database or in logs.
-- The local server listens on 127.0.0.1 only, and every request needs a token that is created fresh each launch.
-- Index sends no telemetry. The only network traffic is to the providers you connect.
+- Agents in a group chat can use different providers, and each agent sees the whole chat: your messages, the other agents' replies, and their tool calls with up to 2,000 characters of each result. So what one agent reads from an app such as Notion can be sent to another agent's provider.
+- An agent's memories and the names and descriptions of your skills are sent to its model provider with every message, and so are the files it reads and the output of its commands. Shared memories go to every agent's provider.
+- Auto review sends the agent's model provider one extra request for each action it checks: the app, the tool and its full input, your rules, and your latest 10 messages in that chat, up to 4,000 characters each. Your messages are left out when a routine or another agent started the work. Commands, file changes and saving a skill are never sent for review, because you always decide those yourself or in Settings.
+- The local server listens on 127.0.0.1 only, and every API request needs a token that is created fresh each launch.
+- Index sends no telemetry. It connects only to the model providers and apps you connect, including an app's sign-in page. What runs on your computer can use the network too: commands you allow, and apps started by a command. The Files and Web pages apps download their server from npm or PyPI, and Web pages opens the addresses an agent gives it.

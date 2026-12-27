@@ -6,9 +6,11 @@ from urllib.parse import urlsplit
 
 import keyring
 
+from .. import limits
 from .base import Provider
 from .claude import Claude
 from .openai_compat import OpenAICompatible
+from .shared import SHARED, NotHere, Shared, only_shared
 
 SERVICE = "Index"
 
@@ -43,6 +45,8 @@ def check_url(base_url: str) -> str:
         raise ValueError("Enter a full URL, like https://api.example.com/v1")
     if parts.scheme == "http" and not is_local(base_url):
         raise ValueError("Use https. Plain http is only allowed for servers on this computer.")
+    if reason := limits.refused(base_url):
+        raise ValueError(reason)
     return base_url.rstrip("/")
 
 
@@ -51,6 +55,10 @@ def build(kind: str, name: str, base_url: str, key: str | None) -> Provider:
 
 
 def from_row(row: Row) -> Provider:
+    if row["id"] == SHARED and limits.current.provider:
+        return Shared(limits.current.provider)
+    if only_shared():
+        return NotHere(row["name"])
     return build(row["kind"], row["name"], row["base_url"], keyring.get_password(SERVICE, row["id"]))
 
 
