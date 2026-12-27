@@ -12,7 +12,7 @@ import { useModels } from './ModelPicker'
 import { notify } from './notify'
 import { Palette } from './Palette'
 import { RoutinesPage } from './Routines'
-import { forget, leave, send, startEmpty } from './sessions'
+import { forget, giveBack, leave, send, startEmpty } from './sessions'
 import { inTab, LeaveDialog, SettingsPage, ShortcutsDialog, tabKeys } from './SettingsPage'
 import { arrange, Sidebar } from './Sidebar'
 import { SkillsPage } from './Skills'
@@ -134,14 +134,22 @@ export function App({ initial }: { initial: Initial }) {
   /** An agent opens on its latest conversation, like a messaging thread. */
   const openAgent = (agent: Agent) => setView({ page: 'chat', id: agent.conversation_id, agentId: agent.id })
 
+  const starting = useRef<Promise<string> | null>(null) // the conversation being created, which a second quick message goes to as well
+  useEffect(() => { starting.current = null }, [view])
   /** Sends to the open conversation, creating it on the first message. */
   const submit = async (turn: { content?: string; from?: string }) => {
     if (view.page !== 'chat' || !model) return false
     let id = view.id
     if (!id) {
-      id = (await api.post<Conversation>('/conversations', { agent_id: view.agentId })).id
-      startEmpty(id)
-      setView({ page: 'chat', id, agentId: view.agentId })
+      starting.current ??= api.post<Conversation>('/conversations', { agent_id: view.agentId }).then(({ id }) => {
+        startEmpty(id)
+        setView({ page: 'chat', id, agentId: view.agentId })
+        // The new chat has a message box of its own, which gets what was typed meanwhile, once `send` below has begun.
+        const typed = (document.getElementById('composer') as HTMLTextAreaElement | null)?.value
+        if (typed) setTimeout(() => giveBack(id, typed))
+        return id
+      }).catch((e) => { starting.current = null; throw e })
+      id = await starting.current
     }
     const done = send(id, model, turn)
     setTimeout(() => void refresh().catch(() => {}), 150) // the title and order are saved as the turn starts

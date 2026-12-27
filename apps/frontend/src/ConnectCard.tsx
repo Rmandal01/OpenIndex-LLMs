@@ -85,7 +85,7 @@ export function ConnectCard({ run }: { run: ToolRun }) {
     } catch (e) {
       settle()
       setError((e as Error).message)
-      setSent(false)
+      setSent((e as { status?: number }).status === 404) // it is closed already
     }
   }
   const decide = (decision: 'allow' | 'deny', agreed: GoogleClient | null = null) => {
@@ -137,7 +137,7 @@ export function ConnectCard({ run }: { run: ToolRun }) {
             : !here ? <p>Finish signing in where you chose Connect. If you can't, cancel and ask {agent} again.</p>
             : <p>If no new tab opened, use this button. Sign in there, then come back here.</p>)}
           {status === 'done' && !connected && <p>It's also turned on for {agent}.</p>}
-          {status === 'stopped' && <p>The reply was stopped.</p>}
+          {status === 'stopped' && <p>{run.skipped ? 'You wrote a message instead.' : 'The reply was stopped.'}</p>}
           {status === 'error' && <p className="text-fg">{run.detail ?? `Couldn't connect to ${name}.`}</p>}
           {(status === 'error' || status === 'stopped') && <p>To try again, ask {agent} to connect {name}.</p>}
         </div>

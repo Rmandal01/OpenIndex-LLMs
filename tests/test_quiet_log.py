@@ -30,7 +30,7 @@ async def go():
     chat.prepare = lambda *a, **k: SimpleNamespace()
     chat.run = fail
     runs = Runs(Apps("http://127.0.0.1:1"))
-    await runs._in_background("c", "MARKER", "routine", "MARKER", 0, None)
+    await runs._in_background("c", "MARKER", "routine", "MARKER", 0, chat.Chain())
 runs._model = lambda _: ("p", "m")
 asyncio.run(go())
 ''',

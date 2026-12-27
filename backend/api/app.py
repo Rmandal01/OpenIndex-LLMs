@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from sqlite3 import Connection
 from typing import Annotated, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import available_timezones
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException
@@ -155,6 +155,11 @@ class ChatIn(BaseModel):
     content: Annotated[str, StringConstraints(max_length=2_000_000, pattern=r"\S")] | None = None
     from_id: str | None = None
     seen: int = 0  # how many messages from routines and agents the window shows after from_id
+
+
+class MessageIn(BaseModel):
+    id: UUID  # made by the window, which knows its own message by it
+    content: Annotated[str, StringConstraints(max_length=2_000_000, pattern=r"\S")]
 
 
 class LastModel(BaseModel):
@@ -554,6 +559,16 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
             return stream(await runs.stream(cid, body.provider_id, body.model, body.content, body.from_id, body.seen))
         except TurnError as e:
             raise HTTPException(400, str(e)) from e
+
+    @api.post("/conversations/{cid}/messages")
+    async def add_message(cid: str, m: MessageIn) -> dict:
+        """For the turn in progress. 409 if there is none any more; then the window starts one with this message."""
+        one("SELECT id FROM conversations WHERE id = ?", cid)
+        if rows("SELECT 1 FROM messages WHERE id = ? AND conversation_id != ?", str(m.id), cid):
+            raise HTTPException(400, "This message id is already in use")
+        if not await runs.add(cid, str(m.id), m.content):
+            raise HTTPException(409, "This chat has no reply in progress")
+        return {}
 
     @api.get("/conversations/{cid}/watch")
     async def watch(cid: str) -> StreamingResponse:

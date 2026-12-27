@@ -262,8 +262,29 @@ FOREIGN = "someone-elses-file"
 ])
 def test_it_asks_every_time(google, do, call):
     runs = do(NEW, call, call, decision="deny")
-    assert asked(runs) == [False, True, True] and len(google.calls) - len(google.did("get_file_permissions")) == 1
-    assert all(not r["card"].get("for_reply") and r["card"]["can_always_allow"] is False and "alone" not in r for r in runs[1:])
+    assert asked(runs) == [False, True, False] and runs[2]["result"] == chat.ALREADY_DECLINED and len(google.calls) - len(google.did("get_file_permissions")) == 1
+    assert all(not r["card"].get("for_reply") and r["card"]["can_always_allow"] is False and "alone" not in r for r in runs[1:2]) and "alone" not in runs[2]
+
+
+def test_after_a_no_the_app_asks_nothing_more_until_the_user_writes(google, do, client):
+    """What a real model did: three tools of Drive, one after the other, for the same change."""
+    others = ("drive", "update_file", {"fileId": FOREIGN, "title": "x"}), ("drive", "create_file", {"title": "x", "pregeneratedId": "a", "base64Content": "eA=="}), \
+        ("drive", "trash_file", {"fileId": FOREIGN})
+    label = ("gmail", "trash_message", {"messageId": "m"})
+    runs = do(*others, ("drive", "read_file_content", {"fileId": FOREIGN}), NEW, label, decision="deny")
+    assert asked(runs) == [True, False, False, False, False, True]  # reading and what is free go on, and so do other apps
+    assert [r["status"] for r in runs] == ["denied"] * 3 + ["done"] * 2 + ["denied"] and runs[1]["result"] == runs[2]["result"] == chat.ALREADY_DECLINED
+    assert not google.did("update_file") and not google.did("trash_file")
+    assert asked(do(others[2], others[0])) == [True, True]  # the user wrote
+
+
+def test_a_no_in_another_app_leaves_what_only_reads(google, do, client):
+    with connect() as db:
+        db.execute("UPDATE apps SET always_allow = '[]' WHERE id = 'web'")
+    google.extra = {"web": {"search": True, "write": False}}
+    post, write, fetch, search = (("web", t, {}) for t in ("post", "write", "fetch", "search"))
+    assert asked(do(post, write, fetch, fetch, search, decision="deny")) == [True, False, True, False, True]
+    assert asked(do(fetch, write, decision="deny")) == [True, True]
 
 
 def test_a_new_tool_or_argument_asks(google, do):
@@ -278,7 +299,7 @@ def test_another_document_asks_once_per_reply(google, do):
     assert asked(runs) == [True, False, True, True] and runs[0]["card"]["for_reply"] is True
     assert runs[0]["card"]["document"] == {"title": "Budget 2027", "others": True} and "for_reply" not in runs[2]["card"]
     assert asked(do(text(FOREIGN))) == [True]  # the yes ended with the reply
-    assert asked(do(text(FOREIGN), text(FOREIGN), decision="deny")) == [True, True]
+    assert asked(do(text(FOREIGN), text(FOREIGN), decision="deny")) == [True, False]
 
 
 def test_only_index_says_what_was_created(google, do, client):

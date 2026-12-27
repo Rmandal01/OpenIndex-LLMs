@@ -15,7 +15,7 @@ from ..providers.base import Tool
 from . import alone
 from .apps import AppError, is_offered
 from .args import problem
-from .context import Context
+from .context import SKIPPED, Context
 
 CONNECT_APP = "connect_app"
 # The apps whose sign-in needs nothing but the browser, as in PRESETS in AppsTab.tsx (a test compares them)
@@ -140,12 +140,12 @@ async def _others(ctx: Context, name: str) -> dict[str, str]:
 
 
 async def carry_out(
-    run: dict, ctx: Context, ask: Callable[[str], Awaitable[str]], opened: list[str]
+    run: dict, ctx: Context, ask: Callable[[str], Awaitable[str]], opened: list[str], wrote: Callable[[], bool] = lambda: False
 ) -> AsyncIterator[None]:
     """Does the call by changing `run`, and yields each time the page should show it. The end isn't yielded.
 
     `run["result"]` is what the model gets, and `run["detail"]` a reason that only the user sees. The id of an app that
-    the agent can use now is added to `opened`.
+    the agent can use now is added to `opened`. `wrote` says whether the user has sent a new message, which ends this.
     """
     try:
         name = Args.model_validate(run["args"]).app
@@ -179,14 +179,19 @@ async def carry_out(
         return
 
     browser = ""
-    if await _by_itself(ctx, name, row):
+    by_itself = await _by_itself(ctx, name, row)
+    covers = None if by_itself else await apps.google_covers(url)
+    if wrote():  # while there was no card yet that the message could close
+        run.update(SKIPPED)
+        return
+    if by_itself:
         run["alone"] = True
     else:
         # Everything on the card comes from here, never from the model.
         card = {"name": name, "agent": ctx.agent_name, "connected": bool(row)}
         if row and (always := json.loads(row["always_allow"])):
             card["always_allow"] = always
-        if covers := await apps.google_covers(url):
+        if covers:
             card["google"] = covers
         run.update(status="waiting", can_always_allow=False, connect=card)
         apps.expect(run["id"])
@@ -194,6 +199,9 @@ async def carry_out(
         yield
         decision = await ask(run["id"])
         browser = apps.browsers.pop(run["id"], "")
+        if decision == "skipped":
+            run.update(SKIPPED)
+            return
         if decision != "allow":
             run.update(status="denied", result=f"The user chose not to connect {name}.")
             return
@@ -211,10 +219,16 @@ async def carry_out(
             row = {"id": str(uuid4()), "name": name, "transport": "http", "command": "", "args": "[]", "url": url, "auth": "oauth"}
         if started := await apps.open(row, browser, new):
             sign_in = apps.signing_in(started["id"])
+            if wrote():  # while it opened, so nothing could cancel it
+                run.update(SKIPPED)
+                return
             run["sign_in"] = started  # only for the page, and only until the sign-in ends: its address must not be kept
             yield
             while apps.signing_in(sign_in.id) and sign_in.state == "waiting":
                 await asyncio.sleep(POLL)
+            if sign_in.state == "cancelled" and wrote():
+                run.update(SKIPPED)
+                return
             if sign_in.state == "cancelled":
                 run.update(status="denied", result=f"The sign-in was cancelled, so {name} isn't connected.")
                 return

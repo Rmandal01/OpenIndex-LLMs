@@ -46,6 +46,7 @@ export interface ToolRun {
   id: string; app: string; tool: string; args: Record<string, unknown>; at: number
   name: string // what the model calls it; 'connect' when its app couldn't be reached
   status: 'waiting' | 'running' | 'done' | 'error' | 'denied' | 'stopped'; result: string
+  skipped?: boolean // stopped before it ran, as the user wrote something new
   reason?: string // why it needs approval, from Auto review
   why?: string // why it needs approval, from Index itself
   for_reply?: boolean // allowing it also covers further changes to this document until the reply ends
@@ -86,11 +87,13 @@ export interface Settings {
 }
 
 export type ChatEvent =
-  | { type: 'snapshot'; messages: Message[] } // first event of /watch: everything so far, with the reply being written last
+  | { type: 'snapshot'; messages: Message[]; pending?: Message[] } // first event of /watch: everything so far, with the reply being written last; pending: see 'queued'
   | { type: 'start'; id: string; user_id: string | null; provider_name: string; model: string; agent_id: string | null; agent_name: string | null }
   | { type: 'delta'; text: string }
   | { type: 'tool'; run: ToolRun }
   | { type: 'done'; input_tokens: number | null; output_tokens: number | null; more: boolean } // more: another agent replies next
+  | { type: 'queued'; message: Message } // written during the turn; the agent reads it after the step in progress
+  | { type: 'user'; message: Message } // and now it has
   | { type: 'error'; message: string }
 
 /** Whether this page comes from the hosted version's gateway. That signs the user in with a cookie, so there is no token here. */
@@ -179,11 +182,11 @@ async function call(
     connection.restarted()
     throw new Error(RESTARTED)
   }
-  throw new Error(
+  throw Object.assign(new Error(
     typeof detail === 'string' ? detail
     : Array.isArray(detail) ? `Check ${detail[0]?.loc?.at(-1)}: ${detail[0]?.msg}`
     : `Something went wrong (${res.status})`,
-  )
+  ), { status: res.status })
 }
 
 export const api = {

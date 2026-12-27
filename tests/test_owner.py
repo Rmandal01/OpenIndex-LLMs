@@ -11,6 +11,7 @@ import threading
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import httpx2
@@ -643,6 +644,24 @@ def test_tool_rounds_and_repeats_count_too(start, gemini):
     assert talk(client)["type"] == "done" and used()[0][0] == 2
     spend(199)
     assert "200 requests" in talk(client)["message"] and used()[0][0] == 200
+
+
+@pytest.mark.parametrize("guest, limit", [(False, 200), (True, 40)])
+def test_a_message_during_a_reply_counts_and_stops_at_the_limit(start, gemini, guest, limit):
+    client = start(limited=True, guest=guest, provider=provider(requests_per_day=limit))
+    ada, taken = make_agent(client), []
+
+    async def write_meanwhile(request):
+        r = client.app.state.scheduler.runs
+        cid, = r.live
+        taken.append(await r.add(cid, str(uuid4()), "And this"))
+        return httpx.Response(200, text=SSE)
+
+    gemini.answer = write_meanwhile
+    spend(limit - 3)
+    end = talk(client, ada)
+    assert end["type"] == "error" and f"{limit} requests" in end["message"]
+    assert len(gemini.seen) == 3 and used()[0][0] == limit and taken == [True] * 3  # each one went on, until the limit
 
 
 def test_auto_review_stops_at_the_limit(start, gemini):

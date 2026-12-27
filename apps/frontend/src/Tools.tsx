@@ -1,5 +1,5 @@
-import { Ban, Check, ChevronRight, CircleAlert, CornerDownRight, LoaderCircle, Wrench } from 'lucide-react'
-import { useId, useRef, useState } from 'react'
+import { Ban, Calendar, Check, ChevronRight, CircleAlert, CornerDownRight, FileText, LoaderCircle, Mail, Wrench } from 'lucide-react'
+import { Fragment, useId, useLayoutEffect, useRef, useState } from 'react'
 import { api, type ToolRun } from './api'
 import { ConnectCard } from './ConnectCard'
 import { reveal } from './format'
@@ -9,6 +9,8 @@ import { Markdown } from './Markdown'
 const LABEL: Record<ToolRun['status'], string> = {
   waiting: 'Waiting for your approval', running: 'Running', done: 'Done', error: 'Failed', denied: 'Declined', stopped: 'Stopped',
 }
+
+const label = (run: ToolRun) => (run.skipped ? 'Not run' : run.other_way ? 'Tried another way' : LABEL[run.status])
 
 function StatusIcon({ status }: { status: ToolRun['status'] }) {
   if (status === 'running') return <LoaderCircle size={14} className="animate-spin text-muted" />
@@ -70,17 +72,19 @@ function FileLink({ file, className }: { file: { url: string; kind: string }; cl
 
 const MAX_WHY = 200 // also for a document's title
 
-/** A tool call, with Allow and Deny while it waits for the user. One that worked is a quiet line; `showFile` puts the link to its file below. */
-export function ToolCard({ run, showFile }: { run: ToolRun; showFile?: boolean }) {
+const LINE = 'flex min-h-7 cursor-pointer rounded-lg aria-expanded:mb-2 [[open]>&]:mb-2 list-none items-center gap-2 text-left text-muted hover:text-fg pointer-coarse:min-h-11'
+
+/** A tool call: a box with Allow and Deny while it waits for the user, otherwise a quiet line. */
+export function ToolCard({ run, onToggle }: { run: ToolRun; onToggle?: (open: boolean) => void }) {
   const [sent, setSent] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [late, setLate] = useState(false) // it was answered elsewhere, or a message closed it
   const waiting = run.status === 'waiting'
   const id = useId()
   const summary = useRef<HTMLElement>(null)
   const builtIn = run.app === 'Index'
   const alwaysAsks = !builtIn && run.can_always_allow === false
   const file = fileOf(run)
-  const quiet = run.status === 'running' || run.status === 'done' || !!run.other_way
   const title = [...reveal(run.document?.title ?? '').replace(/\n/g, '\\n')]
   const why = run.status === 'error' && !run.other_way ? [...reveal(run.result)] : []
   const command = builtIn && run.tool === 'run_command' && typeof run.args.command === 'string' ? reveal(run.args.command) : null
@@ -93,25 +97,27 @@ export function ToolCard({ run, showFile }: { run: ToolRun; showFile?: boolean }
       await api.post(`/approvals/${encodeURIComponent(run.id)}`, { decision })
     } catch (e) {
       setError((e as Error).message)
-      setSent(false)
+      const gone = (e as { status?: number }).status === 404
+      setLate(gone)
+      setSent(gone)
     }
   }
 
   return (
-    <div className={`text-sm ${quiet ? 'my-1' : `my-3 rounded-2xl border ${waiting ? 'border-muted' : 'border-line'} bg-raised`}`}>
-      <details open={waiting} className="group/tool peer">
-        <summary ref={summary} className={`flex cursor-pointer list-none items-center gap-2 ${quiet ? 'py-1 text-muted hover:text-fg' : 'px-4 py-2.5'}`}>
+    <div data-run={run.id} className={`text-sm ${waiting ? 'my-3 rounded-2xl border border-muted bg-raised' : 'my-1'}`}>
+      <details open={waiting} className="group/tool peer" onToggle={(e) => onToggle?.(e.currentTarget.open)}>
+        <summary ref={summary} className={waiting ? 'flex cursor-pointer list-none items-center gap-2 px-4 py-2.5' : LINE}>
           <StatusIcon status={run.other_way ? 'stopped' : run.status} />
           <span className="min-w-0 [overflow-wrap:anywhere]"><span className="text-muted">{run.app} ·</span> {reveal(run.tool)}</span>
-          <span className="ml-auto text-xs text-muted">{run.other_way ? 'Tried another way' : LABEL[run.status]}</span>
-          <ChevronRight size={14} className="text-muted transition-transform group-open/tool:rotate-90" />
+          <span className={run.status === 'done' ? 'sr-only' : `flex-none text-xs text-muted ${waiting ? 'ml-auto' : ''}`}>{label(run)}</span>
+          <ChevronRight size={14} className="flex-none text-muted motion-safe:transition-transform group-open/tool:rotate-90" />
         </summary>
-        <div className={quiet ? 'my-1 ml-1.5 border-l border-line pl-4' : 'border-t border-line px-4 py-3'}>
+        <div className={waiting ? 'border-t border-line px-4 py-3' : 'my-1 ml-1.5 border-l border-line pl-4'}>
           <p className="mb-1 text-xs text-muted">{command === null ? 'Input' : 'Command'}</p>
           {command === null
             ? <div className={`${waiting ? 'max-h-[40vh]' : 'max-h-60'} overflow-auto rounded-lg bg-bg p-2 font-mono text-xs`}><Value value={run.args} /></div>
             : <pre className={`${waiting ? '' : 'max-h-60'} overflow-auto whitespace-pre-wrap break-words rounded-lg bg-bg p-2 text-xs`}>{command}</pre>}
-          {file && !showFile && <FileLink file={file} className="mt-2 text-xs" />}
+          {file && <FileLink file={file} className="mt-2 text-xs" />}
           {run.result && (
             <>
               <p className="mb-1 mt-3 text-xs text-muted">Result</p>
@@ -120,8 +126,7 @@ export function ToolCard({ run, showFile }: { run: ToolRun; showFile?: boolean }
           )}
         </div>
       </details>
-      {file && showFile && <FileLink file={file} className="mb-2 ml-[22px]" />}
-      {why.length > 0 && <p className="px-4 pb-3 text-muted [overflow-wrap:anywhere] peer-open:hidden">{why.slice(0, MAX_WHY).join('')}{why.length > MAX_WHY && '…'}</p>}
+      {why.length > 0 && <p className="mb-2 ml-[22px] [overflow-wrap:anywhere] peer-open:hidden">{why.slice(0, MAX_WHY).join('')}{why.length > MAX_WHY && '…'}</p>}
       {waiting && (
         <div role="group" aria-labelledby={`${id}-reason ${id}-why ${id}-covers ${id}-warning ${id}-question`} className="flex flex-wrap items-center gap-2 border-t border-line px-4 py-3">
           {run.reason && <p id={`${id}-reason`} className="w-full min-w-0 break-words">Auto review: {reveal(run.reason)}</p>}
@@ -136,7 +141,7 @@ export function ToolCard({ run, showFile }: { run: ToolRun; showFile?: boolean }
           <button className="btn !h-8 !px-3 text-xs" disabled={sent} onClick={() => decide('deny')}>Deny</button>
           {!builtIn && !alwaysAsks && <button className="btn !h-8 !px-3 text-xs" disabled={sent} title={`Run ${reveal(run.tool)} without asking from now on`} onClick={() => decide('always')}>Always allow</button>}
           <button className="btn btn-primary !h-8 !px-3 text-xs" disabled={sent} onClick={() => decide('allow')}>{run.for_reply ? 'Allow for this reply' : 'Allow once'}</button>
-          {error && <p role="alert" className="w-full text-red-400 [[data-theme=light]_&]:text-red-700">{error}</p>}
+          {error && <p role={late ? 'status' : 'alert'} className={`w-full ${late ? 'text-muted' : 'text-red-400 [[data-theme=light]_&]:text-red-700'}`}>{error}</p>}
         </div>
       )}
     </div>
@@ -167,18 +172,106 @@ function TurnedOn({ names }: { names: string[] }) {
   )
 }
 
+/** Finished steps in a row: a line for one, and for more a single line that opens to them. */
+function Steps({ runs }: { runs: ToolRun[] }) {
+  const [open, setOpen] = useState(false)
+  const id = useId()
+  const many = runs.length > 1
+  const others = ['Declined', 'Not run', 'Stopped'].map((name) => ({ name: name.toLowerCase(), n: runs.filter((r) => label(r) === name).length })).filter((o) => o.n)
+  const none = others.reduce((sum, o) => sum + o.n, 0) === runs.length // not one was finished
+  const text = none && others.length === 1 ? `${runs.length} steps ${others[0].name}` : [`${runs.length} steps`, ...others.map((o) => `${o.n} ${o.name}`)].join(', ')
+  return (
+    <div data-steps={runs.map((r) => r.id).join(' ')} className="my-1 text-sm">
+      {many && (
+        <button type="button" className={LINE} aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
+          {none ? <Ban size={14} className="flex-none" /> : <Check size={14} className="flex-none" />}{text}
+          <ChevronRight size={14} className={`flex-none motion-safe:transition-transform ${open ? 'rotate-90' : ''}`} />
+        </button>
+      )}
+      {/* One that is open when the next step ends stays in view. */}
+      <div id={id} hidden={many && !open} className={many ? 'ml-[22px]' : ''}>{runs.map((r) => <ToolCard key={r.id} run={r} onToggle={many ? undefined : setOpen} />)}</div>
+    </div>
+  )
+}
+
+const MADE = ['document', 'spreadsheet', 'presentation', 'folder', 'file', 'event', 'draft']
+
+/** Something new in one of the user's apps. */
+function Made({ run }: { run: ToolRun }) {
+  const file = fileOf(run)
+  const Icon = { event: Calendar, draft: Mail }[run.made!.kind] ?? FileText
+  const title = [run.document?.title, run.args.title, run.args.name, run.args.summary, run.args.subject].find((t) => typeof t === 'string' && t.trim()) as string | undefined
+  return (
+    <div className="my-3 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-2xl border border-line px-4 py-3 text-sm">
+      <span className="flex min-w-0 flex-1 items-center gap-3 max-sm:basis-full">
+        <Icon size={16} className="flex-none text-muted" />
+        <span className="min-w-0">
+          <bdi className="block truncate text-fg">{title ? reveal(title).replace(/\n/g, ' ') : `New ${run.made!.kind}`}</bdi>
+          <span className="block text-xs text-muted">{run.app}</span>
+        </span>
+      </span>
+      {file && <a className="btn max-sm:ml-7 pointer-coarse:h-11" href={file.url} target="_blank" rel="noopener noreferrer">Open the {file.kind}</a>}
+    </div>
+  )
+}
+
+type Part = { text: string } | { run: ToolRun } | { steps: ToolRun[] }
+
+/** Whether a call is over and needs nothing from the user. */
+const isQuiet = (run: ToolRun) => !run.connect && !isHandoff(run) && !turnedOn(run) && (!!run.other_way || ['done', 'denied', 'stopped'].includes(run.status))
+
+/** A reply in the order it happened. Quiet steps with no text between them are one part. */
+export function parts(text: string, tools: ToolRun[]): Part[] {
+  const out: Part[] = []
+  let pos = 0
+  const write = (to: number) => {
+    if (text.slice(pos, to).trim()) out.push({ text: text.slice(pos, to) })
+    pos = Math.max(pos, to)
+  }
+  for (const run of tools) {
+    write(run.at)
+    const last = out.at(-1)
+    if (!isQuiet(run)) out.push({ run })
+    else if (last && 'steps' in last) last.steps.push(run)
+    else out.push({ steps: [run] })
+  }
+  write(text.length)
+  return out
+}
+
 /** A reply's text with its tool calls placed where they happened. */
 export function ReplyBody({ text, tools }: { text: string; tools: ToolRun[] }) {
-  if (!tools.length) return <Markdown text={text} />
-  const parts: React.ReactNode[] = []
-  let pos = 0
-  const last = new Map(tools.filter((run) => run.status === 'done').map((run) => [fileOf(run)?.url, run.id])) // one link for each file
-  tools.forEach((run, i) => {
-    if (run.at > pos) parts.push(<Markdown key={`t${i}`} text={text.slice(pos, run.at)} />)
-    pos = Math.max(pos, run.at)
-    const names = turnedOn(run)
-    parts.push(names ? <TurnedOn key={run.id} names={names} /> : isHandoff(run) ? <Handoff key={run.id} run={run} /> : run.connect ? <ConnectCard key={run.id} run={run} /> : <ToolCard key={run.id} run={run} showFile={last.get(fileOf(run)?.url) === run.id} />)
+  const box = useRef<HTMLDivElement>(null)
+  const focused = useRef<string | null>(null) // the step that has the focus
+  useLayoutEffect(() => { // a step that ends may join others in a new line, which must not drop the focus
+    if (!focused.current || document.activeElement !== document.body) return
+    const steps = box.current!.querySelector(`[data-steps~="${CSS.escape(focused.current)}"]`)
+    const line = steps?.querySelector<HTMLElement>(':scope > button, summary')
+    line?.focus()
   })
-  if (pos < text.length) parts.push(<Markdown key="end" text={text.slice(pos)} />)
-  return <>{parts}</>
+  if (!tools.length) return <Markdown text={text} />
+
+  const made = new Map(tools.flatMap((run) => (run.status === 'done' && run.made && MADE.includes(run.made.kind) ? [[fileOf(run)?.url ?? run.id, run]] : [])))
+  // Each file has one link, after the last step that worked on it.
+  const last = new Map(tools.flatMap((run) => (run.status === 'done' && fileOf(run) ? [[fileOf(run)!.url, run.id]] : [])))
+  const refused = tools.findLast((run) => run.status === 'denied' && !run.connect)
+  const results = (run: ToolRun) => {
+    const file = fileOf(run)
+    const key = file?.url ?? run.id
+    if (file && last.get(key) !== run.id) return null
+    const from = made.get(key)
+    return from ? <Made key={`made-${run.id}`} run={from} /> : file && <FileLink key={`file-${run.id}`} file={file} className="mb-2 ml-[22px] text-sm" />
+  }
+  return (
+    <div ref={box} onFocus={(e) => { focused.current = e.target.closest<HTMLElement>('[data-run]')?.dataset.run ?? null }} onBlur={() => { focused.current = null }}>
+      {parts(text, tools).map((part, i) =>
+        'text' in part ? <Markdown key={`t${i}`} text={part.text} />
+          : 'steps' in part ? <Fragment key={part.steps[0].id}><Steps runs={part.steps} />{part.steps.map((run) => run.status === 'done' && results(run))}
+              {part.steps.some((run) => run === refused) && <p className="mb-2 ml-[22px] text-sm text-muted">Not done. Write a message if you want it after all.</p>}</Fragment>
+          : turnedOn(part.run) ? <TurnedOn key={part.run.id} names={turnedOn(part.run)!} />
+          : isHandoff(part.run) ? <Handoff key={part.run.id} run={part.run} />
+          : part.run.connect ? <ConnectCard key={part.run.id} run={part.run} />
+          : <ToolCard key={part.run.id} run={part.run} />)}
+    </div>
+  )
 }

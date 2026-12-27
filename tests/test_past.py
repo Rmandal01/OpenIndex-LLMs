@@ -233,3 +233,9 @@ def test_what_was_saved_earlier_is_no_example(client, calculator, monkeypatch): 
     drive(cid, "Now?", fake, monkeypatch)
     assert fake.calls[0][1][1] == Message("assistant", past.NOT_DONE) and "added it" not in str(fake.calls)
     assert saved(client, cid)[1]["content"].startswith(FAKE)  # what is saved stays as it is
+
+
+def test_nor_is_one_that_stands_before_a_real_step():
+    text = f"First.\n{FAKE}\nAdded it."
+    asked, _, last = past.replay({"text": text + "\n\nThen.", "tools": [run(at=len(text))]})
+    assert (asked.content, asked.calls[0].name, last.content) == (f"First.\n\n{past.NOT_DONE}", "Calc__add", "\n\nThen.")

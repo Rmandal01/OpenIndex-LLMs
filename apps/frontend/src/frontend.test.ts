@@ -165,9 +165,172 @@ test('an edit says how many messages from routines and agents it knowingly repla
 const background = (...steps: (ChatEvent[] | (() => void))[]) =>
   vi.mocked(watchTurn).mockImplementationOnce(async (_id, signal) => play(steps, signal))
 
+/** The messages of a chat and, after a bar, the ones no agent has read. */
+const shown = (id: string) => [...session(id).messages.map((m) => m.content), '|', ...session(id).pending.map((m) => m.content)].join(' ')
+
+test('a message written during a turn stands last until the agent reads it, then between two replies', async () => {
+  startEmpty('mid')
+  const { post } = server(() => session('mid').messages)
+  let id = ''
+  const seen: string[] = []
+  stream([start('r1', null, 'u1'), delta('One')], () => {
+    void send('mid', MODEL, { content: 'Wait' })
+    seen.push(shown('mid'))
+  }, () => { id = (post.mock.lastCall![1] as { id: string }).id }, [{ type: 'queued', message: { ...saved(id, 'user', 'Wait') } }], () => {}, [delta('!')], () => seen.push(shown('mid')))
+  await send('mid', MODEL, { content: 'Go' })
+  expect(post.mock.calls[0]).toEqual(['/conversations/mid/messages', { id: expect.any(String), content: 'Wait' }])
+  expect(seen[0]).toBe('Go One | Wait')
+
+  // Another window sees it come and go. A reply that is still empty goes on after it.
+  seen.length = 0
+  const look = () => seen.push(shown('other'))
+  const note = saved('n', 'user', 'Wait')
+  background([{ type: 'snapshot', messages: [saved('u1', 'user', 'Go')], pending: [note] }], look, [start('r1'), { type: 'user', message: note }], look,
+    [delta('One'), { type: 'queued', message: saved('n2', 'user', 'More') }], look, [done(true), { type: 'user', message: saved('n2', 'user', 'More') }, start('r2'), delta('Two')], look, [done()])
+  vi.mocked(api.get).mockRejectedValue(new Error('Offline'))
+  await watch('other')
+  expect(seen).toEqual(['Go | Wait', 'Go Wait |', 'Go Wait One | More', 'Go Wait One More Two |'])
+  expect(session('other')).toMatchObject({ phase: 'idle', error: null, pending: [] })
+})
+
+test('a message that comes too late for the turn starts the next one', async () => {
+  startEmpty('late')
+  const { post } = server(() => session('late').messages)
+  post.mockRejectedValue(Object.assign(new Error('Over'), { status: 409 }))
+  await load('late') // it is the open chat
+  let second: Promise<boolean> | undefined
+  stream([start('r1', null, 'u1'), delta('One')], () => { second = send('late', MODEL, { content: 'More' }) }, [done()])
+  stream([start('r2', null, 'u2'), delta('Two'), done()])
+  await send('late', MODEL, { content: 'Go' })
+  expect(await second).toBe(true)
+  expect(shown('late')).toBe('Go One More Two |')
+})
+
+test('a message whose answer arrives after the turn has ended is shown once', async () => {
+  for (const kept of [true, false]) { // false: Index was ended before it was read
+    const id = `slow-${kept}`
+    startEmpty(id)
+    let sent = ''
+    const { post, get } = server(() => [saved('u1', 'user', 'Go'), saved('r1', 'assistant', 'One'), ...(kept ? [saved(sent, 'user', 'Wait')] : [])])
+    let answer = (_: unknown) => {}
+    post.mockReturnValue(new Promise((resolve) => { answer = resolve }))
+    let second: Promise<boolean> | undefined
+    stream([start('r1', null, 'u1'), delta('One')], () => { second = send(id, MODEL, { content: 'Wait' }) }, () => {}, [done()])
+    await send(id, MODEL, { content: 'Go' })
+    sent = (post.mock.lastCall![1] as { id: string }).id
+    if (kept) await load(id) // as the list of chats asks for, once the turn has ended
+    expect(session(id).messages.length + session(id).pending.length).toBe(3)
+    answer({})
+    expect(await second).toBe(true)
+    expect(get).toHaveBeenCalled()
+    expect(session(id)).toMatchObject({ pending: [], refused: kept ? null : 'Wait', doubt: kept ? null : 'unread' })
+    expect(session(id).messages.map((m) => m.content)).toEqual(['Go', 'One', ...(kept ? ['Wait'] : [])])
+  }
+})
+
+test('a message written during a turn that is refused goes back to the message box', async () => {
+  startEmpty('no')
+  const { post } = server(() => session('no').messages)
+  post.mockRejectedValue(Object.assign(new Error('Too long'), { status: 422 }))
+  let second: Promise<unknown> | undefined
+  stream([start('r1', null, 'u1'), delta('One')], () => { second = send('no', MODEL, { content: 'More' }).catch((e: Error) => e.message) }, () => {}, [done()])
+  await send('no', MODEL, { content: 'Go' })
+  expect(await second).toBe('Too long')
+  expect(session('no')).toMatchObject({ refused: 'More', doubt: null, pending: [] })
+  expect(post).toHaveBeenCalledTimes(1)
+})
+
+test('a message whose answer got lost is not sent twice', async () => {
+  vi.useFakeTimers()
+  const lose = (n: number, error: Error) => { // the first n answers
+    const { post } = server(() => session(id).messages)
+    post.mockReset()
+    for (let i = 0; i < n; i++) post.mockRejectedValueOnce(error)
+    return post.mockResolvedValue(null)
+  }
+  const run = async (events: (sent: Message) => ChatEvent[], post: ReturnType<typeof lose>) => {
+    startEmpty(id)
+    let go = () => {}
+    const held = new Promise<void>((resolve) => { go = resolve })
+    vi.mocked(chat).mockImplementationOnce(async (_id, _body, signal) => (async function* () {
+      yield* play([[start('r1', null, 'u1'), delta('One')], () => { second = send(id, MODEL, { content: 'Order it' }).catch((e: Error) => e.message) }], signal)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      yield* play([events(session(id).pending[0])], signal)
+      await held
+      yield* play([[done()]], signal)
+    })())
+    const first = send(id, MODEL, { content: 'Go' })
+    await vi.advanceTimersByTimeAsync(5000)
+    const result = await second
+    const ids = new Set(post.mock.calls.map(([, body]) => (body as { id: string }).id))
+    expect(ids.size).toBe(1)
+    go()
+    await first
+    return result
+  }
+  let second: Promise<unknown> | undefined
+  const queued = (m: Message): ChatEvent => ({ type: 'queued', message: m })
+  const read = (m: Message): ChatEvent[] => [queued(m), done(true), { type: 'user', message: m }, start('r2'), delta('Ordered')]
+
+  let id = 'heard' // the turn has told of it, so it isn't given back however often the answer is lost
+  let post = lose(9, new Error('Cannot reach'))
+  expect(await run(read, post)).toBe(true)
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(shown(id)).toBe('Go One Order it Ordered |')
+  expect(session(id)).toMatchObject({ refused: null, doubt: null })
+
+  id = 'again' // only the second try gets through
+  post = lose(1, Object.assign(new Error('Bad gateway'), { status: 502 }))
+  expect(await run(() => [], post)).toBe(true)
+  expect(post).toHaveBeenCalledTimes(2)
+  expect(session(id)).toMatchObject({ refused: null, doubt: null })
+  expect(shown(id)).toBe('Go One Order it |')
+
+  id = 'unclear' // none does
+  post = lose(9, new Error('Cannot reach'))
+  expect(await run(() => [], post)).toBe('Cannot reach')
+  expect(post).toHaveBeenCalledTimes(3)
+  expect(session(id)).toMatchObject({ refused: 'Order it', doubt: 'unclear', pending: [] })
+  vi.useRealTimers()
+})
+
+test('an unread message is not taken for lost while the turn may still run', async () => {
+  for (const activity of ['working', null] as const) {
+    const id = `flicker-${activity}`
+    startEmpty(id)
+    vi.spyOn(api, 'post').mockResolvedValue(null)
+    vi.spyOn(api, 'get').mockImplementation(async (path) => (path === '/conversations' ? [{ id, activity }] : [saved('u1', 'user', 'Go')]) as never)
+    vi.mocked(watchTurn).mockRejectedValueOnce(new Error('Cannot reach'))
+    stream([start('r1', null, 'u1'), delta('One')], () => void send(id, MODEL, { content: 'Wait' }), [delta('!')], [delta('!')]) // and then the connection drops
+    await send(id, MODEL, { content: 'Go' })
+    expect(session(id)).toMatchObject(activity ? { refused: null, pending: [{ content: 'Wait' }] } : { refused: 'Wait', doubt: 'unread', pending: [] })
+  }
+})
+
+test('a message that was accepted but is gone with its Index goes back to the message box', async () => {
+  startEmpty('gone')
+  server(() => session('gone').messages.filter((m) => m.content !== 'Lost'))
+  stream([start('r1', null, 'u1'), delta('One')], () => void send('gone', MODEL, { content: 'Lost' }), [delta('!')], [delta('!')], () => stop('gone'))
+  await send('gone', MODEL, { content: 'Go' })
+  expect(session('gone')).toMatchObject({ refused: 'Lost', doubt: 'unread' })
+  tookBack('gone')
+  expect(session('gone')).toMatchObject({ refused: null, doubt: null })
+  expect(shown('gone')).toBe('Go One!! |')
+})
+
+test('a message nobody has read stays in the chat when the turn fails', async () => {
+  startEmpty('unread')
+  server(() => session('unread').messages)
+  stream([start('r1', null, 'u1'), delta('One'), { type: 'queued', message: saved('n', 'user', 'More') }], [{ type: 'error', message: 'Down' }])
+  await send('unread', MODEL, { content: 'Go' })
+  expect(shown('unread')).toBe('Go One More |')
+  expect(session('unread').error).toBe('Down')
+})
+
 test('watching continues a background turn from its snapshot', async () => {
   const seen: unknown[] = []
   const get = vi.spyOn(api, 'get').mockResolvedValue([saved('u1', 'user', 'Go'), saved('r1', 'assistant', 'Hello')])
+  const post = vi.spyOn(api, 'post').mockResolvedValue(null)
   vi.mocked(watchTurn).mockClear()
   background(
     [{ type: 'snapshot', messages: [saved('u1', 'user', 'Go'), saved('r1', 'assistant', 'Hel')] }],
@@ -177,13 +340,14 @@ test('watching continues a background turn from its snapshot', async () => {
       void send('bg', MODEL, { content: 'Hi' }).then((ok) => seen.push(ok))
       void load('bg')
     },
-    [delta('lo'), done()],
+    [delta('l')], () => {}, [delta('o')], () => {}, [done()],
   )
   await watch('bg')
-  expect(seen).toEqual([['speaking', 'ada', 2], false])
+  expect(seen).toEqual([['speaking', 'ada', 2], true])
+  expect(post).toHaveBeenCalledWith('/conversations/bg/messages', { id: expect.any(String), content: 'Hi' })
   expect(watchTurn).toHaveBeenCalledTimes(1)
   expect(get).not.toHaveBeenCalled()
-  expect(replies('bg')).toEqual([['u1', 'Go', 'complete'], ['r1', 'Hello', 'complete']])
+  expect(replies('bg')).toEqual([['u1', 'Go', 'complete'], ['r1', 'Hello', 'complete'], [expect.any(String), 'Hi', 'complete']])
   expect(session('bg')).toMatchObject({ phase: 'idle', error: null, speaker: null })
   get.mockRestore()
 })
@@ -508,6 +672,21 @@ test('a hidden tab drops its stream, and picks the reply up when shown', async (
   vi.mocked(watchTurn).mockRejectedValueOnce(new Error('Not found'))
   show(false)
   await vi.waitFor(() => expect(s.useSession('tab')).toMatchObject({ phase: 'idle', error: null, messages: [{ content: 'More' }, { content: 'Done' }] }))
+
+  // Index is ended abruptly while hidden, before a message was read.
+  const post = vi.spyOn(api, 'post').mockResolvedValue(null)
+  let signal2!: AbortSignal
+  vi.mocked(chat).mockImplementationOnce(async (_id, _body, sig) => {
+    signal2 = sig
+    return play([[start('r3', 'ada', 'u3'), delta('One')], () => void s.send('tab', MODEL, { content: 'Lost' }), [delta('!')], [delta('!')], () => show(true), [delta('lost')]], sig)
+  })
+  await s.send('tab', MODEL, { content: 'Again' })
+  expect(signal2.aborted).toBe(true)
+  expect(post).toHaveBeenCalled()
+  expect(s.useSession('tab')!.pending).toMatchObject([{ content: 'Lost' }])
+  vi.mocked(watchTurn).mockRejectedValueOnce(new Error('Not found'))
+  show(false)
+  await vi.waitFor(() => expect(s.useSession('tab')).toMatchObject({ phase: 'idle', pending: [], refused: 'Lost', doubt: 'unread' }))
   vi.unstubAllGlobals()
 })
 

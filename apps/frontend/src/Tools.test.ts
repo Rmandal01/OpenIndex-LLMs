@@ -2,7 +2,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test } from 'vitest'
 import type { ToolRun } from './api'
-import { ReplyBody, ToolCard } from './Tools'
+import { parts, ReplyBody, ToolCard } from './Tools'
 
 const card = (more: Partial<ToolRun>) => renderToStaticMarkup(createElement(ToolCard, {
   run: { id: 'r', app: 'Gmail', tool: 'create_draft', args: {}, at: 0, name: 'n', status: 'waiting', result: '', ...more },
@@ -126,4 +126,71 @@ test('apps that an agent turned on for itself are all named', () => {
   expect(reply({ ...run, also: ['Google Docs', 'Google Sheets'] })).toContain('>Turned on Google Drive, Google Docs and Google Sheets<')
   expect(reply(run)).toContain('>Turned on Google Drive<')
   expect(reply({ ...run, alone: undefined })).not.toContain('Turned on')
+})
+
+test('quiet steps in a row are one part, and what needs the user stands alone', () => {
+  const run = (id: string, at: number, status: ToolRun['status'] = 'done', more: Partial<ToolRun> = {}): ToolRun =>
+    ({ id, app: 'Gmail', tool: 't', args: {}, at, name: 'n', status, result: '', ...more })
+  const shape = (text: string, ...tools: ToolRun[]) =>
+    parts(text, tools).map((p) => ('text' in p ? p.text : 'run' in p ? p.run.id : p.steps.map((r) => r.id)))
+  expect(shape('Hi. Then.', run('a', 3), run('b', 3, 'denied'), run('c', 9, 'stopped'))).toEqual(['Hi.', ['a', 'b'], ' Then.', ['c']])
+  expect(shape('', run('a', 0), run('b', 0, 'error'), run('c', 0), run('d', 0, 'running'), run('e', 0, 'waiting'))).toEqual([['a'], 'b', ['c'], 'd', 'e'])
+  expect(shape('A\n\n', run('a', 1), run('b', 3))).toEqual(['A', ['a', 'b']]) // an empty line between them isn't text
+  expect(shape('', run('a', 0), run('h', 0, 'done', { app: 'Index', tool: 'hand_off' }), run('b', 0))).toEqual([['a'], 'h', ['b']])
+  expect(shape('Only text')).toEqual(['Only text'])
+})
+
+test('finished steps fold into one line that says how many were declined, and hides no result', () => {
+  const html = reply({}, { status: 'denied' }, { made: { id: 'n1', kind: 'document' }, args: { title: 'Plan\u202e' } }, { status: 'error', result: 'No access' })
+  expect(html).toMatch(/aria-expanded="false"[^>]*>.*?3 steps, 1 declined/)
+  expect(html).toContain(' hidden=""')
+  const after = html.slice(html.lastIndexOf('</details></div></div>')) + html
+  for (const text of ['>Plan\\u{202e}<', '>Google Drive<', 'Open the document', '>No access<']) expect(after).toContain(text)
+  expect(reply({})).not.toContain('1 step')
+})
+
+test('what was made has a box with its title, and a file that was only edited a plain link', () => {
+  const made = { id: 'n1', kind: 'document' }
+  const edit = { app: 'Google Docs', tool: 'update_doc', args: { documentId: 'n1' } }
+  expect(reply({ made }, edit)).toContain('>New document<') // told by the call that made it, though the link follows the last step
+  expect(reply(edit)).not.toContain('New document')
+  expect(outside(reply(edit))).toContain('Open the document')
+  const event = reply({ app: 'Google Calendar', made: { id: 'e', kind: 'event' }, args: { summary: 'Lunch' } })
+  expect(event).toContain('>Lunch<')
+  expect(event).not.toContain('<a ')
+  expect(reply({ made: { id: 'e', kind: 'toString' } })).not.toContain('New ')
+})
+
+test('a step done another way folds in like a finished one', () => {
+  const html = reply({ status: 'error', other_way: true, result: 'Create it empty first.' }, {})
+  expect(html).toContain('>2 steps<')
+  expect(outside(html)).not.toContain('Create it')
+})
+
+test('an agent that gave itself more access says so outside the folded steps', () => {
+  const html = reply({}, { app: 'Index', tool: 'connect_app', args: { app: 'Google Drive' }, alone: true }, {})
+  expect(html).toContain('Turned on Google Drive')
+  expect(html).not.toContain(' steps')
+})
+
+test('after a refusal, the page says once how to allow it after all', () => {
+  const said = (...runs: Partial<ToolRun>[]) => outside(reply(...runs)).match(/Not done\. Write a message/g)?.length
+  expect(said({}, { status: 'denied' }, { status: 'denied' }, { status: 'error' }, { status: 'denied' })).toBe(1)
+  expect(said({}, { status: 'stopped' })).toBe(undefined)
+})
+
+test('a line for steps that all did not finish has no check mark', () => {
+  const line = (...runs: Partial<ToolRun>[]) => reply(...runs).match(/<button.*?<\/button>/)![0]
+  const no = { status: 'denied' as const }
+  expect(line(no, no)).toContain('2 steps declined')
+  expect(line(no, no)).not.toContain('lucide-check')
+  expect(line(no, { status: 'stopped' })).toContain('2 steps, 1 declined, 1 stopped')
+  expect(line(no, {})).toContain('lucide-check')
+  expect(line(...Array(3).fill({ status: 'stopped', skipped: true }))).toContain('3 steps not run')
+})
+
+test("a call that a new message kept from running says so, and isn't called stopped", () => {
+  const html = reply({ status: 'stopped', skipped: true }, { status: 'stopped' }, {})
+  expect(html).toContain('3 steps, 1 not run, 1 stopped')
+  expect(html.match(/>Not run</g)).toHaveLength(1)
 })

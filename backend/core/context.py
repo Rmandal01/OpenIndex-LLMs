@@ -9,12 +9,17 @@ if TYPE_CHECKING:
     from .runs import Runs
 
 
+# How a tool call ends that wasn't made because the user wrote something new
+SKIPPED = {"status": "stopped", "skipped": True, "result": "This wasn't run, because the user wrote a new message first."}
+
+
 @dataclass
 class Chain:
     """Everything that follows from one message by the user or a routine. Its turns all share this object."""
 
     messages: int = 0  # sent between agents so far
     not_connected: set[str] = field(default_factory=set)  # apps the user was asked to connect, and didn't
+    declined: dict[str, str] = field(default_factory=dict)  # what got no yes (see _declines), and what the agent is told
 
 
 @dataclass(frozen=True)

@@ -16,6 +16,7 @@ from . import chat
 from .apps import Apps
 from .chat import Turn, TurnError
 from .context import Chain
+from .routines import now, stamp
 
 APPROVAL_TIMEOUT = 30 * 60  # seconds an approval waits in a turn the user didn't send, when no window is following it
 BUSY_GRACE = 2  # seconds a new message waits for the turn before it, so sending right after Stop works
@@ -48,6 +49,8 @@ class Live:
                 "output_tokens": None, "tools": [], "agent_id": event["agent_id"], "agent_name": event["agent_name"],
                 "source": "user", "source_name": None,
             }
+        elif event["type"] in ("queued", "user"):  # messages that the user sent during the turn
+            pass
         elif event["type"] == "delta":
             self.reply["content"] += event["text"]
         elif event["type"] == "tool":
@@ -66,6 +69,7 @@ class Runs:
         self.live: dict[str, Live] = {}
         self.failed: dict[str, str] = {}  # why a conversation's last turn failed, for a window that wasn't following it
         self.background: set[asyncio.Task] = set()
+        self.declined: dict[str, dict[str, str]] = {}  # what the user said no to in a conversation since they last wrote
 
     async def stream(
         self, conversation_id: str, provider_id: str, model: str, content: str | None = None, from_id: str | None = None,
@@ -80,9 +84,13 @@ class Runs:
                 await self._free(conversation_id)
         except TimeoutError:
             raise TurnError("This chat is still busy. Wait for the reply to finish, or stop it.") from None
-        live = self._begin(conversation_id, True, lambda: chat.prepare(
-            conversation_id, provider_id, model, content, from_id, seen=seen,
-        ))
+
+        def prepare() -> Turn:
+            turn = chat.prepare(conversation_id, provider_id, model, content, from_id, seen=seen)
+            self.declined.pop(conversation_id, None)
+            return turn
+
+        live = self._begin(conversation_id, True, prepare)
         queue = live.follow()
         await live.prepared.wait()
         if live.failure:
@@ -96,6 +104,39 @@ class Runs:
                 live.followers.discard(queue)
 
         return events()
+
+    async def add(self, conversation_id: str, message_id: str, content: str) -> bool:
+        """Gives a message by the user to the turn in progress, which reads it before its next step. False if there is
+        none that can still take it. A card that waits is closed: the message is no yes."""
+        if (live := self.live.get(conversation_id)) and not live.prepared.is_set():
+            await live.prepared.wait()
+        # No await from here on, so nothing can end in between.
+        if self._has(conversation_id, live, message_id):
+            return True
+        if not live or not live.turn or live.turn.closed or live.finished.is_set():
+            return False
+        message = {
+            "id": message_id, "conversation_id": conversation_id, "role": "user", "content": content, "status": "complete",
+            "provider_name": None, "model": None, "input_tokens": None, "output_tokens": None, "tools": [], "agent_id": None,
+            "agent_name": None, "source": "user", "source_name": None, "created_at": stamp(now()),
+        }
+        live.turn.pending.append(message)
+        live.sent = True
+        live.publish({"type": "queued", "message": message})
+        for run in live.reply["tools"] if live.reply else []:
+            if run["status"] == "waiting":
+                self.apps.answer(run["id"], "skipped")
+            elif sign_in := run.get("sign_in"):
+                self.apps.cancel_sign_ins(lambda s: s.id == sign_in["id"])  # noqa: B023 - it's called at once
+        return True
+
+    def _has(self, conversation_id: str, live: Live | None, message_id: str) -> bool:
+        if live and live.turn and any(m["id"] == message_id for m in live.turn.pending):
+            return True
+        with connect() as db:
+            return bool(db.execute(
+                "SELECT 1 FROM messages WHERE id = ? AND conversation_id = ?", (message_id, conversation_id)
+            ).fetchone())
 
     def start(
         self, conversation_id: str, content: str, source: str, source_name: str | None, hops: int = 0,
@@ -117,6 +158,7 @@ class Runs:
         def prepare() -> Turn:
             turn = chat.prepare(conversation_id, *_model(conversation_id), content, None, source, source_name)
             turn.hops, turn.chain = hops, chain
+            chain.declined.update(self.declined.get(conversation_id, {}))
             return turn
 
         await self._free(conversation_id)
@@ -218,8 +260,9 @@ class Runs:
         messages = [{**dict(r), "tools": json.loads(r["tools"])} for r in rows]
         if queue and live.reply:
             messages.append({**live.reply})
+        pending = [*live.turn.pending] if queue and live.turn else []
         try:
-            yield {"type": "snapshot", "messages": messages}
+            yield {"type": "snapshot", "messages": messages, "pending": pending}
             while queue and (event := await queue.get()):
                 yield event
             if not queue and (error := self.failed.get(conversation_id)):
