@@ -84,6 +84,19 @@ def test_switching_models_keeps_context_and_agent_instructions(client, reply):
     assert [m.content for m in history] == ["first", "one", "second"]
 
 
+def test_every_agent_gets_the_general_instructions_before_its_own(client, reply):
+    def system(**agent):
+        body = {"agent_id": client.post("/api/agents", json={"name": "Ada", "head": "dome", "body": "square", **agent}).json()["id"]} if agent else {}
+        return reply(new_chat(client, **body), ["ok"], content="hi")[1].seen[0]
+
+    given = system(instructions="Be brief.")
+    assert given.startswith(f"Your name is Ada.\n\n{chat.GENERAL}\n{chat.OWN_FIRST}\n\nBe brief.\n\n")
+    assert chat.UNTRUSTED in given  # what tools bring stays only information
+    without = system(instructions=" \n")
+    assert chat.GENERAL in without and chat.OWN_FIRST not in without
+    assert chat.GENERAL not in system()  # a chat without an agent
+
+
 def test_failed_regenerate_keeps_the_old_reply(client, reply):
     cid = new_chat(client)
     events, _ = reply(cid, ["old"], content="q")

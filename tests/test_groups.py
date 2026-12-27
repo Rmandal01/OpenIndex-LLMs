@@ -557,7 +557,7 @@ def test_other_chats_are_unchanged(client, monkeypatch, with_agent):
     assert [(m["agent_id"], m["agent_name"]) for m in saved(client, cid)] == [(None, None)] * 2
     call = models.calls[0]
     if with_agent:  # it has the built-in tools, but nobody to hand work to
-        assert call["system"].startswith("Your name is Ada.\n\nBe brief.")
+        assert call["system"].startswith(f"Your name is Ada.\n\n{chat.GENERAL}\n{chat.OWN_FIRST}\n\nBe brief.")
         assert "remember" in call["tools"] and "hand_off" not in call["tools"] and not app_tools(call)
     else:
         assert (call["system"], call["tools"]) == ("", {})
