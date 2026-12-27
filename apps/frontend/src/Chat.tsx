@@ -126,7 +126,7 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
 
   const { messages, pending } = session!
   const doing = { idle: '', listening: '', thinking: ' is thinking', speaking: ' is replying', waiting: ' is waiting for you' }[activity]
-  const figure = 'size-28 flex-none origin-bottom motion-safe:transition-transform motion-safe:duration-300 sm:size-36 [@media(height<600px)]:size-20'
+  const figure = 'size-14 flex-none sm:size-18'
   return (
     <>
       <header className={`flex h-14 flex-none items-center gap-1 pr-3 ${inset ? 'pl-14' : 'pl-6'}`}>
@@ -167,9 +167,9 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
       </p>
       <div className="flex-none px-6 pb-5">
         <div className="mx-auto max-w-3xl">
-          {/* The live figure keeps its room and only looks smaller at rest, so nothing moves when a reply starts or ends. */}
+          {/* The live figure always has the same size, so nothing moves when a reply starts or ends. */}
           {group ? (
-            <div className="flex h-28 items-end gap-2 pl-4 sm:h-36 [@media(height<600px)]:h-20">
+            <div className="flex h-14 items-end gap-2 pl-4 sm:h-18">
               {members.map((a) => a.id === speaker?.id
                 ? <div key={a.id} className={figure}><Figure agent={a} activity={activity} /></div>
                 : <span key={a.id} className={`pb-1 ${speaker ? 'order-2 max-sm:hidden' : ''}`}><Avatar agent={a} size={48} /></span>)}
@@ -180,7 +180,7 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
             </div>
           ) : (
             <div className="flex items-end gap-3 pl-4">
-              <div className={`${figure} ${busy ? '' : 'scale-75'}`}><Figure agent={agent ?? INDEX} activity={activity} failed={!!error} /></div>
+              <div className={figure}><Figure agent={agent ?? INDEX} activity={activity} failed={!!error} /></div>
               <p className="min-w-0 pb-3 text-muted" aria-live="polite"><span className="text-fg">{(agent ?? INDEX).name}</span>{doing}</p>
             </div>
           )}
