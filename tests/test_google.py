@@ -9,9 +9,9 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 from fake_oauth import FakeApp, GoogleClient
-from mcp import Client
+from mcp import Client, MCPError
 from mcp.server import MCPServer
-from mcp_types import ToolAnnotations
+from mcp_types import MISSING_REQUIRED_CLIENT_CAPABILITY, CallToolResult, TextContent, ToolAnnotations
 from test_backend import FakeProvider, drive, new_chat
 from test_sign_in import BROWSER, HOST, call, finish, start  # noqa: F401 - a fixture
 
@@ -601,12 +601,12 @@ def test_missing_rights_never_lead_to_asking_for_more(start, lamp):  # noqa: F81
 
 
 @pytest.mark.parametrize("status", [200, 400])
-def test_a_call_that_needs_googles_own_approval_is_an_ordinary_failure(start, lamp, status):  # noqa: F811
+def test_a_call_that_needs_googles_own_approval_was_not_made(start, lamp, status):  # noqa: F811
     client = ready(start)
     app = connected(client, lamp)
-    error = {"code": -32021, "message": "This call needs form elicitation", "data": {"requiredCapabilities": {"elicitation": {"form": {}}}}}
+    error = {"code": -32021, "message": WANTS_TO_ASK, "data": NEEDS}
     lamp.refuses_call = status, {"error": error}
-    assert call(client, app["id"]) == ("The tool failed: This call needs form elicitation", True)
+    assert call(client, app["id"]) == (apps_module.NOT_CONFIRMED.format("Lamps"), True)
     assert client.get("/api/apps").json()[0]["state"] == "connected"
     lamp.refuses_call = None
     assert call(client, app["id"]) == ("37 lamps", False)
@@ -750,6 +750,58 @@ def test_other_apps_are_as_before(client, mail, monkeypatch):
     cid = mail("https://gmailmcp.googleapis.com.example.com/mcp/v1self")
     assert client.patch("/api/apps/mail", json={"always_allow": ["send", "gone"]}).json()["always_allow"] == ["gone", "send"]
     assert use(cid, "bare", monkeypatch, "deny")[0]["status"] == "running" and mail.reviewed == ["bare"]
+
+
+# When Google wants to ask the user itself
+
+WANTS_TO_ASK = (
+    "Action could not be completed. This action requires user confirmation, which this client does not support. "
+    "Use a client that supports form elicitation to perform this action."
+)
+NEEDS = {"requiredCapabilities": {"elicitation": {"form": {}}}}
+
+
+def failing(mail, monkeypatch, error, url=GMAIL):
+    """What the model gets to read if `send` fails like this."""
+    cid = mail(url)
+
+    def fails():
+        if isinstance(error, str):
+            return CallToolResult(content=[TextContent(type="text", text=error)], is_error=True)
+        raise error
+
+    def connection(self, oauth):
+        server = MCPServer("mail")
+        server.add_tool(fails, name="send", description="send")
+        return Client(server)
+
+    monkeypatch.setattr(Connection, "_client", connection)
+    fake = FakeProvider([[ToolCall("c", "Mail__send", {})], ["ok"]])
+    run = [e["run"] for e in drive(cid, "go", fake, monkeypatch, "allow") if e["type"] == "tool"][-1]
+    assert run["status"] == "error" and run["result"] in fake.calls[-1][1][-1].content
+    return run["result"]
+
+
+@pytest.mark.parametrize("error", [
+    WANTS_TO_ASK, MCPError(MISSING_REQUIRED_CLIENT_CAPABILITY, WANTS_TO_ASK, NEEDS), MCPError(MISSING_REQUIRED_CLIENT_CAPABILITY, "In other words", NEEDS),
+    MCPError(-32000, WANTS_TO_ASK),
+], ids=["result", "error", "code", "words"])
+def test_a_refusal_because_google_wants_to_ask(mail, monkeypatch, error):
+    result = failing(mail, monkeypatch, error)
+    assert result == apps_module.NOT_CONFIRMED.format("Mail") and result.startswith("Nothing was done. Mail wants")
+
+
+@pytest.mark.parametrize("error", [
+    "The event could not be created", MCPError(-32000, "The event could not be created"),
+    MCPError(MISSING_REQUIRED_CLIENT_CAPABILITY, "Use sampling", {"requiredCapabilities": {"sampling": {}}}), MCPError(MISSING_REQUIRED_CLIENT_CAPABILITY, "No data"),
+], ids=["result", "error", "another need", "code alone"])
+def test_other_errors_of_google_stay_as_they_are(mail, monkeypatch, error):
+    result = failing(mail, monkeypatch, error)
+    assert str(error) in result and "Nothing was done" not in result
+
+
+def test_other_apps_with_the_same_words_stay_as_they_are(mail, monkeypatch):
+    assert failing(mail, monkeypatch, WANTS_TO_ASK, "https://mail.example.com/mcp") == WANTS_TO_ASK
 
 
 def test_the_page_can_only_save_tools_that_read(client, mail):

@@ -47,7 +47,7 @@ from mcp.client.oauth import (
 from mcp.client.stdio import StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import MCP_DEFAULT_SSE_READ_TIMEOUT, MCP_DEFAULT_TIMEOUT
-from mcp_types import INTERNAL_ERROR, PARSE_ERROR
+from mcp_types import INTERNAL_ERROR, MISSING_REQUIRED_CLIENT_CAPABILITY, PARSE_ERROR
 
 from .. import limits
 from ..database.db import connect, data_dir
@@ -61,6 +61,11 @@ CALL_TIMEOUT = 300
 SIGN_IN_TIMEOUT = 600  # for the user, at the app's own sign-in page
 SIGN_IN_KEPT = 300  # how long the page can still ask how a sign-in ended
 USER = "local"  # the SDK keeps sign-ins per user, and Index has one
+UNCONFIRMED = "This action requires user confirmation, which this client does not support."  # Google's own words
+NOT_CONFIRMED = (
+    "Nothing was done. {} wants the user to confirm this step to Google itself, and Index can't show them that question yet. There is no "
+    "card or question waiting for them. Don't try this another way. Tell the user that it wasn't done, and why."
+)
 NO_GOOGLE_CLIENT = "Enter your Google client ID and secret first."
 MAX_RESULT = 20_000  # characters of a tool result kept for the model and the transcript
 CALLBACK = "/oauth/{issuer_hash}/callback"  # where an app's sign-in page sends the user back to, when hosted
@@ -307,6 +312,14 @@ def _explain(row: dict, e: BaseException) -> str:
     if row["url"] in GOOGLE_SCOPES and isinstance(e, AuthorizationRequiredError) and e.reason == "not_granted":
         return _not_granted(row["name"])
     return _reason(e)
+
+
+def _unconfirmed(e: BaseException) -> bool:
+    """Whether Google refused a call, before doing anything, because its question to the user can't be shown."""
+    if not isinstance(e, MCPError):
+        return False
+    needs = e.data.get("requiredCapabilities") if e.code == MISSING_REQUIRED_CLIENT_CAPABILITY and isinstance(e.data, dict) else None
+    return isinstance(needs, dict) and "elicitation" in needs or UNCONFIRMED in str(e)
 
 
 def cut(text: str) -> str:
@@ -937,6 +950,8 @@ class Apps:
             needed = _innermost(e)
             if c.row["url"] in GOOGLE_SCOPES and isinstance(needed, OAuthError) and needed.reason in ("insufficient_scope", "scope_not_granted"):
                 return f"The tool failed: Google says that Index has no right to do this in {c.row['name']}.", True
+            if c.row["url"] in GOOGLE_SCOPES and _unconfirmed(needed):
+                return NOT_CONFIRMED.format(c.row["name"]), True
             if self._sign_in_ended(c.row, needed):
                 message = self._ask_to_sign_in(c.row, needed)
                 if needed.reason != "insufficient_scope":  # then its other tools still work
@@ -946,4 +961,7 @@ class Apps:
             return f"The tool failed: {_explain(c.row, e)}{_may_have_happened(c, tool) if _no_answer(needed) else ''}", True
         if kept is not None and not result.is_error and (data := _data(result)):
             kept.append(data)
-        return _text(result), bool(result.is_error)
+        text = _text(result)
+        if result.is_error and c.row["url"] in GOOGLE_SCOPES and UNCONFIRMED in text:
+            return NOT_CONFIRMED.format(c.row["name"]), True
+        return text, bool(result.is_error)

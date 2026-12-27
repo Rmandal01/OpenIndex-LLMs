@@ -153,7 +153,7 @@ The system prompt lists all of an agent's own and shared memories, and the name 
 Auto review (`core/review.py`) is off by default. When it's on, the agent's own model judges a call before the user is asked, and answers `allow`, or `ask` with a reason for the approval card.
 
 - **What is sent.** A separate request to the agent's model provider with the app, the tool, its full input, the user's rules, and the user's latest 10 messages in the chat, up to 4,000 characters each. The messages are left out if a routine or another agent started the turn: what the user said earlier doesn't permit that work. Tool results and agents' replies aren't sent, though an agent may have put parts of them in the input.
-- **What it never decides.** `run_command`, `read_file` and `write_file` follow only the `execution` setting, and `save_skill` always asks. None of these are sent for review.
+- **What it never decides.** `run_command`, `read_file` and `write_file` follow only the `execution` setting, and `save_skill` always asks. While agents work on their own, saving a shared memory and any change to routines also always ask in a chat with `saw_private` or `saw_outside`, since they take what was read there elsewhere (`only_the_user` in `alone.py`). None of these are sent for review.
 - **Always allow.** A call that would run without asking anyway is reviewed only if there are rules for when to ask. Such a rule wins over "Always allow" and over the rules for what is allowed.
 - **Failures ask.** An error, a timeout (30 seconds), an unreadable answer or a call over 20,000 characters goes to the user.
 
