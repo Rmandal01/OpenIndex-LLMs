@@ -20,7 +20,7 @@ Index is a private desktop workspace for AI models. Bring your own API key for a
 - **Commands on this computer.** Agents can run commands, and read and write files in a workspace folder. **Commands run on your own computer with your access, not in a sandbox:** they start in the workspace folder but can read, change or delete anything you can. You approve each command and file change unless you choose otherwise in Settings, where you can also turn all of this off.
 - **Auto review.** Off by default. When it's on, the agent's own model checks actions that would need your approval against what you asked for and your rules, and asks you only when it isn't sure. It can make mistakes. It never approves commands or file changes. See [Privacy](#privacy) for what it sends.
 - **A sidebar like a messaging app.** A primary agent at the top, and which agents are working or need your approval. Pinned agents as faces, agents in groups, latest message previews and unread dots. Right-click any agent or chat to pin it, mark it as read, open it in a new window, copy its conversation ID, hide it or delete it. Agents can also be edited and moved between groups, and chats renamed.
-- **Apps (MCP).** Connect MCP servers: Notion, Linear, Atlassian, Sentry, Vercel, GitHub, Stripe, a folder on this computer, web pages, or any server by command or URL. Choose which apps each agent can use. Agents ask before every tool call (or not, for tools you always allow or that Auto review lets through), and each call shows in the chat with its input and result.
+- **Apps (MCP).** Connect MCP servers: Notion, Linear, Atlassian, Sentry, Vercel, GitHub, Stripe, Google's apps ([set up once](#connect-google-apps)), a folder on this computer, web pages, or any server by command or URL. Choose which apps each agent can use. Agents ask before every tool call (or not, for tools you always allow or that Auto review lets through), and each call shows in the chat with its input and result.
 - **Windows installer.** `packaging\build.ps1` builds `Index-Setup.exe` (see below).
 - **Search** across every conversation (Ctrl+K), along with commands and agents.
 - **Local and cloud are labelled.** A monitor icon means the model runs on this computer; a cloud icon means messages leave it.
@@ -59,6 +59,19 @@ This opens Index in a tab of your default browser, with the same data and featur
 - **Some shortcuts differ**, because browsers keep Ctrl+N, Ctrl+Shift+N and Ctrl+1 to 9 for themselves. On Windows and Linux, use Alt+N for a new agent, Alt+Shift+N for a new group and Alt+1 to 9 to open an agent. An installed app uses the Ctrl keys. Ctrl+/ lists the right ones.
 - **Tab titles** show the agent or page, not the names of chats and groups, because browsers keep titles in their history.
 
+### Connect Google apps
+
+Index can connect Google Calendar, Gmail, Drive, Docs, Sheets and Slides. Google doesn't let Index register itself, so you first make a client ID. You do this once, for all six.
+
+1. Click your name at the bottom left, choose **Connect apps**, and choose **Connect** next to **Google**. Index shows the steps, with a link to Google's setup page.
+2. Follow them, and make sure **Use this client for an AI-powered agent** is on at Google. Copy the client ID and secret into Index.
+3. Choose **Connect**, sign in at Google and tick every permission. One sign-in covers all six apps. An app that lacks a permission stays off.
+
+- **It works only for your own Google account.** A client made with this personal setup refuses everyone else's.
+- **Changes always ask you.** You can't set those tools to "Always allow", and Auto review doesn't approve them. In Gmail, agents can write drafts but currently can't send them.
+- **What an agent reads goes to its model provider.** Mail and shared documents can also contain hidden instructions meant to trick an agent, so read each approval.
+- **Ending access.** Choose **Disconnect Google**, or remove the last Google app. Index then deletes its sign-in and asks Google to end its access. To be sure, or if Google couldn't be reached, check [your Google account](https://myaccount.google.com/connections).
+
 ### Build the Windows installer
 
 Also needs [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`).
@@ -95,7 +108,7 @@ You can run a private Index on your own Vercel account and use it from any devic
 - **Your data is on Vercel.** Chats are on a private machine in your Vercel account. API keys are kept there in an encrypted file.
 - **It sleeps.** After about 10 minutes without use it stops, unless a reply is running or a routine is due soon. Opening it takes about 5 to 7 seconds then. It wakes up by itself for routines.
 - **It costs money.** You need a Vercel Pro plan. Vercel charges for the time the machine is awake, even when it does nothing, and for storage. Frequent routines keep it awake. Your model providers charge separately.
-- **Apps connect a little differently.** For apps such as Notion and Linear, **Connect** gives you a link to the app's own sign-in page. You have 10 minutes to sign in there. The sign-in is kept in an encrypted file on the machine. Removing the app in Index deletes it, and also asks the service to end it if the service supports that. Backups don't include sign-ins, so after restoring one on a new machine you sign in to each app again. Files, Web pages and other apps that run a command need commands turned on (see below).
+- **Apps connect a little differently.** For apps such as Notion and Linear, **Connect** opens the app's own sign-in page in a new tab. You have 10 minutes to sign in there. The sign-in is kept in an encrypted file on the machine. Removing the app in Index deletes it, and also asks the service to end it if the service supports that. Backups don't include sign-ins, so after restoring one on a new machine you sign in to each app again. Vercel works only in Index on your computer. Files, Web pages and other apps that run a command need commands turned on (see below).
 - **Models on your own computer** can't be reached from there.
 - **Signing out only signs out that browser.** If you think someone copied your session, change the password; that signs out every device. To do that, run `hosted/auth.py` again, replace only `INDEX_PASSWORD_HASH`, and deploy again.
 - **Erasing isn't immediate everywhere.** After you delete chats, up to 7 backups and 3 machine snapshots can still hold them.
