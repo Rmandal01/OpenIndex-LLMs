@@ -1,5 +1,5 @@
 import {
-  AppWindow, BellOff, Blocks, Plus, ChevronsUpDown, CircleAlert, Clock, Copy, EyeOff, FolderInput, FolderPlus, Keyboard, LoaderCircle, LogOut, MoreHorizontal, PanelLeft, Pencil, Pin, PinOff,
+  AppWindow, BellOff, Blocks, Plus, ChevronsUpDown, Clock, Copy, EyeOff, FolderInput, FolderPlus, Keyboard, LoaderCircle, LogOut, MoreHorizontal, PanelLeft, Pencil, Pin, PinOff,
   Plug, Power, ScrollText, Search, Settings2, SquarePen, Star, SunMoon, Trash2, Users, X,
 } from 'lucide-react'
 import { useCallback, useRef, useState } from 'react'
@@ -41,12 +41,14 @@ function Status({ activity, compact = false }: { activity: Conversation['activit
   if (!activity) return null
   const waiting = activity === 'waiting'
   return (
-    <span className={`flex flex-none items-center gap-1 ${compact ? 'text-center text-[11px] leading-tight' : 'text-xs'} ${waiting ? 'font-medium text-fg' : 'text-muted'}`}>
-      {!compact && (waiting ? <CircleAlert size={12} aria-hidden /> : <LoaderCircle size={12} className="motion-safe:animate-spin" aria-hidden />)}
+    <span className={`flex flex-none items-center gap-1 ${compact ? 'text-center text-[11px] leading-tight' : 'text-xs'} ${!waiting ? 'text-muted' : compact ? 'font-medium text-fg' : 'rounded-full bg-fg px-2 py-0.5 font-medium text-bg'}`}>
+      {!compact && !waiting && <LoaderCircle size={12} className="motion-safe:animate-spin" aria-hidden />}
       {waiting ? 'Needs approval' : 'Working'}
     </span>
   )
 }
+
+const Unread = () => <span className="size-2 flex-none rounded-full bg-fg" role="img" aria-label="Unread reply" />
 
 export interface SidebarActions {
   patchAgent: (id: string, patch: { pinned?: boolean; hidden?: boolean; group_name?: string }) => void
@@ -170,20 +172,20 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
       />
     ) : (
       <div key={c.id} onContextMenu={(e) => setMenu(menuAt(e, chatMenu(c)))}
-        className={`group flex h-9 items-center rounded-lg pr-2 hover:bg-line ${openId === c.id ? 'bg-line' : ''}`}>
+        className={`group flex h-9 items-center rounded-lg pr-2 pointer-coarse:h-11 hover:bg-line ${openId === c.id ? 'bg-line' : ''}`}>
         <button className="flex h-full min-w-0 flex-1 items-center gap-2 pl-3 text-left" aria-current={openId === c.id ? 'page' : undefined}
           onClick={() => onView({ page: 'chat', id: c.id, agentId: null })}>
           {members.length > 0 && <span className="flex flex-none -space-x-2.5">{members.map((a) => <Avatar key={a.id} agent={a} size={28} />)}</span>}
           <span className="min-w-0 flex-1 truncate">{label}</span>
           <Status activity={c.activity} />
+          {!!c.unread && <Unread />}
         </button>
         {more(label, chatMenu(c))}
-        {!!c.unread && <span className="ml-1 size-2 flex-none rounded-full bg-fg" role="img" aria-label="Unread reply" />}
       </div>
     )
   }
 
-  const agentRow = (a: Agent, size = 48) => (
+  const agentRow = (a: Agent, size = 40) => (
     <div key={a.id} onContextMenu={(e) => setMenu(menuAt(e, agentMenu(a)))}
       className={`group flex items-center rounded-xl pr-2 hover:bg-line ${openAgentId === a.id ? 'bg-line' : ''}`}>
       <button onClick={() => onAgent(a)} aria-current={openAgentId === a.id ? 'page' : undefined}
@@ -191,12 +193,10 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
         <Avatar agent={a} size={size} />
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-2"><span className="min-w-0 flex-1 truncate font-medium">{a.name}</span><Status activity={activityOf(a)} /></span>
-          {a.label && <span className="block truncate text-xs">{a.label}</span>}
-          <span className="block truncate text-xs text-muted">{a.preview ?? 'No messages yet'}</span>
+          <span className="flex items-center gap-2"><span className="min-w-0 flex-1 truncate text-xs text-muted">{a.preview ?? (a.label || 'No messages yet')}</span>{a.unread && <Unread />}</span>
         </span>
       </button>
       {more(a.name, agentMenu(a))}
-      {a.unread && <span className="ml-1 size-2 flex-none rounded-full bg-fg" role="img" aria-label="Unread reply" />}
     </div>
   )
 
@@ -217,12 +217,19 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
+        <div className="mb-4 grid grid-cols-2 pointer-coarse:mb-0">
+          {navButton('New agent', <Plus size={16} />, () => onView({ page: 'agents', id: null }), view.page === 'agents' && !view.id)}
+          {navButton('New group', <Users size={16} />, act.newGroup)}
+          {navButton('Skills', <ScrollText size={16} />, () => onView({ page: 'skills' }), view.page === 'skills')}
+          {!guest && navButton('Routines', <Clock size={16} />, () => onView({ page: 'routines' }), view.page === 'routines')}
+        </div>
+
         {shown.length > 0 && (
           <section className="mb-4">
-            <div className={`${heading} flex items-center justify-between !pr-2`}>
+            <div className={`${heading} flex items-center justify-between !pr-2 pointer-coarse:items-end`}>
               <h2>Primary agent</h2>
               {/* A real select, laid over its label, so a long list scrolls and works from the keyboard. */}
-              <span className="relative flex items-center gap-1 rounded px-1 focus-within:outline-2 focus-within:outline-muted hover:text-fg">
+              <span className="relative flex items-center gap-1 rounded px-1 pointer-coarse:h-11 pointer-coarse:items-end focus-within:outline-2 focus-within:outline-muted hover:text-fg">
                 {primary ? 'Change' : 'Choose'}<ChevronsUpDown size={12} aria-hidden />
                 <select className="absolute inset-0 w-full opacity-0" aria-label="Primary agent" value={primary?.id ?? ''} onChange={(e) => act.setPrimary(e.target.value || null)}>
                   <option value="">None</option>
@@ -230,7 +237,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
                 </select>
               </span>
             </div>
-            {primary && agentRow(primary, 56)}
+            {primary && agentRow(primary, 48)}
           </section>
         )}
 
@@ -256,13 +263,6 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
           </section>
         ))}
 
-        <div className="mb-4 grid grid-cols-2">
-          {navButton('New agent', <Plus size={16} />, () => onView({ page: 'agents', id: null }), view.page === 'agents' && !view.id)}
-          {navButton('New group', <Users size={16} />, act.newGroup)}
-          {navButton('Skills', <ScrollText size={16} />, () => onView({ page: 'skills' }), view.page === 'skills')}
-          {!guest && navButton('Routines', <Clock size={16} />, () => onView({ page: 'routines' }), view.page === 'routines')}
-        </div>
-
         {groupChats.length > 0 && (
           <section className="mb-4">
             <h2 className={heading}>Groups</h2>
@@ -282,7 +282,8 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
         <button type="button" aria-haspopup="menu" aria-label={`${name}: account and settings`}
           onClick={(e) => {
             const r = e.currentTarget.getBoundingClientRect()
-            setMenu({ x: r.left, y: r.top - 4 - accountMenu.length * 36 - 10, items: accountMenu })
+            const row = matchMedia('(pointer: coarse)').matches ? 44 : 36
+            setMenu({ x: r.left, y: r.top - 4 - accountMenu.length * row - 10, items: accountMenu })
           }}
           className={`flex h-11 w-full items-center gap-3 rounded-lg px-2 hover:bg-line ${view.page === 'settings' ? 'bg-line' : ''}`}>
           <span className="flex size-8 flex-none items-center justify-center rounded-full bg-line text-xs font-semibold" aria-hidden>{initials(name)}</span>

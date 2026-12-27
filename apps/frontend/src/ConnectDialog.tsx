@@ -43,7 +43,10 @@ export function ConnectDialog({ guest, tab, onTab, providers, apps, onChanged, o
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  useEffect(() => dialog.current?.showModal(), [])
+  useEffect(() => {
+    dialog.current?.showModal()
+    dialog.current?.querySelector<HTMLElement>('[aria-selected=true]')?.focus() // not the first tab, which may not be the open one
+  }, [])
   useEffect(() => { void onAppsChanged() }, [onAppsChanged]) // tools and permissions change while agents work
   const [locked, setLocked] = useState<boolean | null>(hosted ? null : false) // null until it's known
   useEffect(() => {
@@ -94,9 +97,9 @@ export function ConnectDialog({ guest, tab, onTab, providers, apps, onChanged, o
         <button className="icon-btn" aria-label="Close" onClick={onClose}><X size={16} /></button>
       </div>
       <div className="px-8 pb-4">
-        <label className="flex h-10 items-center gap-2 rounded-full border border-line px-4 focus-within:border-muted">
+        <label className="flex h-10 items-center gap-2 rounded-full border border-edge px-4 pointer-coarse:h-11 focus-within:border-muted">
           <Search size={16} className="text-muted" />
-          <input autoFocus value={query} onChange={(e) => setQuery(e.target.value)} placeholder={tab === 'models' ? 'Search providers' : 'Search apps'} aria-label="Search"
+          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={tab === 'models' ? 'Search providers' : 'Search apps'} aria-label="Search"
             className="flex-1 bg-transparent placeholder:text-muted" />
         </label>
       </div>
@@ -114,7 +117,7 @@ export function ConnectDialog({ guest, tab, onTab, providers, apps, onChanged, o
                     <span className="flex items-center gap-1.5">{p.name}{p.local ? <Monitor size={12} className="text-muted" aria-label="Local" /> : <Cloud size={12} className="text-muted" aria-label="Cloud" />}</span>
                     <span className={`block text-xs text-muted ${p.managed ? '' : 'truncate'}`}>{p.managed ? <Usage usage={p.usage} /> : p.base_url}</span>
                   </span>
-                  {p.managed ? <span className="text-xs text-muted">Included</span> : <ConfirmButton label={`Remove ${p.name}`} confirm="Remove?" className="btn !h-8 !px-3 text-xs"
+                  {p.managed ? <span className="text-xs text-muted">Included</span> : <ConfirmButton label={`Remove ${p.name}`} confirm="Remove?" className="btn -mr-3 !h-8 !border-transparent !px-3 text-xs text-muted hover:text-fg"
                     onConfirm={() => api.delete(`/providers/${p.id}`).then(onChanged)}>Remove</ConfirmButton>}
                 </div>
               ))}

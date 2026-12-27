@@ -354,8 +354,10 @@ export function App({ initial }: { initial: Initial }) {
       )}
       </div>
       <main className="relative flex min-w-0 flex-1 flex-col" inert={narrow && over}>
+        {/* Keeps text that scrolls from running under the button, on the pages without a header. */}
+        {(narrow || !sidebar) && view.page !== 'chat' && <div className="absolute left-0 right-3 top-0 z-10 h-14 bg-bg" />}
         {(narrow || !sidebar) && (
-          <button ref={showButton} className="icon-btn absolute left-3 top-3 z-10" aria-label="Show sidebar" title="Show sidebar (Ctrl+B)" onClick={toggleSidebar}>
+          <button ref={showButton} className="icon-btn absolute left-3 top-3 z-10 pointer-coarse:left-1 pointer-coarse:top-1.5" aria-label="Show sidebar" title="Show sidebar (Ctrl+B)" onClick={toggleSidebar}>
             <PanelLeft size={16} />
           </button>
         )}

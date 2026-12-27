@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { api, type Agent, type Memory, type Routine } from './api'
 import { Avatar } from './Avatar'
 import { scheduleText } from './format'
-import { ConfirmButton } from './ui'
+import { ConfirmButton, Switch } from './ui'
 
 const here = Intl.DateTimeFormat().resolvedOptions().timeZone
 const when = (iso: string, timeZone = here) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone })
@@ -43,7 +43,7 @@ export function Details({ agent, guest, onEdit, onClose }: { agent: Agent; guest
   }
 
   return (
-    <aside ref={panel} aria-label={`Details of ${agent.name}`} className="flex w-80 flex-none flex-col overflow-y-auto border-l border-line px-5 pb-6 max-md:absolute max-md:inset-0 max-md:w-full max-md:border-0 max-md:bg-bg"
+    <aside ref={panel} aria-label={`Details of ${agent.name}`} className="flex w-80 flex-none flex-col overflow-y-auto border-l border-line px-5 pb-6 @max-3xl:absolute @max-3xl:inset-0 @max-3xl:w-full @max-3xl:border-0 @max-3xl:bg-bg"
       onKeyDown={(e) => {
         if (e.key !== 'Escape') return
         e.preventDefault() // keeps Esc from stopping a reply
@@ -72,10 +72,7 @@ export function Details({ agent, guest, onEdit, onClose }: { agent: Agent; guest
               <p className="text-xs text-muted">{scheduleText(r.schedule)}{r.timezone !== here && ` (${r.timezone})`}</p>
               <p className="text-xs text-muted">{r.paused ? 'Off' : `Next: ${when(r.next_run_at, r.timezone)}`}{r.runs[0]?.status === 'failed' && '. Last run failed'}</p>
             </div>
-            <button type="button" role="switch" aria-checked={!r.paused} aria-label={r.name} onClick={() => void change(api.patch(`/routines/${r.id}`, { paused: !r.paused }))}
-              className={`flex h-6 w-10 flex-none items-center rounded-full border border-muted px-1 ${r.paused ? '' : 'justify-end bg-fg'}`}>
-              <span className={`size-4 rounded-full ${r.paused ? 'bg-muted' : 'bg-bg'}`} />
-            </button>
+            <Switch on={!r.paused} label={r.name} onClick={() => void change(api.patch(`/routines/${r.id}`, { paused: !r.paused }))} />
           </li>
         ))}
       </ul>

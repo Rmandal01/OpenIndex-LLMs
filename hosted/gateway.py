@@ -48,17 +48,18 @@ LOGIN = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign in to Index</title>
 <style>
-  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif }
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: light-dark(#fff, #161616); color: light-dark(#1b1b1b, #ececec) }
-  form { width: min(20rem, calc(100vw - 3rem)); display: grid; gap: .75rem }
-  h1 { font-size: 1.25rem; font-weight: 600; margin: 0 0 .5rem }
-  label { font-size: .875rem }
-  input, button { font: inherit; padding: .625rem .75rem; border-radius: .5rem; border: 1px solid light-dark(#8a8a8a, #6f6f6f); background: transparent; color: inherit }
-  button { background: light-dark(#1b1b1b, #ececec); color: light-dark(#fff, #161616); border-color: transparent; cursor: pointer }
-  :focus-visible { outline: 2px solid light-dark(#1b1b1b, #ececec); outline-offset: 2px }
-  p { margin: 0; font-size: .875rem; color: light-dark(#b3261e, #ff9d94) }
-  small { font-size: .8125rem; margin-top: -.625rem }
-  a { font-size: .875rem; color: inherit }
+  :root { color-scheme: light dark; font-family: 'Geist Variable', Geist, system-ui, sans-serif }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; font-size: .875rem; line-height: 1.5; background: light-dark(#f5f5f5, #101010); color: light-dark(#101010, #f5f5f5) }
+  form { width: min(20rem, calc(100vw - 3rem)); display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem }
+  h1 { font-size: 1.5rem; line-height: 1.3; font-weight: 600; letter-spacing: -.025em; margin: 0 0 1rem }
+  label { font-weight: 500 }
+  input, button { box-sizing: border-box; height: 2.75rem; font: inherit; color: inherit }
+  input { font-size: max(1rem, 16px); padding: 0 .75rem; border-radius: 8px; border: 1px solid light-dark(#878787, #666); background: transparent; margin-bottom: .5rem }
+  button { border: 0; border-radius: 999px; background: light-dark(#101010, #f5f5f5); color: light-dark(#f5f5f5, #101010); margin-top: .5rem; cursor: pointer }
+  :focus-visible { outline: 2px solid light-dark(#5e5e5e, #a3a3a3); outline-offset: 2px }
+  p { margin: 0; color: light-dark(#b3261e, #ff9d94) }
+  small { font-size: .75rem; margin-top: -.375rem; color: light-dark(#5e5e5e, #a3a3a3) }
+  a { color: inherit }
 </style>
 <form method="post" action="/login">
   <h1>Sign in to Index</h1>

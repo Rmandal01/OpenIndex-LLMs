@@ -37,9 +37,9 @@ export function ChatPage(props: ChatProps) {
   const { agent, onEditAgent } = props
   const [details, setDetails] = useState(false)
   return (
-    <div className="flex min-h-0 flex-1">
-      {/* In a narrow window the details lie over the chat, which must not take the focus behind them. */}
-      <div className="flex min-w-0 flex-1 flex-col max-md:[&:has(+aside)]:invisible"><ChatView {...props} details={details} onDetails={() => setDetails(!details)} /></div>
+    <div className="@container flex min-h-0 flex-1">
+      {/* Where there is no room for both, the details lie over the chat, which must not take the focus behind them. */}
+      <div className="flex min-w-0 flex-1 flex-col @max-3xl:[&:has(+aside)]:invisible"><ChatView {...props} details={details} onDetails={() => setDetails(!details)} /></div>
       {agent && details && <Details agent={agent} guest={props.guest} onEdit={() => onEditAgent(agent.id)} onClose={() => setDetails(false)} />}
     </div>
   )
@@ -109,9 +109,9 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
             </p>
           )}
           {agents.length > 0 && (
-            <div className="mt-5 flex flex-wrap justify-center gap-2" role="group" aria-label="Chat with an agent">
+            <div className="mt-5 flex w-full flex-wrap justify-center gap-2" role="group" aria-label="Chat with an agent">
               {agents.map((a) => (
-                <button key={a.id} className={`flex w-24 flex-col items-center gap-1 rounded-2xl border px-2 py-2 hover:bg-line ${a.id === agent?.id ? 'border-fg bg-line' : 'border-line'}`} aria-pressed={a.id === agent?.id}
+                <button key={a.id} className={`flex w-24 flex-col items-center gap-1 rounded-2xl border px-2 py-2 max-sm:w-[max(4.5rem,calc((100%-1.5rem)/4))] max-sm:px-1 hover:bg-line ${a.id === agent?.id ? 'border-fg bg-line' : 'border-line'}`} aria-pressed={a.id === agent?.id}
                   onClick={() => onAgent(a.id === agent?.id ? null : a.id)}><Avatar agent={a} size={56} /><span className="w-full truncate text-center">{a.name}</span></button>
               ))}
             </div>
@@ -243,7 +243,7 @@ const MessageRow = memo(function MessageRow({ message: m, author, last, idle, ca
   draft?: string; onDraft: (id: string, text?: string) => void
 }) {
   const edit = useRef<HTMLButtonElement>(null)
-  const actions = 'flex h-7 items-center opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100'
+  const actions = 'flex h-7 items-center pointer-coarse:h-11 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100'
 
   if (m.role === 'user' && m.source !== 'user') {
     const from = m.source === 'routine' ? `Routine: ${m.source_name ?? 'deleted'}` : `Message from ${m.source_name ?? 'an agent'}`
@@ -286,7 +286,7 @@ const MessageRow = memo(function MessageRow({ message: m, author, last, idle, ca
       <div className="max-sm:col-span-2">
       <ReplyBody text={m.content} tools={m.tools ?? []} />
       {(idle || !last) && (
-        <div className={`mt-2 ${last ? 'flex h-7 items-center' : actions}`}>
+        <div className={`mt-2 ${last ? 'flex h-7 items-center pointer-coarse:h-11' : actions}`}>
           <CopyButton text={m.content} />
           {last && <button className="icon-btn" aria-label="Regenerate" title="Regenerate" disabled={!canSend} onClick={() => onSend({ from: m.id })}><RotateCcw size={14} /></button>}
           <span className="ml-2 truncate text-xs text-muted" title={tokens || undefined}>
@@ -306,7 +306,7 @@ function EditMessage({ draft, onCancel, onSave }: { draft: string; onCancel: () 
   const [text, setText] = useState(draft)
   return (
     <form className="rounded-3xl border border-line bg-raised p-4" onSubmit={(e) => { e.preventDefault(); if (text.trim()) onSave(text) }}>
-      <textarea autoFocus aria-label="Edit message" value={text} onChange={(e) => setText(e.target.value)} className="field-sizing-content max-h-80 w-full resize-none bg-transparent text-[15px]"
+      <textarea autoFocus aria-label="Edit message" value={text} onChange={(e) => setText(e.target.value)} className="field-sizing-content max-h-80 w-full resize-none bg-transparent text-[15px] pointer-coarse:text-base"
         onKeyDown={(e) => {
           if (e.key === 'Escape') { e.preventDefault(); onCancel() } // keeps Esc from stopping a reply
           if (e.key === 'Enter' && !e.shiftKey && !composing(e)) { e.preventDefault(); e.currentTarget.form!.requestSubmit() }
@@ -432,7 +432,7 @@ function Composer({ busy, ready, missing, members, skilled, placeholder, childre
         }}
         onSelect={(e) => { const t = e.currentTarget; setCaret(t.selectionStart === t.selectionEnd ? t.selectionStart : 0) }}
         onBlur={() => setCaret(0)}
-        className="field-sizing-content block max-h-[40vh] w-full resize-none bg-transparent px-4 pb-2 pt-3 text-[15px] placeholder:text-muted"
+        className="field-sizing-content block max-h-[40vh] w-full resize-none bg-transparent px-4 pb-2 pt-3 text-[15px] pointer-coarse:text-base placeholder:text-muted"
         onKeyDown={(e) => {
           if (onListKey(e)) return
           if (e.key === 'Enter' && !e.shiftKey && !composing(e)) { e.preventDefault(); void submit() }
@@ -442,9 +442,9 @@ function Composer({ busy, ready, missing, members, skilled, placeholder, childre
       <div className="flex items-center justify-end gap-2">
         {children}
         {busy ? (
-          <button type="button" aria-label="Stop" title="Stop (Esc)" className="btn btn-primary !w-9 !p-0" onClick={onStop}><Square size={12} fill="currentColor" /></button>
+          <button type="button" aria-label="Stop" title="Stop (Esc)" className="btn btn-primary !w-9 pointer-coarse:!w-11 !p-0" onClick={onStop}><Square size={12} fill="currentColor" /></button>
         ) : (
-          <button aria-label="Send" title={missing ?? 'Send (Enter)'} className="btn btn-primary !w-9 !p-0" disabled={!(ready || missing) || !text.trim()}><ArrowUp size={18} /></button>
+          <button aria-label="Send" title={missing ?? 'Send (Enter)'} className="btn btn-primary !w-9 pointer-coarse:!w-11 !p-0" disabled={!(ready || missing) || !text.trim()}><ArrowUp size={18} /></button>
         )}
       </div>
     </form>

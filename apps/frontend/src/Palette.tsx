@@ -46,7 +46,7 @@ export function Palette({ agents, conversations, actions, onOpen, onAgent, onClo
       <input
         autoFocus role="combobox" aria-expanded aria-controls="palette-list" aria-activedescendant={rows[active] && `row-${rows[active].key}`}
         value={query} placeholder="Search conversations and commands" aria-label="Search conversations and commands"
-        className="w-full border-b border-line bg-transparent px-5 py-4 text-[15px] placeholder:text-muted"
+        className="w-full border-b border-line bg-transparent px-5 py-4 text-[15px] pointer-coarse:text-base placeholder:text-muted"
         onChange={(e) => { setQuery(e.target.value); setAt(0) }}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || e.keyCode === 229) return // accepting typed Japanese or Chinese, not a command

@@ -2,7 +2,7 @@ import { Cloud, Monitor } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { api, hosted, type Agent, type Conversation, type Provider, type Rule, type Settings } from './api'
 import { Avatar } from './Avatar'
-import { ConfirmButton } from './ui'
+import { ConfirmButton, Switch } from './ui'
 
 /** Whether this is an ordinary browser tab and not an app window. */
 export const inTab = () => matchMedia('(display-mode: browser)').matches
@@ -171,7 +171,7 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
   const hiddenChats = conversations.filter((c) => c.hidden && !c.agent_id)
 
   return (
-    <div className="flex-1 overflow-y-auto px-6">
+    <div className="flex-1 scroll-pt-14 overflow-y-auto px-6">
       <div className="mx-auto flex max-w-2xl flex-col gap-10 pb-12 pt-14">
         <h1 className="text-2xl font-semibold tracking-tight">Settings</h1>
 
@@ -186,7 +186,7 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
         </section>
 
         <section>
-          <div className="mb-3 flex items-center justify-between gap-4">
+          <div className="mb-3 flex items-center justify-between gap-x-6 gap-y-3 max-sm:flex-col max-sm:items-start">
             <div>
               <h2 className="font-semibold">Models</h2>
               <p className="text-muted">{settings.execution_locked // only someone else's guest has this
@@ -216,23 +216,23 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
         </section>
 
         <section>
-          <div className="flex items-center justify-between gap-6">
+          <div className="flex items-start justify-between gap-6">
             <div>
               <h2 className="font-semibold">Notifications</h2>
               <p className="text-muted">Shows a desktop notification when an agent finishes or needs approval while you're in another window.</p>
             </div>
-            <button className="btn" role="switch" aria-checked={notifying} aria-label="Notifications" onClick={toggleNotifications}>{notifying ? 'On' : 'Off'}</button>
+            <Switch on={notifying} label="Notifications" onClick={toggleNotifications} />
           </div>
           {failed('notifications')}
         </section>
 
         {!settings.guest && <section>
-          <div className="flex items-center justify-between gap-6">
+          <div className="flex items-center justify-between gap-x-6 gap-y-3 max-sm:flex-col max-sm:items-stretch">
             <label htmlFor="timezone">
               <span className="block font-semibold">Timezone</span>
               <span className="text-muted">Used for the times of new routines.</span>
             </label>
-            <select id="timezone" className="field !w-64 bg-bg" value={timezone} onChange={(e) => save('timezone', { timezone: e.target.value })}>
+            <select id="timezone" className="field bg-bg sm:!w-64" value={timezone} onChange={(e) => save('timezone', { timezone: e.target.value })}>
               {[...new Set([timezone, HERE, 'UTC', ...Intl.supportedValuesOf('timeZone')])].sort().map((z) => <option key={z} value={z}>{z.replaceAll('_', ' ')}</option>)}
             </select>
           </div>
@@ -255,23 +255,23 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
         </fieldset>}
 
         {!settings.guest && !settings.act_alone_locked && <section>
-          <div className="flex items-center justify-between gap-6">
+          <div className="flex items-start justify-between gap-6">
             <div>
               <h2 className="font-semibold">Let agents work on their own</h2>
               <p className="text-muted">When this is on, agents do these things in your Google apps without asking: read, create files and change them in the same chat, write drafts, label mail, add events without guests, and turn on Drive, Docs, Sheets or Slides for themselves. They still ask before anything else there, such as sharing, deleting or inviting people, and once per reply before changing any other file.</p>
             </div>
-            <button className="btn" role="switch" aria-checked={!!settings.act_alone} aria-label="Let agents work on their own" onClick={() => save('alone', { act_alone: !settings.act_alone })}>{settings.act_alone ? 'On' : 'Off'}</button>
+            <Switch on={!!settings.act_alone} label="Let agents work on their own" onClick={() => save('alone', { act_alone: !settings.act_alone })} />
           </div>
           {failed('alone')}
         </section>}
 
         {!settings.guest && <section>
-          <div className="flex items-center justify-between gap-6">
+          <div className="flex items-start justify-between gap-6">
             <div>
               <h2 className="font-semibold">Auto review</h2>
               <p className="text-muted">The agent's model checks each app action and asks you only when it seems needed. It can make mistakes. It never approves commands{!hosted && ' on this computer'} or changes in Google apps.</p>
             </div>
-            <button className="btn" role="switch" aria-checked={!!settings.auto_review} aria-label="Auto review" onClick={() => save('review', { auto_review: !settings.auto_review })}>{settings.auto_review ? 'On' : 'Off'}</button>
+            <Switch on={!!settings.auto_review} label="Auto review" onClick={() => save('review', { auto_review: !settings.auto_review })} />
           </div>
           {failed('review')}
           {settings.auto_review && (

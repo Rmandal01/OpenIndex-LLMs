@@ -238,7 +238,7 @@ export function AppsTab({ apps, query, onChanged, onSignedOut }: { apps: App[]; 
                   </span>
                   {!isGoogle(a) && <button className="icon-btn" aria-label={`Reconnect ${a.name}`} title="Reconnect" disabled={!!busy}
                     onClick={() => run(a.id, () => connect(a, `/apps/${a.id}/connect`, {}))}><RefreshCw size={14} className={busy === a.id ? 'animate-spin' : ''} /></button>}
-                  <ConfirmButton label={`Remove ${a.name}`} confirm="Remove?" className="btn !h-8 !px-3 text-xs"
+                  <ConfirmButton label={`Remove ${a.name}`} confirm="Remove?" className="btn -mr-3 !h-8 !border-transparent !px-3 text-xs text-muted hover:text-fg"
                     onConfirm={() => run(a.id, remove(`/apps/${a.id}`))}>Remove</ConfirmButton>
                 </div>
                 {busy === a.id && signIn && (
@@ -315,9 +315,9 @@ export function AppsTab({ apps, query, onChanged, onSignedOut }: { apps: App[]; 
                     )}
                     {form.transport === 'stdio' && p.custom && (
                       <>
-                        <input required className="field font-mono text-xs" placeholder='npx -y some-mcp-server "C:\My folder"' aria-label="Command"
+                        <input required className="field font-mono text-xs pointer-coarse:text-base" placeholder='npx -y some-mcp-server "C:\My folder"' aria-label="Command"
                           value={form.command} onChange={(e) => setForm({ ...form, command: e.target.value })} />
-                        <textarea rows={2} className="field resize-none font-mono text-xs" aria-label="Environment variables" placeholder={'Environment variables, one per line (optional)\nAPI_KEY=...'}
+                        <textarea rows={2} className="field resize-none font-mono text-xs pointer-coarse:text-base" aria-label="Environment variables" placeholder={'Environment variables, one per line (optional)\nAPI_KEY=...'}
                           value={form.env} onChange={(e) => setForm({ ...form, env: e.target.value })} />
                         <p className="text-xs text-muted">{hosted
                           ? "This runs the command on Index's private Vercel machine, where it can reach your chats and API keys. Only add servers you trust. Environment variables are kept encrypted there."
@@ -325,7 +325,7 @@ export function AppsTab({ apps, query, onChanged, onSignedOut }: { apps: App[]; 
                       </>
                     )}
                     {p.folder && (
-                      <input autoFocus required className="field font-mono text-xs" placeholder={hosted ? '/home/index/files' : 'C:\\Users\\you\\Documents'} aria-label="Folder"
+                      <input autoFocus required className="field font-mono text-xs pointer-coarse:text-base" placeholder={hosted ? '/home/index/files' : 'C:\\Users\\you\\Documents'} aria-label="Folder"
                         value={form.folder} onChange={(e) => setForm({ ...form, folder: e.target.value })} />
                     )}
                     {form.transport === 'http' && (

@@ -36,7 +36,7 @@ export function RoutinesPage({ agents, onOpen }: { agents: Agent[]; onOpen: (age
   }
 
   return (
-    <div className="flex-1 overflow-y-auto px-6">
+    <div className="flex-1 scroll-pt-14 overflow-y-auto px-6">
       <div className="mx-auto flex max-w-3xl flex-col gap-6 pb-12 pt-14">
         <div className="flex flex-wrap items-start gap-x-6 gap-y-3">
           <div className="contents sm:block sm:flex-1">

@@ -67,10 +67,10 @@ export function AgentsPage({ agents, apps, providers, models, id, guest, actAlon
   const save = () => act(async () => (await (saved ? api.put<Agent>(`/agents/${saved.id}`, draft) : api.post<Agent>('/agents', draft))).id)
 
   return (
-    <div className="flex-1 overflow-y-auto px-6">
+    <div className="flex-1 scroll-pt-14 overflow-y-auto px-6">
       <div className="mx-auto flex max-w-5xl flex-col gap-8 pb-12 pt-14">
         <form className="grid items-start gap-10 lg:grid-cols-2" onSubmit={(e) => { e.preventDefault(); void save() }}>
-          <div className="mx-auto aspect-square w-full max-w-md lg:sticky lg:top-8"><Figure agent={draft} editing /></div>
+          <div className="mx-auto aspect-square w-full max-w-md lg:sticky lg:top-14"><Figure agent={draft} editing /></div>
           <div className="flex min-w-0 flex-col gap-6">
             <input required pattern=".*\S.*" title="Give your agent a name" maxLength={80} value={draft.name} onChange={(e) => change({ name: e.target.value })} placeholder="Name your agent" aria-label="Name"
               className="w-full border-b border-line bg-transparent pb-3 text-2xl font-semibold tracking-tight placeholder:text-muted focus:border-muted" />
