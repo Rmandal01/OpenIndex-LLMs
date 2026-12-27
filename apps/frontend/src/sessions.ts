@@ -8,7 +8,7 @@ export interface Session {
   phase: 'loading' | 'idle' | 'thinking' | 'speaking'
   error: string | null
   speaker: string | null // the id of the agent replying now, in a group chat
-  refused: string | null // a message that wasn't saved, for the message box to take back
+  refused: string[] // messages that weren't saved, for the message box to take back
   doubt: 'unread' | 'unclear' | null // it wasn't simply refused: Index ended before the agent read it, or may have it after all
 }
 
@@ -27,7 +27,7 @@ const turns = new Map<string, Following>()
 const listeners = new Set<() => void>()
 let current: string | null = null // the open chat
 let missed = false // its stream was dropped, or not opened, because the tab is hidden
-const EMPTY: Session = { messages: [], pending: [], phase: 'loading', error: null, speaker: null, refused: null, doubt: null }
+const EMPTY: Session = { messages: [], pending: [], phase: 'loading', error: null, speaker: null, refused: [], doubt: null }
 
 function set(id: string, change: Partial<Session>) {
   sessions.set(id, { ...(sessions.get(id) ?? EMPTY), ...change })
@@ -76,17 +76,23 @@ export async function load(id: string, lost = false) {
   const pending = unsaved.filter((m) => working || sending.has(m.id))
   // One that nobody had read is gone if Index was ended abruptly, so it goes back to the message box, if it was written here.
   const gone = unsaved.filter((m) => !pending.includes(m) && unread.delete(m.id)).map((m) => m.content)
-  set(id, { messages, pending, phase: 'idle', ...(first && { error: null }), ...(gone.length && { refused: gone.join('\n\n'), doubt: 'unread' }) })
+  set(id, { messages, pending, phase: 'idle', ...(first && { error: null }), ...back(id, gone, 'unread') })
   const last = messages.at(-1)
   // It may still be being answered, or have failed while nobody followed it: the server knows why.
   if (!lost && !shown.error && (first || last?.role === 'user' || last?.status === 'error')) await watch(id)
 }
 
 /** Puts a text into the chat's message box. */
-export const giveBack = (id: string, text: string) => set(id, { refused: text })
+export const giveBack = (id: string, text: string) => set(id, back(id, [text]))
+
+/** What to change to put these after the texts that the message box hasn't taken yet. */
+function back(id: string, texts: string[], doubt: Session['doubt'] = null): Pick<Session, 'refused' | 'doubt'> {
+  const s = sessions.get(id) ?? EMPTY
+  return { refused: [...s.refused, ...texts], doubt: s.doubt === 'unclear' || !texts.length ? s.doubt : doubt ?? s.doubt }
+}
 
 /** The message box has taken the refused message back. */
-export const tookBack = (id: string) => set(id, { refused: null, doubt: null })
+export const tookBack = (id: string) => set(id, { refused: [], doubt: null })
 
 export const startEmpty = (id: string) => set(id, { messages: [], phase: 'idle' })
 
@@ -178,14 +184,7 @@ function accept(messageId: string, saved: boolean) {
   if (saved) unread.delete(messageId)
 }
 
-const handed = new Map<string, Promise<unknown>>() // for each chat, until its last message was handed over
-
-/** Messages go one after another: sent at once, they could arrive in another order. One that fails lets the next one go. */
-function inOrder(id: string, m: Message): ReturnType<typeof handOver> {
-  const mine = (handed.get(id) ?? Promise.resolve()).then(() => handOver(id, m))
-  handed.set(id, mine)
-  return mine
-}
+const handed = new Map<string, Promise<void>>() // the chats with messages on their way, until the last one has arrived or failed
 
 /**
  * Hands a message to the turn that runs. If the answer gets lost, it asks again: the server counts the same id once.
@@ -214,6 +213,7 @@ async function handOver(id: string, m: Message): Promise<(Error & { status?: num
 /**
  * Sends a message while a turn runs, for the agent to read after the step in progress. If the turn ends first, it starts
  * the next one. Resolves to false if it wasn't sent.
+ * Messages go one after another: sent at once, they could arrive in another order. One that fails lets the next one go.
  */
 async function interject(id: string, model: ModelChoice, content: string): Promise<boolean> {
   const m = message('user', content)
@@ -221,11 +221,19 @@ async function interject(id: string, model: ModelChoice, content: string): Promi
   const drop = () => { if (sessions.has(id)) set(id, { pending: pending().filter((p) => p.id !== m.id) }) }
   sending.add(m.id)
   set(id, { pending: [...pending(), m] })
+  const before = handed.get(id)
+  let next = () => {}
+  const mine = new Promise<void>((resolve) => { next = () => { resolve(); if (handed.get(id) === mine) handed.delete(id) } })
+  handed.set(id, mine)
   try {
-    while (running(id)) {
+    await before
+    // After a wait the chat may have been left, or opened again, so only the server knows whether a turn runs.
+    let unsure = !!before
+    for (;;) {
       await until(() => !running(id) || turns.get(id)?.open !== false) // the server may not know of the turn yet
-      if (!running(id)) break
-      const error = await inOrder(id, m)
+      if (!running(id) && !unsure) break
+      unsure = false
+      const error = await handOver(id, m)
       if (!error) {
         const late = sending.has(m.id) && !running(id) && pending().includes(m) // the turn ended before this answer came
         accept(m.id, false)
@@ -239,18 +247,21 @@ async function interject(id: string, model: ModelChoice, content: string): Promi
       if (error.status !== 409) {
         drop()
         const doubt = !error.status || error.status >= 500 ? 'unclear' : null
-        set(id, { refused: content, doubt, ...(!running(id) && { error: error.message }) })
+        set(id, { ...back(id, [content], doubt), ...(!running(id) && { error: error.message }) })
         throw error
       }
       await until(() => !running(id)) // the turn has just ended
     }
+    drop()
+    const sent = begin(id, model, { content })
+    if (current !== id) leave(id)
+    await until(() => !running(id) || turns.get(id)?.open !== false) // so the next message finds the turn
+    next()
+    return await sent
   } finally {
     sending.delete(m.id)
+    next()
   }
-  drop()
-  const sent = send(id, model, { content })
-  if (current !== id) leave(id)
-  return sent
 }
 
 const message = (role: Message['role'], content: string): Message => ({
@@ -266,7 +277,11 @@ const message = (role: Message['role'], content: string): Message => ({
  * Resolves to false if the turn was refused before anything was saved, or it can't start because another one is running.
  */
 export async function send(id: string, model: ModelChoice, turn: { content?: string; from?: string }): Promise<boolean> {
-  if (running(id)) return turn.content && !turn.from ? interject(id, model, turn.content) : false
+  if (turn.content && !turn.from && (running(id) || handed.has(id))) return interject(id, model, turn.content)
+  return !running(id) && begin(id, model, turn)
+}
+
+async function begin(id: string, model: ModelChoice, turn: { content?: string; from?: string }): Promise<boolean> {
   turns.get(id)?.abort.abort() // a watch that has found no turn yet
   const before = sessions.get(id)?.messages ?? []
   const at = turn.from ? before.findIndex((m) => m.id === turn.from) : -1
@@ -274,7 +289,7 @@ export async function send(id: string, model: ModelChoice, turn: { content?: str
   // The turn is refused if another one has arrived since, which it would delete unseen.
   const seen = before.slice(messages.length).filter((m) => m.source !== 'user').length
   if (turn.content) messages = [...messages, message('user', turn.content)]
-  set(id, { messages, phase: 'thinking', error: null, speaker: null, refused: null, doubt: null })
+  set(id, { messages, phase: 'thinking', error: null, speaker: null })
   let mine: Following | undefined
   try {
     // If the model never answers, a regeneration keeps the old reply.
@@ -285,8 +300,8 @@ export async function send(id: string, model: ModelChoice, turn: { content?: str
     return true
   } catch (e) {
     // An edit goes back to its own form, unless that is gone too.
-    const refused = (!turn.from || mine?.away) && turn.content || null
-    if (sessions.has(id)) set(id, { messages: before, phase: 'idle', error: (e as Error).message, refused })
+    const refused = (!turn.from || mine?.away) && turn.content ? [turn.content] : []
+    if (sessions.has(id)) set(id, { messages: before, phase: 'idle', error: (e as Error).message, ...back(id, refused) })
     return false
   }
 }

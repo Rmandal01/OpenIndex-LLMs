@@ -223,7 +223,7 @@ test('a message whose answer arrives after the turn has ended is shown once', as
     answer({})
     expect(await second).toBe(true)
     expect(get).toHaveBeenCalled()
-    expect(session(id)).toMatchObject({ pending: [], refused: kept ? null : 'Wait', doubt: kept ? null : 'unread' })
+    expect(session(id)).toMatchObject({ pending: [], refused: kept ? [] : ['Wait'], doubt: kept ? null : 'unread' })
     expect(session(id).messages.map((m) => m.content)).toEqual(['Go', 'One', ...(kept ? ['Wait'] : [])])
   }
 })
@@ -236,7 +236,7 @@ test('a message written during a turn that is refused goes back to the message b
   stream([start('r1', null, 'u1'), delta('One')], () => { second = send('no', MODEL, { content: 'More' }).catch((e: Error) => e.message) }, () => {}, [done()])
   await send('no', MODEL, { content: 'Go' })
   expect(await second).toBe('Too long')
-  expect(session('no')).toMatchObject({ refused: 'More', doubt: null, pending: [] })
+  expect(session('no')).toMatchObject({ refused: ['More'], doubt: null, pending: [] })
   expect(post).toHaveBeenCalledTimes(1)
 })
 
@@ -277,20 +277,20 @@ test('a message whose answer got lost is not sent twice', async () => {
   expect(await run(read, post)).toBe(true)
   expect(post).toHaveBeenCalledTimes(1)
   expect(shown(id)).toBe('Go One Order it Ordered |')
-  expect(session(id)).toMatchObject({ refused: null, doubt: null })
+  expect(session(id)).toMatchObject({ refused: [], doubt: null })
 
   id = 'again' // only the second try gets through
   post = lose(1, Object.assign(new Error('Bad gateway'), { status: 502 }))
   expect(await run(() => [], post)).toBe(true)
   expect(post).toHaveBeenCalledTimes(2)
-  expect(session(id)).toMatchObject({ refused: null, doubt: null })
+  expect(session(id)).toMatchObject({ refused: [], doubt: null })
   expect(shown(id)).toBe('Go One Order it |')
 
   id = 'unclear' // none does
   post = lose(9, new Error('Cannot reach'))
   expect(await run(() => [], post)).toBe('Cannot reach')
   expect(post).toHaveBeenCalledTimes(3)
-  expect(session(id)).toMatchObject({ refused: 'Order it', doubt: 'unclear', pending: [] })
+  expect(session(id)).toMatchObject({ refused: ['Order it'], doubt: 'unclear', pending: [] })
   vi.useRealTimers()
 })
 
@@ -321,6 +321,121 @@ test('messages written quickly are handed over one after another, in order', asy
   expect(shown('quick')).toBe('Go One A B C |')
 })
 
+test('messages keep their order when the turn ends while the first one is on its way', async () => {
+  startEmpty('ends')
+  void load('ends') // it's the chat that is open
+  const { post } = server(() => session('ends').messages)
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+  const log: string[] = []
+  let open = true // whether the server has a turn
+  post.mockReset().mockImplementation(async (path, body) => {
+    if (!path.endsWith('/messages')) return null as never
+    const { content } = body as { content: string }
+    if (content === 'A') { open = false; await wait(40) }
+    const taken = open
+    await wait(3)
+    log.push(content + (taken ? '' : ' 409'))
+    if (!taken) throw Object.assign(new Error('No reply is running'), { status: 409 })
+    return null as never
+  })
+  const turn = (id: string, held: Promise<unknown>, before = 0) => vi.mocked(chat).mockImplementationOnce(async (_id, body, signal) => {
+    log.push(`turn ${body.content}`)
+    await wait(before)
+    open = true
+    return (async function* () {
+      yield* play([[start(id, null, `u${id}`), delta(id)]], signal)
+      await held
+      yield* play([[done()]], signal)
+    })()
+  })
+  let end = () => {}
+  turn('r1', wait(20))
+  turn('r2', new Promise<void>((resolve) => { end = resolve }), 10)
+  const first = send('ends', MODEL, { content: 'Go' })
+  const rest = ['A', 'B', 'C'].map((content) => send('ends', MODEL, { content }))
+  await vi.waitFor(() => expect(session('ends').phase).toBe('idle'), { interval: 2 })
+  rest.push(send('ends', MODEL, { content: 'D' })) // no turn runs here just now, but the others were first
+  await vi.waitFor(() => expect(log).toEqual(['turn Go', 'A 409', 'turn A', 'B', 'C', 'D']))
+  end()
+  await first
+  expect(await Promise.all(rest)).toEqual([true, true, true, true])
+})
+
+test('messages that wait their turn are sent, in order, though the user opened another chat or came back', async () => {
+  for (const mode of ['left', 'left, and the turn ends', 'back again']) {
+    startEmpty(mode)
+    void load(mode)
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+    const log: string[] = []
+    let open = true // whether the server has a turn
+    const { post } = server(() => [])
+    post.mockReset().mockImplementation(async (path, body) => {
+      if (!path.endsWith('/messages')) return null as never
+      const { content } = body as { content: string }
+      if (content === 'A' && mode.includes('ends')) open = false
+      const taken = open
+      await wait(10)
+      log.push(content + (taken ? '' : ' 409'))
+      if (!taken) throw Object.assign(new Error('No reply is running'), { status: 409 })
+      return null as never
+    })
+    let end = () => {}
+    const held = new Promise<void>((resolve) => { end = resolve })
+    vi.mocked(watchTurn).mockImplementation(async () => { throw Object.assign(new Error('Not yet'), { status: 404 }) })
+    vi.mocked(chat).mockImplementation(async (_id, { content }, signal) => {
+      log.push(`turn ${content}`)
+      if (open && content !== 'Go') throw Object.assign(new Error('This chat is still busy'), { status: 400 })
+      open = true
+      return (async function* () {
+        yield* play([[start(`r${content}`, null, `u${content}`), delta(content!)]], signal)
+        await held
+        yield* play([[done()]], signal)
+      })()
+    })
+    const first = send(mode, MODEL, { content: 'Go' })
+    await wait(5)
+    const rest = ['A', 'B', 'C'].map((content) => send(mode, MODEL, { content }).catch(() => 'refused'))
+    await wait(2)
+    leave(mode)
+    startEmpty('elsewhere')
+    void load('elsewhere')
+    if (mode === 'back again') {
+      await wait(12)
+      void load(mode)
+    }
+    await vi.waitFor(() => expect(log).toEqual(mode.includes('ends') ? ['turn Go', 'A 409', 'turn A', 'B', 'C'] : ['turn Go', 'A', 'B', 'C']))
+    expect(await Promise.all(rest.slice(1))).toEqual([true, true])
+    end()
+    await first
+    vi.mocked(chat).mockReset()
+    vi.mocked(watchTurn).mockReset()
+  }
+})
+
+test('every message that is refused while nobody looks is kept, in order', async () => {
+  startEmpty('two')
+  const { post } = server(() => session('two').messages)
+  const statuses = [500, 500, 500, 422]
+  post.mockReset().mockImplementation(async () => { throw Object.assign(new Error('No'), { status: statuses.shift() }) })
+  vi.useFakeTimers()
+  let end = () => {}
+  const held = new Promise<void>((resolve) => { end = resolve })
+  vi.mocked(chat).mockImplementationOnce(async (_id, _body, signal) => (async function* () {
+    yield* play([[start('r1', null, 'u1'), delta('One')]], signal)
+    await held
+    yield* play([[done()]], signal)
+  })())
+  const first = send('two', MODEL, { content: 'Go' })
+  const rest = ['A', 'B'].map((content) => send('two', MODEL, { content }).catch(() => 'no'))
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(await Promise.all(rest)).toEqual(['no', 'no'])
+  expect(session('two')).toMatchObject({ refused: ['A', 'B'], doubt: 'unclear', pending: [] })
+  end()
+  await first
+  expect(session('two').refused).toEqual(['A', 'B'])
+  vi.useRealTimers()
+})
+
 test('a message that fails or is never answered lets the next one go', async () => {
   vi.useFakeTimers()
   startEmpty('stuck')
@@ -345,7 +460,7 @@ test('a message that fails or is never answered lets the next one go', async () 
   await vi.advanceTimersByTimeAsync(60000)
   expect(got).toEqual(['Refused', 'Silent', 'Silent', 'Silent', 'Fine'])
   expect(await Promise.all(rest)).toEqual(['Too long', expect.stringContaining('Index'), true])
-  expect(session('stuck')).toMatchObject({ refused: 'Silent', doubt: 'unclear', pending: [{ content: 'Fine' }] })
+  expect(session('stuck')).toMatchObject({ refused: ['Refused', 'Silent'], doubt: 'unclear', pending: [{ content: 'Fine' }] })
   end()
   await first
   vi.useRealTimers()
@@ -360,7 +475,7 @@ test('an unread message is not taken for lost while the turn may still run', asy
     vi.mocked(watchTurn).mockRejectedValueOnce(new Error('Cannot reach'))
     stream([start('r1', null, 'u1'), delta('One')], () => void send(id, MODEL, { content: 'Wait' }), [delta('!')], [delta('!')]) // and then the connection drops
     await send(id, MODEL, { content: 'Go' })
-    expect(session(id)).toMatchObject(activity ? { refused: null, pending: [{ content: 'Wait' }] } : { refused: 'Wait', doubt: 'unread', pending: [] })
+    expect(session(id)).toMatchObject(activity ? { refused: [], pending: [{ content: 'Wait' }] } : { refused: ['Wait'], doubt: 'unread', pending: [] })
   }
 })
 
@@ -369,9 +484,9 @@ test('a message that was accepted but is gone with its Index goes back to the me
   server(() => session('gone').messages.filter((m) => m.content !== 'Lost'))
   stream([start('r1', null, 'u1'), delta('One')], () => void send('gone', MODEL, { content: 'Lost' }), [delta('!')], [delta('!')], () => stop('gone'))
   await send('gone', MODEL, { content: 'Go' })
-  expect(session('gone')).toMatchObject({ refused: 'Lost', doubt: 'unread' })
+  expect(session('gone')).toMatchObject({ refused: ['Lost'], doubt: 'unread' })
   tookBack('gone')
-  expect(session('gone')).toMatchObject({ refused: null, doubt: null })
+  expect(session('gone')).toMatchObject({ refused: [], doubt: null })
   expect(shown('gone')).toBe('Go One!! |')
 })
 
@@ -617,16 +732,16 @@ test('a refused message is kept for the message box', async () => {
   server(() => [])
   refuse(() => { leave('refused'); void load('refused') }) // left, and back before the answer
   expect(await send('refused', MODEL, { content: 'Hi' })).toBe(false)
-  expect(session('refused')).toMatchObject({ error: 'Busy', refused: 'Hi' })
+  expect(session('refused')).toMatchObject({ error: 'Busy', refused: ['Hi'] })
   tookBack('refused')
-  expect(session('refused')).toMatchObject({ error: 'Busy', refused: null })
+  expect(session('refused')).toMatchObject({ error: 'Busy', refused: [] })
 
   refuse() // an edit goes back to its own form
   await send('refused', MODEL, { content: 'Edited', from: 'u1' })
-  expect(session('refused').refused).toBe(null)
+  expect(session('refused').refused).toEqual([])
   refuse(() => { leave('refused'); void load('refused') }) // which is gone here
   await send('refused', MODEL, { content: 'Edited', from: 'u1' })
-  expect(session('refused').refused).toBe('Edited')
+  expect(session('refused').refused).toEqual(['Edited'])
 })
 
 /** A tab with its own storage, on a server that accepts one token. Each answers like the browser does. */
@@ -743,7 +858,7 @@ test('a hidden tab drops its stream, and picks the reply up when shown', async (
   expect(s.useSession('tab')!.pending).toMatchObject([{ content: 'Lost' }])
   vi.mocked(watchTurn).mockRejectedValueOnce(new Error('Not found'))
   show(false)
-  await vi.waitFor(() => expect(s.useSession('tab')).toMatchObject({ phase: 'idle', pending: [], refused: 'Lost', doubt: 'unread' }))
+  await vi.waitFor(() => expect(s.useSession('tab')).toMatchObject({ phase: 'idle', pending: [], refused: ['Lost'], doubt: 'unread' }))
   vi.unstubAllGlobals()
 })
 

@@ -1,5 +1,5 @@
-import { Ban, Calendar, Check, ChevronRight, CircleAlert, CornerDownRight, FileText, LoaderCircle, Mail, Wrench } from 'lucide-react'
-import { Fragment, useId, useLayoutEffect, useRef, useState } from 'react'
+import { Ban, Check, ChevronRight, CircleAlert, CornerDownRight, LoaderCircle, Wrench } from 'lucide-react'
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { api, type ToolRun } from './api'
 import { ConnectCard } from './ConnectCard'
 import { reveal } from './format'
@@ -75,7 +75,7 @@ const MAX_WHY = 200 // also for a document's title
 const LINE = 'flex min-h-7 cursor-pointer rounded-lg aria-expanded:mb-2 [[open]>&]:mb-2 list-none items-center gap-2 text-left text-muted hover:text-fg pointer-coarse:min-h-11'
 
 /** A tool call: a box with Allow and Deny while it waits for the user, otherwise a quiet line. */
-export function ToolCard({ run, onToggle }: { run: ToolRun; onToggle?: (open: boolean) => void }) {
+export function ToolCard({ run }: { run: ToolRun }) {
   const [sent, setSent] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [late, setLate] = useState(false) // it was answered elsewhere, or a message closed it
@@ -104,8 +104,8 @@ export function ToolCard({ run, onToggle }: { run: ToolRun; onToggle?: (open: bo
   }
 
   return (
-    <div data-run={run.id} className={`text-sm ${waiting ? 'my-3 rounded-2xl border border-muted bg-raised' : 'my-1'}`}>
-      <details open={waiting} className="group/tool peer" onToggle={(e) => onToggle?.(e.currentTarget.open)}>
+    <div className={`text-sm ${waiting ? 'my-3 rounded-2xl border border-muted bg-raised' : 'my-1'}`}>
+      <details open={waiting} className="group/tool peer">
         <summary ref={summary} className={waiting ? 'flex cursor-pointer list-none items-center gap-2 px-4 py-2.5' : LINE}>
           <StatusIcon status={run.other_way ? 'stopped' : run.status} />
           <span className="min-w-0 [overflow-wrap:anywhere]"><span className="text-muted">{run.app} ·</span> {reveal(run.tool)}</span>
@@ -163,115 +163,100 @@ function Handoff({ run }: { run: ToolRun }) {
 /** Google's apps that an agent turned on for itself, without a card. */
 const turnedOn = (run: ToolRun) => run.app === 'Index' && run.tool === 'connect_app' && run.status === 'done' && run.alone ? [String(run.args.app), ...(run.also ?? [])] : null
 
-function TurnedOn({ names }: { names: string[] }) {
+function TurnedOn({ names, here }: { names: string[]; here: boolean }) {
   return (
     <p className="my-1 flex gap-2 py-1 text-sm text-muted">
       <Check size={14} className="mt-[3px] flex-none" />
-      <span className="min-w-0 break-words">Turned on {reveal(list(names))}</span>
+      <span className="min-w-0 break-words">{here ? 'Loaded' : 'Turned on'} {reveal(list(names))}{here && ' for this chat'}</span>
     </p>
   )
 }
 
-/** Finished steps in a row: a line for one, and for more a single line that opens to them. */
-function Steps({ runs }: { runs: ToolRun[] }) {
-  const [open, setOpen] = useState(false)
-  const id = useId()
-  const many = runs.length > 1
-  const others = ['Declined', 'Not run', 'Stopped'].map((name) => ({ name: name.toLowerCase(), n: runs.filter((r) => label(r) === name).length })).filter((o) => o.n)
-  const none = others.reduce((sum, o) => sum + o.n, 0) === runs.length // not one was finished
-  const text = none && others.length === 1 ? `${runs.length} steps ${others[0].name}` : [`${runs.length} steps`, ...others.map((o) => `${o.n} ${o.name}`)].join(', ')
+const MADE = ['document', 'spreadsheet', 'presentation']
+
+/** The files a reply made or changed whose address isn't in its text, each once. */
+function filesOf(text: string, tools: ToolRun[]) {
+  const files = new Map<string, { url: string; kind: string; title?: string }>()
+  for (const run of tools) {
+    const file = run.status === 'done' && (run.made ? MADE.includes(run.made.kind) : run.document) && fileOf(run)
+    if (!file || text.includes(file.url.replace(/\/edit$/, ''))) continue
+    const title = [run.document?.title, run.made && run.args.title].find((t) => typeof t === 'string' && t.trim()) as string | undefined
+    files.set(file.url, { ...file, title: title ?? files.get(file.url)?.title })
+  }
+  return [...files.values()]
+}
+
+const READ = /^(list|get|read|search|download|suggest)_/
+const NEW = ['document', 'spreadsheet', 'presentation', 'folder']
+
+/** Says that steps failed or weren't done, since the reply may not. A later step may have been about something else, so it makes none good. */
+export function leftOpen(tools: ToolRun[]): string | null {
+  const open = tools.filter((run) => !run.other_way && !(run.connect && run.status === 'error') && ['error', 'denied', 'stopped'].includes(run.status)) // a connect card that failed stays and says why
+  if (!open.length) return null
+  if (tools.every((run) => run.skipped && !run.connect)) return 'Stopped when you wrote. Nothing was done.'
+  const steps = open.length === 1 ? '1 step' : `${open.length} steps`
+  if (open.every((run) => run.status === 'error')) return `${steps} didn't work`
+  // One that was stopped while it ran may still have had its effect
+  return `${steps} ${open.length === 1 ? "wasn't" : "weren't"} ${open.some((run) => run.status === 'stopped' && !run.skipped) ? 'finished' : 'done'}`
+}
+
+/** What the agent is doing, to follow its name: "Ines is reading your mail". Never a tool's name. */
+export function doing(run: ToolRun): string {
+  const { app, tool } = run
+  const read = READ.test(tool)
+  if (app === 'Gmail') return read ? 'reading your mail' : tool === 'create_draft' ? 'writing a draft' : 'working in Gmail'
+  if (app === 'Google Calendar') return read ? 'looking at your calendar' : tool === 'create_event' ? 'adding an event' : 'working in Google Calendar'
+  if (app === 'Google Drive') {
+    if (tool === 'create_file') return `creating a ${NEW.find((kind) => run.args.contentMimeType === `application/vnd.google-apps.${kind}`) ?? 'file'}`
+    return /^(search|list)_/.test(tool) ? 'looking through your files' : read ? 'reading a file' : 'working in Google Drive'
+  }
+  if (Object.hasOwn(FILES, app)) return `${read ? 'reading' : 'working on'} a ${FILES[app].kind}`
+  if (app !== 'Index') return `working in ${reveal(app)}`
+  return { run_command: 'running a command', read_file: 'reading a file', write_file: 'writing a file', connect_app: 'opening an app', read_skill: 'reading a skill', remember: 'making a note' }[tool] ?? 'working'
+}
+
+/** What a finished reply doesn't show: every step with its tool, input and result, and the model. */
+export function Behind({ id, tools, model }: { id: string; tools: ToolRun[]; model: string }) {
   return (
-    <div data-steps={runs.map((r) => r.id).join(' ')} className="my-1 text-sm">
-      {many && (
-        <button type="button" className={LINE} aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
-          {none ? <Ban size={14} className="flex-none" /> : <Check size={14} className="flex-none" />}{text}
-          <ChevronRight size={14} className={`flex-none motion-safe:transition-transform ${open ? 'rotate-90' : ''}`} />
-        </button>
-      )}
-      {/* One that is open when the next step ends stays in view. */}
-      <div id={id} hidden={many && !open} className={many ? 'ml-[22px]' : ''}>{runs.map((r) => <ToolCard key={r.id} run={r} onToggle={many ? undefined : setOpen} />)}</div>
+    <div id={id} className="mt-2 border-l border-line pl-4">
+      {tools.map((run) => turnedOn(run) ? <TurnedOn key={run.id} names={turnedOn(run)!} here={!!run.app_id} />
+        : isHandoff(run) ? <Handoff key={run.id} run={run} />
+        : <ToolCard key={run.id} run={run} />)}
+      <p className="py-1 text-xs text-muted [overflow-wrap:anywhere]">{model}</p>
     </div>
   )
 }
 
-const MADE = ['document', 'spreadsheet', 'presentation', 'folder', 'file', 'event', 'draft']
+/** A reply as a person would write it: its text, and what needs the user. The steps are in Behind. */
+export function ReplyBody({ text, tools, finished = false }: { text: string; tools: ToolRun[]; finished?: boolean }) {
+  const box = useRef<HTMLDivElement>(null)
+  const focused = useRef(false)
+  useLayoutEffect(() => { // an answered question goes away, which must not drop the focus
+    if (focused.current && document.activeElement === document.body) box.current?.focus()
+  })
+  if (!tools.length) return <Markdown text={text} />
 
-/** Something new in one of the user's apps. */
-function Made({ run }: { run: ToolRun }) {
-  const file = fileOf(run)
-  const Icon = { event: Calendar, draft: Mail }[run.made!.kind] ?? FileText
-  const title = [run.document?.title, run.args.title, run.args.name, run.args.summary, run.args.subject].find((t) => typeof t === 'string' && t.trim()) as string | undefined
-  return (
-    <div className="my-3 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-2xl border border-line px-4 py-3 text-sm">
-      <span className="flex min-w-0 flex-1 items-center gap-3 max-sm:basis-full">
-        <Icon size={16} className="flex-none text-muted" />
-        <span className="min-w-0">
-          <bdi className="block truncate text-fg">{title ? reveal(title).replace(/\n/g, ' ') : `New ${run.made!.kind}`}</bdi>
-          <span className="block text-xs text-muted">{run.app}</span>
-        </span>
-      </span>
-      {file && <a className="btn max-sm:ml-7 pointer-coarse:h-11" href={file.url} target="_blank" rel="noopener noreferrer">Open the {file.kind}</a>}
-    </div>
-  )
-}
-
-type Part = { text: string } | { run: ToolRun } | { steps: ToolRun[] }
-
-/** Whether a call is over and needs nothing from the user. */
-const isQuiet = (run: ToolRun) => !run.connect && !isHandoff(run) && !turnedOn(run) && (!!run.other_way || ['done', 'denied', 'stopped'].includes(run.status))
-
-/** A reply in the order it happened. Quiet steps with no text between them are one part. */
-export function parts(text: string, tools: ToolRun[]): Part[] {
-  const out: Part[] = []
+  const out: ReactNode[] = []
   let pos = 0
   const write = (to: number) => {
-    if (text.slice(pos, to).trim()) out.push({ text: text.slice(pos, to) })
+    if (text.slice(pos, to).trim()) out.push(<Markdown key={`t${pos}`} text={text.slice(pos, to)} />)
     pos = Math.max(pos, to)
   }
   for (const run of tools) {
     write(run.at)
-    const last = out.at(-1)
-    if (!isQuiet(run)) out.push({ run })
-    else if (last && 'steps' in last) last.steps.push(run)
-    else out.push({ steps: [run] })
+    // Only hidden once it is answered, since it still has to tell the page about the new app.
+    if (run.connect) out.push(<div key={run.id} hidden={!['waiting', 'running', 'error'].includes(run.status)}><ConnectCard run={run} /></div>)
+    else if (run.status === 'waiting') out.push(<ToolCard key={run.id} run={run} />)
   }
   write(text.length)
-  return out
-}
-
-/** A reply's text with its tool calls placed where they happened. */
-export function ReplyBody({ text, tools }: { text: string; tools: ToolRun[] }) {
-  const box = useRef<HTMLDivElement>(null)
-  const focused = useRef<string | null>(null) // the step that has the focus
-  useLayoutEffect(() => { // a step that ends may join others in a new line, which must not drop the focus
-    if (!focused.current || document.activeElement !== document.body) return
-    const steps = box.current!.querySelector(`[data-steps~="${CSS.escape(focused.current)}"]`)
-    const line = steps?.querySelector<HTMLElement>(':scope > button, summary')
-    line?.focus()
-  })
-  if (!tools.length) return <Markdown text={text} />
-
-  const made = new Map(tools.flatMap((run) => (run.status === 'done' && run.made && MADE.includes(run.made.kind) ? [[fileOf(run)?.url ?? run.id, run]] : [])))
-  // Each file has one link, after the last step that worked on it.
-  const last = new Map(tools.flatMap((run) => (run.status === 'done' && fileOf(run) ? [[fileOf(run)!.url, run.id]] : [])))
-  const refused = tools.findLast((run) => run.status === 'denied' && !run.connect)
-  const results = (run: ToolRun) => {
-    const file = fileOf(run)
-    const key = file?.url ?? run.id
-    if (file && last.get(key) !== run.id) return null
-    const from = made.get(key)
-    return from ? <Made key={`made-${run.id}`} run={from} /> : file && <FileLink key={`file-${run.id}`} file={file} className="mb-2 ml-[22px] text-sm" />
-  }
   return (
-    <div ref={box} onFocus={(e) => { focused.current = e.target.closest<HTMLElement>('[data-run]')?.dataset.run ?? null }} onBlur={() => { focused.current = null }}>
-      {parts(text, tools).map((part, i) =>
-        'text' in part ? <Markdown key={`t${i}`} text={part.text} />
-          : 'steps' in part ? <Fragment key={part.steps[0].id}><Steps runs={part.steps} />{part.steps.map((run) => run.status === 'done' && results(run))}
-              {part.steps.some((run) => run === refused) && <p className="mb-2 ml-[22px] text-sm text-muted">Not done. Write a message if you want it after all.</p>}</Fragment>
-          : turnedOn(part.run) ? <TurnedOn key={part.run.id} names={turnedOn(part.run)!} />
-          : isHandoff(part.run) ? <Handoff key={part.run.id} run={part.run} />
-          : part.run.connect ? <ConnectCard key={part.run.id} run={part.run} />
-          : <ToolCard key={part.run.id} run={part.run} />)}
+    <div ref={box} tabIndex={-1} className="outline-none" onFocus={(e) => { focused.current = e.target !== e.currentTarget }} onBlur={(e) => { if (e.relatedTarget) focused.current = false }}>
+      {out}
+      {finished && filesOf(text, tools).map((file) => (
+        <p key={file.url} className="mt-2 text-[15px]">
+          <a className="underline [overflow-wrap:anywhere]" href={file.url} target="_blank" rel="noopener noreferrer">{file.title ? <bdi>{reveal(file.title).replace(/\n/g, ' ')}</bdi> : `Open the ${file.kind}`}</a>
+        </p>
+      ))}
     </div>
   )
 }

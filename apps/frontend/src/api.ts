@@ -54,6 +54,7 @@ export interface ToolRun {
   document?: { title: string; others: boolean } // that document; no title: unknown. others: other people may see it
   other_way?: boolean // not run, because Index told the agent a better way. Its status is 'error', but nothing went wrong
   alone?: boolean // it ran without a card, because the user lets agents work on their own
+  app_id?: string // with `alone`: the app was only loaded for this chat, not turned on for the agent
   also?: string[] // more apps that were turned on with the one that connect_app was called for
   made?: { id: string; kind: string } // what it created in a Google app: 'document', 'event' and so on
   can_always_allow?: boolean // false: it asks every time. Missing in older chats

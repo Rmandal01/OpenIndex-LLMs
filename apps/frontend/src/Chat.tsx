@@ -1,4 +1,4 @@
-import { ArrowUp, BookOpen, Bot, CalendarClock, Download, Pencil, RotateCcw, Settings2, Square, SquarePen, Users } from 'lucide-react'
+import { ArrowUp, BookOpen, Bot, CalendarClock, Download, Info, Pencil, RotateCcw, Settings2, Square, SquarePen, Users } from 'lucide-react'
 import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { api, type Agent, type Conversation, type Message, type ModelChoice, type Provider, type Skill } from './api'
@@ -8,7 +8,7 @@ import { Figure, INDEX, type Activity } from './Figure'
 import { download, reveal, toMarkdown } from './format'
 import { ModelPicker, type ModelLists } from './ModelPicker'
 import { load, stop, tookBack, useSession, watch, type Session } from './sessions'
-import { ReplyBody } from './Tools'
+import { Behind, doing as doingNow, leftOpen, ReplyBody } from './Tools'
 import { CopyButton } from './ui'
 
 type Turn = { content?: string; from?: string }
@@ -82,7 +82,7 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
     <Composer
       busy={busy} ready={!!model && session?.phase !== 'loading'} missing={model ? null : providers.length ? 'Choose a model first' : 'Connect a provider first'} members={members} skilled={!!agent || group} placeholder={agent ? `Message ${agent.name}` : group ? 'Message the group, or type @ to pick who answers' : 'Ask anything'}
       warning={approval ? 'Sending this closes the open request without running it.' : signingIn ? 'Sending this cancels the open sign-in.' : null} problem={busy ? problem : null}
-      refused={session?.refused ?? null} doubt={session?.doubt ?? null} onTookBack={() => tookBack(id!)}
+      refused={session?.refused ?? NONE} doubt={session?.doubt ?? null} onTookBack={() => tookBack(id!)}
       onTyping={setTyping} onSend={(content) => submit({ content })} onStop={() => id && stop(id)}
     >
       <ModelPicker providers={providers} models={models} value={model} onChange={onModel} onConnect={onConnect} />
@@ -125,7 +125,8 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
   }
 
   const { messages, pending } = session!
-  const doing = { idle: '', listening: '', thinking: ' is thinking', speaking: ' is replying', waiting: ' is waiting for you' }[activity]
+  const step = tools?.findLast((t) => t.status === 'running' && !t.connect)
+  const doing = !approval && step ? ` is ${doingNow(step)}` : { idle: '', listening: '', thinking: ' is thinking', speaking: ' is replying', waiting: ' is waiting for you' }[activity]
   const figure = 'size-14 flex-none sm:size-18'
   return (
     <>
@@ -175,13 +176,13 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
                 : <span key={a.id} className={`pb-1 ${speaker ? 'order-2 max-sm:hidden' : ''}`}><Avatar agent={a} size={48} /></span>)}
               {/* Stays on the page while empty, so screen readers announce each new speaker. */}
               <p className="order-1 min-w-0 pb-3 text-muted" aria-live="polite" aria-atomic>
-                {speaker && <><span className="text-fg">{speaker.name}</span>{doing}</>}
+                {speaker && <><span className="text-fg">{speaker.name}</span><Doing key={speaker.id} now={doing} atOnce={!!approval} /></>}
               </p>
             </div>
           ) : (
             <div className="flex items-end gap-3 pl-4">
               <div className={figure}><Figure agent={agent ?? INDEX} activity={activity} failed={!!error} /></div>
-              <p className="min-w-0 pb-3 text-muted" aria-live="polite"><span className="text-fg">{(agent ?? INDEX).name}</span>{doing}</p>
+              <p className="min-w-0 pb-3 text-muted" aria-live="polite"><span className="text-fg">{(agent ?? INDEX).name}</span><Doing now={doing} atOnce={!!approval} /></p>
             </div>
           )}
           {composer}
@@ -192,6 +193,22 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
 }
 
 type Author = Pick<Agent, 'name' | 'head' | 'body' | 'hue' | 'mood'>
+
+/** What the agent does now. Steps can take a moment each, so one stays for a second, to be read and read aloud. A question comes at once. */
+function Doing({ now, atOnce }: { now: string; atOnce: boolean }) {
+  const [shown, setShown] = useState(now)
+  const until = useRef(0)
+  const direct = atOnce || !now
+  useEffect(() => {
+    if (now === shown) return
+    const timer = setTimeout(() => {
+      until.current = direct ? 0 : Date.now() + 1000
+      setShown(now)
+    }, direct ? 0 : Math.max(0, until.current - Date.now()))
+    return () => clearTimeout(timer)
+  }, [now, shown, direct])
+  return direct ? now : shown
+}
 
 function Transcript({ messages, pending, agents, self, busy, waiting, canSend, error, onSend }: {
   messages: Message[]; pending: Message[]; agents: Agent[]; self: Author | null; busy: boolean; waiting: boolean; canSend: boolean; error: string | null; onSend: (turn: Turn) => Promise<boolean>
@@ -249,6 +266,8 @@ const MessageRow = memo(function MessageRow({ message: m, author, last, unread, 
   draft?: string; onDraft: (id: string, text?: string) => void
 }) {
   const edit = useRef<HTMLButtonElement>(null)
+  const [behind, setBehind] = useState(false)
+  const behindId = useId()
   const actions = 'flex h-7 items-center pointer-coarse:h-11 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100'
 
   if (m.role === 'user' && m.source !== 'user') {
@@ -285,22 +304,23 @@ const MessageRow = memo(function MessageRow({ message: m, author, last, unread, 
     )
   }
 
-  const tokens = m.output_tokens != null && `${(m.input_tokens ?? 0).toLocaleString()} tokens in, ${m.output_tokens.toLocaleString()} out`
+  const tokens = m.output_tokens != null && `, ${(m.input_tokens ?? 0).toLocaleString()} tokens in, ${m.output_tokens.toLocaleString()} out`
+  const open = leftOpen(m.tools ?? [])
   return (
     <article className="group grid grid-cols-[auto_minmax(0,1fr)] gap-x-3" aria-label={m.agent_name ?? author?.name}>
       <div className="sm:row-span-2">{author ? <Avatar agent={author} size={40} /> : <span className="block size-10 rounded-full bg-line" />}</div>
       <p className="mb-1 truncate font-medium max-sm:self-center">{m.agent_name ?? author?.name}</p>
       <div className="max-sm:col-span-2">
-      <ReplyBody text={m.content} tools={m.tools ?? []} />
+      <ReplyBody text={m.content} tools={m.tools ?? []} finished={idle || !last} />
       {(idle || !last) && (
-        <div className={`mt-2 ${last ? 'flex h-7 items-center pointer-coarse:h-11' : actions}`}>
-          <CopyButton text={m.content} />
+        <div className={`mt-2 ${last || behind || open || m.status !== 'complete' ? 'flex h-7 items-center pointer-coarse:h-11' : actions}`}>
+          {m.content.trim() && <CopyButton text={m.content} />}
           {last && <button className="icon-btn" aria-label="Regenerate" title="Regenerate" disabled={!canSend} onClick={() => onSend({ from: m.id })}><RotateCcw size={14} /></button>}
-          <span className="ml-2 truncate text-xs text-muted" title={tokens || undefined}>
-            {m.model}{m.status === 'stopped' && ', stopped'}{m.status === 'error' && ', incomplete'}
-          </span>
+          <button className="icon-btn" aria-label="Details of this reply" title="Details" aria-expanded={behind} aria-controls={behindId} onClick={() => setBehind(!behind)}><Info size={14} /></button>
+          <span className="ml-2 text-xs text-muted">{[m.status === 'stopped' ? 'Stopped' : m.status === 'error' && 'Incomplete', open].filter(Boolean).join(', ')}</span>
         </div>
       )}
+      {behind && (idle || !last) && <Behind id={behindId} tools={m.tools ?? []} model={`${m.model ?? ''}${tokens || ''}`} />}
       </div>
     </article>
   )
@@ -345,13 +365,15 @@ export function mentionAt<T extends { name: string }>(text: string, caret: numbe
   return matches.length ? { start: found.index, matches } : null
 }
 
+const NONE: string[] = []
+
 function Composer({ busy, ready, missing, warning, problem, members, skilled, placeholder, children, refused, doubt, onTookBack, onTyping, onSend, onStop }: {
   busy: boolean; ready: boolean; missing: string | null; members: Agent[]; skilled: boolean; placeholder: string; children: React.ReactNode
   warning: string | null; problem: string | null // what sending does now, and why the last message wasn't sent
-  refused: string | null; doubt: Session['doubt']; onTookBack: () => void
+  refused: string[]; doubt: Session['doubt']; onTookBack: () => void
   onTyping: (typing: boolean) => void; onSend: (text: string) => Promise<boolean>; onStop: () => void
 }) {
-  const [text, setText] = useState(refused ?? '')
+  const [text, setText] = useState(refused.join('\n\n'))
   const input = useRef<HTMLTextAreaElement>(null)
   const [caret, setCaret] = useState(0)
   const [at, setAt] = useState(0)
@@ -369,16 +391,18 @@ function Composer({ busy, ready, missing, warning, problem, members, skilled, pl
   const options = mention && mention.start !== closed ? mention.matches : []
   const active = Math.min(at, options.length - 1)
   useEffect(() => { document.getElementById(`${listId}-${active}`)?.scrollIntoView({ block: 'nearest' }) }, [listId, active])
-  const back = useRef('') // the messages put back last
-  /** Puts a message that wasn't sent back, before what was typed since and after those put back earlier. Returns the text then. */
-  const giveBack = (sent: string) => {
-    const now = input.current?.value ?? ''
-    if (`\n\n${now}\n\n`.includes(`\n\n${sent}\n\n`)) return now
-    const earlier = back.current && now.startsWith(back.current) ? back.current : ''
-    back.current = earlier ? `${earlier}\n\n${sent}` : sent
-    const next = earlier ? back.current + now.slice(earlier.length) : now.trim() ? `${sent}\n\n${now}` : sent
-    setText(next)
-    return next
+  const back = useRef(text) // the messages put back last
+  /** Puts messages that weren't sent back, before what was typed since and after those put back earlier. Returns the text then. */
+  const giveBack = (messages: string[]) => {
+    let now = input.current?.value ?? ''
+    for (const sent of messages) {
+      if (`\n\n${now}\n\n`.includes(`\n\n${sent}\n\n`)) continue
+      const earlier = back.current && now.startsWith(back.current) ? back.current : ''
+      back.current = earlier ? `${earlier}\n\n${sent}` : sent
+      now = earlier ? back.current + now.slice(earlier.length) : now.trim() ? `${sent}\n\n${now}` : sent
+    }
+    setText(now)
+    return now
   }
   const [doubted, setDoubted] = useState<{ text: string; doubt: Session['doubt'] } | null>(null) // the text with that message in it, until it changes
   useLayoutEffect(() => { input.current!.setSelectionRange(text.length, text.length) }, []) // to go on typing there
@@ -386,7 +410,7 @@ function Composer({ busy, ready, missing, warning, problem, members, skilled, pl
   const note = text.trim() && (warning ?? (doubted?.text === text ? DOUBT[doubted.doubt!] : null))
   useEffect(() => onTyping(typing), [typing, onTyping])
   useEffect(() => { // it may have been sent from a page that is gone, so submit can't always do this
-    if (!refused) return
+    if (!refused.length) return
     const next = giveBack(refused)
     if (doubt) setDoubted({ text: next, doubt })
     onTookBack()
@@ -406,7 +430,7 @@ function Composer({ busy, ready, missing, warning, problem, members, skilled, pl
     setDoubted(null)
     setCaret(0)
     setClosed(null)
-    if (!(await onSend(sent))) giveBack(sent) // nothing was saved
+    if (!(await onSend(sent))) giveBack([sent]) // nothing was saved
   }
 
   const pick = (chosen: Mention) => {
