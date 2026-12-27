@@ -38,5 +38,5 @@ export function Figure({ agent, activity = 'idle', failed = false, editing = fal
   if (graphics() === 'none' || (graphics() === 'still' && !editing)) {
     return <div role="img" aria-label={label} className={`size-full ${activity === 'thinking' || activity === 'speaking' ? 'waiting' : ''}`}><Picture look={agent} /></div>
   }
-  return <LiveVisi visi={visi} label={label} />
+  return <LiveVisi key={hue} visi={visi} label={label} /> // a new visi needs a canvas of its own, as the old one's is given up
 }

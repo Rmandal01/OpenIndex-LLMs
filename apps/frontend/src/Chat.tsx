@@ -9,7 +9,7 @@ import { Figure, INDEX, type Activity } from './Figure'
 import { download, excerpt, reveal, toMarkdown } from './format'
 import { ModelPicker, type ModelLists } from './ModelPicker'
 import { foundRunning, keyOf, load, stop, tookBack, useSession, watch, type Session } from './sessions'
-import { tooSoon } from './NeedsOk'
+import { guardQuestions, tooSoon } from './NeedsOk'
 import { Behind, hasBody, leftOpen, ReplyBody, workingOn } from './Tools'
 import { CopyButton } from './ui'
 
@@ -323,6 +323,9 @@ function Transcript({ messages, pending, agents, self, busy, ready, working, wor
     held.current = box.current.scrollTop
     follow.current = false
   })
+
+  const asking = all.some((m) => m.tools?.some((t) => t.status === 'waiting'))
+  useEffect(() => { if (asking) return guardQuestions(box.current!) }, [asking])
 
   const now = working || (typing && !written ? 'Thinking' : '')
   const line = now && <WorkingLine now={now} worker={worker} />

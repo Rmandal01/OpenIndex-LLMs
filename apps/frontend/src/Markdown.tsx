@@ -1,10 +1,10 @@
-import { memo, useRef, type ComponentProps } from 'react'
+import { memo, useRef, type ComponentProps, type ReactNode } from 'react'
 import ReactMarkdown, { type ExtraProps } from 'react-markdown'
 import rehypeHighlight from 'rehype-highlight'
 import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
-import { normalizeMath } from './format'
+import { normalizeMath, reveal } from './format'
 import { Link } from './Link'
 import { CopyButton } from './ui'
 
@@ -50,20 +50,29 @@ const words = () => function walk(parent: Parent) {
     return [n]
   })
 }
-const PLUGINS = [rehypeKatex, rehypeHighlight]
+/** Some 2,000 elements in each other, from quotes or a formula, crash the browser's tab. */
+const shallow = () => (tree: Parent) => {
+  const check = (parent: Parent, depth: number) => {
+    if (depth > 500) throw new Error('Nested too deep')
+    for (const n of parent.children) if ('children' in n) check(n, depth + 1)
+  }
+  check(tree, 0)
+}
+const PLUGINS = [rehypeKatex, shallow, rehypeHighlight]
 const MOST = 6000 // characters whose words fade in; more would make each step slow
 
 /** `coming`: the text is being written while the user watches. */
 export const Markdown = memo(function Markdown({ text, coming = false }: { text: string; coming?: boolean }) {
-  return (
-    <div className="prose">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, [remarkMath, { singleDollarTextMath: false }]]}
-        rehypePlugins={coming && text.length < MOST ? [...PLUGINS, words] : PLUGINS}
-        components={components}
-      >
-        {normalizeMath(text)}
-      </ReactMarkdown>
-    </div>
-  )
+  let shown: ReactNode
+  try { // Called, not rendered, to catch what it throws, also by itself at thousands of nested quotes: the page would go blank.
+    shown = ReactMarkdown({
+      remarkPlugins: [remarkGfm, [remarkMath, { singleDollarTextMath: false }]],
+      rehypePlugins: coming && text.length < MOST ? [...PLUGINS, words] : PLUGINS,
+      components,
+      children: normalizeMath(text),
+    })
+  } catch {
+    shown = <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{reveal(text)}</p>
+  }
+  return <div className="prose">{shown}</div>
 })

@@ -47,6 +47,18 @@ test("a formula can't make a link", () => {
   expect(renderToStaticMarkup(createElement(Markdown, { text: '$$\\href{https://evil.example}{x}$$' }))).not.toContain('<a ')
 })
 
+test("a text that can't be formatted is shown as it is, without links", () => {
+  const html = (depth: number) => renderToStaticMarkup(createElement(Markdown, { text: `${'> '.repeat(depth)}hello\n[it](https://example.com/a)` }))
+  expect(html(100).match(/<blockquote/g)).toHaveLength(100)
+  for (const deep of [html(600), html(5000)]) { // too deep for a browser, and for the parser
+    expect(deep).toContain('hello\n[it](https://example.com/a)</p>')
+    expect(deep).not.toMatch(/<a |<blockquote/)
+  }
+  const formula = (depth: number) => renderToStaticMarkup(createElement(Markdown, { text: `$$${'\\sqrt{'.repeat(depth)}x${'}'.repeat(depth)}$$` }))
+  expect(formula(10)).toContain('katex')
+  expect(formula(300)).not.toContain('katex')
+}, 30_000) // seconds on a busy computer
+
 test('while a reply comes in, each word can fade in, and the text and its links stay the same', () => {
   const text = 'See **the big plan** in [my notes](https://example.com/a), `a b`.\n\n- one two\n\n$$x^2$$'
   const html = (coming: boolean) => renderToStaticMarkup(createElement(Markdown, { text, coming }))
