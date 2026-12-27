@@ -12,6 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .. import limits
 from ..database.db import connect, data_dir
 from ..providers.base import Tool
 from .apps import MAX_RESULT, cut
@@ -19,6 +20,7 @@ from .context import Context
 
 RUN_COMMAND = "run_command"
 TIMEOUT = 120
+LOCKED = "The owner of this Index has turned commands off."
 MAX_BYTES = MAX_RESULT * 4  # enough for MAX_RESULT characters of UTF-8
 
 
@@ -44,6 +46,8 @@ TOOLS = [
 
 def execution() -> str:
     """The user's setting: 'ask', 'always' or 'never'. Anything else counts as 'ask'."""
+    if limits.current.limited:
+        return "never"
     with connect() as db:
         row = db.execute("SELECT value FROM settings WHERE key = 'execution'").fetchone()
     value = json.loads(row["value"]) if row else "ask"
@@ -76,7 +80,7 @@ def needs_approval(name: str, args: dict) -> bool:
 
 async def call(name: str, args: dict, ctx: Context) -> tuple[str, bool]:
     if execution() == "never":  # it may have been turned off while the agent was replying
-        return "The user has turned off access to this computer", True
+        return LOCKED if limits.current.limited else "The user has turned off access to this computer", True
     tool = next(t for t in TOOLS if t.name == name)
     for field in tool.schema["required"]:
         if not isinstance(args.get(field), str) or (field != "content" and not args[field].strip()):

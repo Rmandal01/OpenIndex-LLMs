@@ -1,6 +1,7 @@
 import { Cloud, Monitor } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { api, hosted, type Agent, type Conversation, type Provider, type Rule, type Settings } from './api'
+import { COMMANDS_LOCKED } from './AppsTab'
 import { Avatar } from './Avatar'
 import { ConfirmButton } from './ui'
 
@@ -239,10 +240,10 @@ export function SettingsPage({ settings, providers, agents, conversations, theme
 
         <fieldset>
           <legend className="font-semibold">{hosted ? "Commands on Index's machine" : 'Commands on this computer'}</legend>
-          <p className="mb-3 text-muted">Lets agents run commands and work with files in their workspace folder. {hosted
+          <p className="mb-3 text-muted">Lets agents run commands and work with files in their workspace folder. {settings.execution_locked ? '' : hosted
             ? 'If you turn on commands or local apps, a harmful one can read your chats, pretend to be Index, and see what you type, including new API keys. Turning them off again may not undo that.'
             : 'A command can reach the whole computer, not only that folder.'}</p>
-          {EXECUTION.filter(([value]) => !hosted || value !== 'always').map(([value, label, detail]) => (
+          {settings.execution_locked ? <p>{COMMANDS_LOCKED}</p> : EXECUTION.filter(([value]) => !hosted || value !== 'always').map(([value, label, detail]) => (
             <label key={value} className="flex cursor-pointer items-start gap-3 py-1.5">
               <input type="radio" name="execution" className="mt-0.5 size-4 flex-none accent-current" checked={execution === value}
                 onChange={() => (value === 'always' ? setConfirming(true) : save('execution', { execution: value }))} />

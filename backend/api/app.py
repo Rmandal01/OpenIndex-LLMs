@@ -21,12 +21,17 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator
 from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from ..core.apps import GOOGLE_SCOPES, AppError, Apps, SignIn, delete_secret, google_client, save_secret
+from .. import limits
+from ..core import computer, connect_app
+from ..core.apps import (
+    CONSENT, GOOGLE_SCOPES, AppError, Apps, SignIn, delete_secret, google_client, has_consent, included_ai, offered_google, save_consent, save_secret,
+)
 from ..core.chat import TurnError
 from ..core.routines import Scheduler
 from ..core.runs import Runs
 from ..database.db import connect, data_dir, migrate
-from ..providers import registry
+from ..limits import Limits
+from ..providers import registry, shared
 from ..providers.base import ProviderError
 from . import hosted as hosting
 from . import memory, review, routines, skills
@@ -91,6 +96,16 @@ class ConnectIn(BaseModel):
 class GoogleClientIn(BaseModel):
     client_id: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
     client_secret: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
+
+
+class ConsentIn(BaseModel):
+    version: int
+    apps: list[str]  # the names of those on offer, as the page got them, like `ai`
+    ai: str | None = None
+
+
+class BrowserIn(BaseModel):
+    browser: Browser = ""
 
 
 class SignInCallback(BaseModel):
@@ -205,6 +220,7 @@ class Hosted:
 
     hosts: list[str]  # the names this server is reached by
     secret_key: str = field(repr=False)  # opens the file with the API keys; at least 32 characters
+    limits: Limits = Limits(limited=True)  # what isn't allowed on purpose, isn't
 
 
 class RequireToken:
@@ -228,6 +244,8 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
 
         keys.install(data_dir() / "keys.bin", hosted.secret_key)
     migrate()
+    limits.start(hosted.limits if hosted else Limits())
+    shared.set_up(limits.current.provider)
     if hosted:  # commands are off until the user allows them, also if the data comes from a local Index
         with connect() as db:
             db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('execution', '\"never\"')")
@@ -278,6 +296,8 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
     # Providers
 
     def provider_out(row: dict) -> dict:
+        if row["id"] == shared.SHARED and (p := limits.current.provider):
+            return {**row, "base_url": p.base_url, "local": False, "managed": True, "default_model": p.first_model, "usage": shared.usage()}
         return {**row, "local": registry.is_local(row["base_url"])}
 
     @api.get("/presets")
@@ -290,6 +310,8 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
 
     @api.post("/providers")
     async def add_provider(p: ProviderIn) -> dict:
+        if shared.only_shared():
+            raise HTTPException(400, shared.ONLY_SHARED)
         try:
             url = registry.check_url(p.base_url.strip())
         except ValueError as e:
@@ -316,6 +338,8 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
     @api.delete("/providers/{pid}")
     def delete_provider(pid: str) -> None:
         one("SELECT id FROM providers WHERE id = ?", pid)
+        if pid == shared.SHARED:
+            raise HTTPException(400, "The owner of this Index provides this one, so it can't be removed.")
         registry.delete_key(pid)
         run("DELETE FROM providers WHERE id = ?", pid)
 
@@ -596,14 +620,57 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
     # The client that the user made at Google, for Google's apps. The secret is never sent back
 
     @api.get("/google-client")
-    def get_google_client() -> dict:
+    async def get_google_client() -> dict:
+        names = {url: name for name, url in connect_app.APPS.items()}
         try:
-            return {"client_id": google_client().get("client_id", ""), "redirect_uri": apps.google_redirect_uri()}
+            client = {"client_id": google_client().get("client_id", ""), "redirect_uri": apps.google_redirect_uri()}
         except KeyringError as e:
             raise HTTPException(500, "Your system's credential store can't be read") from e
+        if limits.current.google_client:
+            client["managed"] = True
+        if limits.current.limited:  # the ones on offer, by name
+            client["apps"] = [names.get(url, url) for url in offered_google()]
+            client["consent"] = {"version": CONSENT, "ai": included_ai(), "agreed": has_consent()}
+        if client["client_id"]:
+            google = await apps.google_status()
+            client["google"] = {**google, "missing": [names.get(url, url) for url in google["missing"]]}
+        return client
+
+    @api.post("/google-consent")
+    async def agree_to_google(c: ConsentIn) -> dict:
+        """The user agreed to the page's text about Google, in this version, with these apps and this AI."""
+        now = await get_google_client()
+        if c.version != CONSENT or c.ai != included_ai() or set(c.apps) != set(now.get("apps", [])):
+            raise HTTPException(400, "This text has changed. Reload the page and read it again.")
+        save_consent()
+        return await get_google_client()
+
+    @api.post("/google")
+    async def connect_google(b: BrowserIn) -> dict:
+        """One sign-in for all of Google's apps on offer. Hosted, the page goes on as with any app's sign-in."""
+        try:
+            sign_in = await apps.connect_google(b.browser)
+        except AppError as e:
+            raise HTTPException(400, str(e)) from e
+        except KeyringError as e:
+            raise HTTPException(500, "Your system's credential store can't be read") from e
+        return {"sign_in": sign_in} if sign_in else {}
+
+    @api.delete("/google")
+    async def disconnect_google() -> dict:
+        """Removes all of Google's apps and the sign-in."""
+        for row in rows("SELECT id, url FROM apps"):
+            if row["url"] in GOOGLE_SCOPES:
+                remove_app(row["id"])
+        try:
+            return {"access_left": await apps.disconnect_google()}
+        except Exception:  # noqa: BLE001 - as in delete_app
+            return {"access_left": True}
 
     @api.put("/google-client")
     async def put_google_client(c: GoogleClientIn) -> dict:
+        if limits.current.google_client:
+            raise HTTPException(400, "The owner of this Index has set up Google for you, so there is nothing to enter here.")
         if not c.client_id or not c.client_secret:
             raise HTTPException(400, "Enter both the client ID and the client secret.")
         if not c.client_id.endswith(".apps.googleusercontent.com"):
@@ -612,7 +679,7 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
             await apps.set_google_client(c.client_id, c.client_secret)
         except KeyringError as e:
             raise HTTPException(500, "Your system's credential store refused the client, so it wasn't saved") from e
-        return get_google_client()
+        return await get_google_client()
 
     @api.post("/apps/{aid}/connect")
     async def reconnect_app(aid: str, b: ConnectIn | None = None) -> dict:
@@ -635,23 +702,29 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
             c.row["always_allow"] = names
         return app_out(one("SELECT * FROM apps WHERE id = ?", aid))
 
-    @api.delete("/apps/{aid}")
-    async def delete_app(aid: str) -> None:
-        row = one("SELECT * FROM apps WHERE id = ?", aid)
-        apps.cancel_sign_ins(lambda s: s.row["id"] == aid)
-        apps.challenges.pop(aid, None)
-        await apps.close(aid)
-        if row["auth"] == "oauth":
-            try:
-                await apps.sign_out(row)
-            except Exception:  # noqa: BLE001 - the server may be unreachable; the local tokens are still removed
-                pass
+    def remove_app(aid: str) -> None:
         delete_secret(aid)
         with connect() as db:
             for agent in db.execute("SELECT id, apps FROM agents WHERE apps LIKE ?", (f'%"{aid}"%',)).fetchall():
                 kept = [x for x in json.loads(agent["apps"]) if x != aid]
                 db.execute("UPDATE agents SET apps = ? WHERE id = ?", (json.dumps(kept), agent["id"]))
             db.execute("DELETE FROM apps WHERE id = ?", (aid,))
+
+    @api.delete("/apps/{aid}")
+    async def delete_app(aid: str) -> dict:
+        """`access_left` says that the sign-in is gone here, but the app's side may still have it."""
+        row = one("SELECT * FROM apps WHERE id = ?", aid)
+        apps.cancel_sign_ins(lambda s: s.row["id"] == aid)
+        apps.challenges.pop(aid, None)
+        await apps.close(aid)
+        remove_app(aid)  # before the sign-in: of two apps that are removed at once, the second one ends it
+        left = False
+        if row["auth"] == "oauth":
+            try:
+                left = await apps.sign_out(row)
+            except Exception:  # noqa: BLE001 - the server may be unreachable; the local tokens are still removed
+                left = True
+        return {"access_left": left}
 
     @api.post("/approvals/{call_id}")
     def approve(call_id: str, d: Decision) -> None:
@@ -663,10 +736,15 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
     @api.get("/settings")
     def get_settings() -> dict:
         saved = {r["key"]: json.loads(r["value"]) for r in rows("SELECT key, value FROM settings")}
-        return {"name": getpass.getuser(), **saved}
+        locked = {"execution": "never", "execution_locked": True} if limits.current.limited else {}
+        if shared.only_shared():
+            locked["providers_locked"] = True
+        return {"name": limits.current.user_name or getpass.getuser(), **saved, **locked}
 
     @api.patch("/settings")
     def set_settings(s: Settings) -> None:
+        if limits.current.limited and s.execution in ("ask", "always"):
+            raise HTTPException(400, computer.LOCKED)
         if hosted and s.execution == "always":
             raise HTTPException(400, "A hosted Index always asks before it runs a command")
         with connect() as db:

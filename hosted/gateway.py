@@ -9,6 +9,7 @@ import logging
 import re
 import time
 from collections.abc import AsyncIterator, Coroutine, Mapping
+from html import escape
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -56,12 +57,14 @@ LOGIN = """<!doctype html>
   button { background: light-dark(#1b1b1b, #ececec); color: light-dark(#fff, #161616); border-color: transparent; cursor: pointer }
   :focus-visible { outline: 2px solid light-dark(#1b1b1b, #ececec); outline-offset: 2px }
   p { margin: 0; font-size: .875rem; color: light-dark(#b3261e, #ff9d94) }
+  small { font-size: .8125rem; margin-top: -.625rem }
   a { font-size: .875rem; color: inherit }
 </style>
 <form method="post" action="/login">
   <h1>Sign in to Index</h1>
-  <label for="name">Name, if you were invited</label>
-  <input id="name" name="name" autocomplete="username" autocapitalize="none" spellcheck="false" autofocus>
+  <label for="name">Name from your invitation</label>
+  <small id="hint">Leave this empty if this Index is your own</small>
+  <input id="name" name="name" aria-describedby="hint" autocomplete="username" autocapitalize="none" spellcheck="false" autofocus>
   <label for="password">Password</label>
   <input id="password" name="password" type="password" autocomplete="current-password" required>
   <!--error-->
@@ -163,9 +166,9 @@ def privacy_page() -> str | None:
     return None if "[[" in text else text  # which marks what is still open in a draft
 
 
-def login_page(error: str = "", status: int = 200) -> HTMLResponse:
+def login_page(error: str = "", status: int = 200, name: str = "") -> HTMLResponse:
     text = f'<p role="alert">{error}</p>' if error else ""
-    page = LOGIN.replace("<!--error-->", text)
+    page = LOGIN.replace("<!--error-->", text).replace('name="name"', f'name="name" value="{escape(name)}"')
     if privacy_page():
         page = page.replace("<!--privacy-->", '<a href="/privacy">What happens with your data</a>')
     return HTMLResponse(page, status, {"Content-Security-Policy": LOGIN_CSP})
@@ -236,10 +239,10 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
     tries, people = Tries(config, cloud), People(cloud)
     indexes = {"": Lifecycle(config, cloud, http)}  # by the person's id; the owner has none
 
-    def index_of(id: str) -> Lifecycle:
-        if id not in indexes:
-            indexes[id] = Lifecycle(config.of(id, ""), cloud.person(id), http)
-        return indexes[id]
+    def index_of(whose: Config) -> Lifecycle:
+        if whose.id not in indexes:
+            indexes[whose.id] = Lifecycle(whose, cloud.person(whose.id), http)
+        return indexes[whose.id]
 
     async def known(request: Request) -> Config | None:
         """Whose session this is. Raises if a friend's record can't be read; the owner's sign-in needs none."""
@@ -248,7 +251,7 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
         if cookie.count(".") == 2:
             if not (person := await people.get(cookie.partition(".")[0])):
                 return None
-            mine = config.of(person.id, person.password_hash)
+            mine = config.of(person.id, person.password_hash, person.name)
         return mine if signed_in(mine, cookie) else None
 
     async def still_known(request: Request) -> bool:
@@ -278,12 +281,13 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
             form = parse_qs(b"".join([part async for part in body(request, 4000)]).decode("utf-8", "replace"))
         except TooLarge:
             return login_page("That password is too long.", 413)
+        name = form.get("name", [""])[0]
         # Set by Vercel, which drops one that the client sends.
         address = request.headers.get("x-vercel-forwarded-for", "").split(",")[0].strip() or "unknown"
         try:
-            account = key(form.get("name", [""])[0])  # empty for the owner
+            account = key(name)  # empty for the owner
             if not await tries.allowed(address, account):
-                full = login_page(f"Too many wrong passwords. Try again in {WINDOW // 60} minutes.", 429)
+                full = login_page(f"Too many wrong passwords. Try again in {WINDOW // 60} minutes.", 429, name)
                 full.headers["Retry-After"] = str(WINDOW)
                 return full
             mine = config
@@ -291,11 +295,11 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
                 person = await people.named(account) or NOBODY  # as slow for a name nobody has
                 mine = config.of(person.id, person.password_hash)
             if not await asyncio.to_thread(matches, form.get("password", [""])[0], mine.password_hash):
-                return login_page("That name or password isn't right. Leave the name empty if this Index is your own.", 401)
+                return login_page("That name or password isn't right. If you were invited, use the name from your invitation.", 401, name)
             await tries.clear(address, account)
         except Exception as e:  # noqa: BLE001 - without the count, no password may be tried
             log.error("Signing in failed: %s", type(e).__name__)
-            return login_page("Signing in doesn't work right now. Try again in a minute.", 503)
+            return login_page("Signing in doesn't work right now. Try again in a minute.", 503, name)
         response = RedirectResponse("/", 303)
         response.set_cookie(COOKIE, session(mine), max_age=SESSION, path="/", secure=True, httponly=True, samesite="strict")
         return response
@@ -323,7 +327,7 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
             return refuse(500, "The check failed")
         # All at once, so nobody waits for another's Index. There are never more than people.MOST friends.
         owner, _, others = await asyncio.gather(
-            checked("the owner", index_of("").tick()), checked("old tries", tries.tidy()), checked("the friends", check_friends()),
+            checked("the owner", index_of(config).tick()), checked("old tries", tries.tidy()), checked("the friends", check_friends()),
         )
         if owner == "failed":
             return refuse(500, "The check failed")
@@ -348,12 +352,12 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
             _, id, name = s.name.split("/", 2)
             stored.setdefault(id, []).append(name)
         return await asyncio.gather(
-            *(checked(id, index_of(id).check(stored.get(id, []))) for id, person in there.people.items() if person),
+            *(checked(id, index_of(config.of(id, name=person.name)).check(stored.get(id, []))) for id, person in there.people.items() if person),
             *(checked(id, disconnect(id)) for id in there.leaving),
         )
 
     async def disconnect(id: str) -> str:
-        await index_of(id).disconnect()
+        await index_of(config.of(id)).disconnect()
         await people.note_disconnected(id)
         return "disconnected"
 
@@ -375,7 +379,7 @@ def create_app(env: Mapping[str, str], cloud: Cloud, dist: Path) -> FastAPI:
             return refuse(503, "Index can't be reached right now", 10)
         if not mine:
             return RedirectResponse("/login", 303) if path == "/" else refuse(401, "Not authorized")
-        index = index_of(mine.id)
+        index = index_of(mine)
         if path == "/api" or path.startswith("/api/"):
             if mine.id:
                 if index.open >= OPEN:

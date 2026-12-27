@@ -1,6 +1,9 @@
 import type { BodyName, FeelingName, HeadName } from 'visi-react'
 
-export interface Provider { id: string; kind: 'openai' | 'anthropic'; name: string; base_url: string; local: boolean }
+export interface Provider { id: string; kind: 'openai' | 'anthropic'; name: string; base_url: string; local: boolean
+  managed?: boolean // comes with this Index, so its user can't change it
+  usage?: { used: number; limit: number; resets_at: string; reached: boolean } // today's requests. reached: also when another limit is
+}
 export type Preset = Pick<Provider, 'kind' | 'name' | 'base_url'> & { description?: string }
 export interface Model { id: string; name: string }
 export interface ModelChoice extends Model { provider_id: string }
@@ -45,7 +48,7 @@ export interface ToolRun {
   status: 'waiting' | 'running' | 'done' | 'error' | 'denied' | 'stopped'; result: string
   reason?: string // why it needs approval, from Auto review
   can_always_allow?: boolean // false: it asks every time. Missing in older chats
-  connect?: { name: string; agent: string; connected: boolean; always_allow?: string[] } // asks to connect an app; always_allow: tools that already run without asking
+  connect?: { name: string; agent: string; connected: boolean; always_allow?: string[]; google?: string[] } // asks to connect an app; always_allow: tools that already run without asking; google: the apps its sign-in at Google covers, if it needs one
   sign_in?: { id: string; url: string } // while a hosted Index waits for the user to sign in to that app
   detail?: string // why connecting it failed, for the user
 }
@@ -68,6 +71,7 @@ export interface Settings {
   name: string; theme?: 'dark' | 'light'; last_model?: ModelChoice
   auto_review?: boolean // off unless turned on
   execution?: 'ask' | 'always' | 'never' // commands on this computer; 'ask' unless changed
+  execution_locked?: boolean; providers_locked?: boolean // what the owner of this Index has decided for its user
   timezone?: string; notifications?: boolean; primary_agent_id?: string | null
 }
 
@@ -177,7 +181,7 @@ export const api = {
   post: <T>(path: string, body: unknown): Promise<T> => call('POST', path, body).then((r) => r.json()),
   put: <T>(path: string, body: unknown): Promise<T> => call('PUT', path, body).then((r) => r.json()),
   patch: <T>(path: string, body: unknown): Promise<T> => call('PATCH', path, body).then((r) => r.json()),
-  delete: (path: string) => call('DELETE', path).then(() => undefined),
+  delete: <T = unknown>(path: string): Promise<T> => call('DELETE', path).then((r) => r.json().catch(() => null)),
 }
 
 /** Yields batches of complete JSON lines, however the network splits them. */

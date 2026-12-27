@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -13,12 +14,18 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
+from typing import Annotated
 
 import httpx
 import uvicorn
+from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
+from . import quiet_log
 from .api.app import DIST, Hosted, create_app
+from .core.apps import GOOGLE_URLS
 from .database.db import data_dir
+from .limits import Limits
+from .providers.shared import SharedProvider
 
 PORT = 28765  # below the ranges systems pick random ports from
 
@@ -99,16 +106,61 @@ def bind(lock: Path) -> socket.socket | str:
     return sock
 
 
+def _read(name: str, text: str, model: type[BaseModel]) -> BaseModel:
+    """The JSON in this variable. What is wrong with it is said without showing any of it, because it holds a secret."""
+    try:
+        return model.model_validate_json(text)
+    except ValidationError as e:
+        known = [(next((n for n in x["loc"] if n in model.model_fields), "all of it"), x["type"]) for x in e.errors(include_input=False)]
+        problems = ", ".join(f"{field}: {kind}" for field, kind in known)
+        sys.exit(f"{name} isn't right ({problems})")
+
+
+class GoogleClient(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+    client_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    client_secret: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+def read_limits() -> Limits:
+    """What the owner allows, from the environment, which it leaves. Whatever isn't said is not allowed."""
+    owner, google_apps, google_client, provider, user_name = (
+        os.environ.pop(name, "").strip()
+        for name in ("INDEX_OWNER", "INDEX_GOOGLE_APPS", "INDEX_GOOGLE_CLIENT", "INDEX_SHARED_PROVIDER", "INDEX_NAME")
+    )
+    if owner not in ("", "1"):
+        sys.exit("INDEX_OWNER can only be 1, or left out")
+    if owner and provider:  # a command could change the count, which is in the database
+        sys.exit("INDEX_SHARED_PROVIDER is only for an Index without INDEX_OWNER, because commands could get around its limits")
+    names = [name.strip().lower() for name in google_apps.split(",") if name.strip()]
+    if unknown := [name for name in names if name not in GOOGLE_URLS]:
+        logging.getLogger(__name__).warning("INDEX_GOOGLE_APPS: ignored %s", ", ".join(map(repr, unknown)))
+    return Limits(
+        limited=not owner, google_apps=tuple(name for name in names if name in GOOGLE_URLS),
+        google_client=_read("INDEX_GOOGLE_CLIENT", google_client, GoogleClient).model_dump() if google_client else None,
+        provider=_read("INDEX_SHARED_PROVIDER", provider, SharedProvider) if provider else None,
+        user_name="" if owner else " ".join("".join(c if c.isprintable() else " " for c in user_name).split())[:60].strip(),
+    )
+
+
 def serve_hosted() -> None:
     """Serves the gateway in hosted/, which signs the user in and adds the token to every request.
 
     The secrets leave the environment before anything else starts, so commands that agents run don't inherit them.
     """
     token, host, key = (os.environ.pop(name, "") for name in ("INDEX_TOKEN", "INDEX_HOST", "INDEX_SECRET_KEY"))
+    quiet_log.install()
+    limits = read_limits()
     if len(token) < 32 or not host or len(key) < 32:
         sys.exit("Set INDEX_HOST, and INDEX_TOKEN and INDEX_SECRET_KEY with 32 characters or more")
-    app = create_app(token, hosted=Hosted(host.split(","), key))
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), log_level="warning", timeout_graceful_shutdown=3)
+    if limits.limited:  # a proxy would connect for Index, and its own rules don't reach there
+        for name in [n for n in os.environ if n.lower().endswith("_proxy")]:
+            del os.environ[name]
+    app = create_app(token, hosted=Hosted(host.split(","), key, limits))
+    uvicorn.run(  # another loop, such as uvloop, would connect without Python, and so without the check in limits.py
+        app, host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), loop="asyncio", log_level="warning", log_config=None,
+        timeout_graceful_shutdown=3,
+    )
 
 
 def main() -> None:

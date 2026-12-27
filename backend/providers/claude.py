@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 
 import anthropic
 
+from .. import limits
 from .base import Message, Model, ProviderError, Tool, ToolCall, Usage, too_often
 
 MAX_OUTPUT = 64_000
@@ -33,7 +34,8 @@ def _wire(messages: list[Message]) -> list[dict]:
 class Claude:
     def __init__(self, name: str, base_url: str, key: str | None):
         self.name, self.key = name, key
-        self.client = anthropic.AsyncAnthropic(api_key=key or "", base_url=base_url)
+        own = {"http_client": limits.http2_client(timeout=anthropic.DEFAULT_TIMEOUT)} if limits.current.limited else {}
+        self.client = anthropic.AsyncAnthropic(api_key=key or "", base_url=base_url, **own)
 
     def _error(self, e: anthropic.APIError) -> ProviderError:
         if isinstance(e, anthropic.AuthenticationError):

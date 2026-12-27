@@ -1,6 +1,7 @@
 import { Monitor, RefreshCw } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { api, hosted, type App, type Settings } from './api'
+import { agree, GOOGLE_APPS, GoogleConsent, list, mustAgree, type GoogleClient } from './google'
 import { isSafe, newBrowser, openTab } from './signIn'
 import { Tile } from './Tile'
 import { ConfirmButton, CopyButton } from './ui'
@@ -23,6 +24,7 @@ interface Preset {
 const google = (name: string, server: string, description: string): Preset =>
   ({ name, description, transport: 'http', url: `https://${server}mcp.googleapis.com/mcp/v1self`, auth: 'oauth', google: true })
 
+export const COMMANDS_LOCKED = 'The owner of this Index has turned commands off.'
 const HERE = hosted ? "Index's machine" : 'this computer'
 
 // Each remote address was checked to answer as an MCP server that asks for sign-in.
@@ -48,6 +50,10 @@ export const PRESETS: Preset[] = [
   { name: 'Custom', description: `Any MCP server: a command that runs on ${HERE}, or a URL`, transport: 'stdio', custom: true },
 ]
 
+/** All of Google's apps share one sign-in, so they are connected together. */
+const GOOGLE: Preset = { name: 'Google', description: '', transport: 'http', auth: 'oauth', google: true }
+const isGoogle = (a: App) => PRESETS.some((p) => p.google && p.url === a.url)
+
 /** Splits a command line into words. Double quotes keep spaces together; backslashes are kept as they are. */
 export function splitCommand(line: string): string[] {
   return [...line.matchAll(/"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2])
@@ -59,8 +65,6 @@ const connectedTo = (apps: App[], p: Preset) =>
 interface Form { preset: Preset; name: string; transport: App['transport']; command: string; env: string; url: string; auth: App['auth']; token: string; folder: string
   client: GoogleClient | null; setup: boolean; clientId: string; secret: string // for Google's apps: the saved client, and the one being entered
 }
-/** Google doesn't let Index register itself, so the user makes a client once, for all of Google's apps. The secret is never sent back. */
-interface GoogleClient { client_id: string; redirect_uri: string | null } // no address: Index is on the user's own computer
 const googleSetup = (c: GoogleClient) =>
   `https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=${c.redirect_uri ? 'web' : 'desktop'}&isAgent=true`
 const focus = (el: HTMLElement | null) => el?.focus()
@@ -76,16 +80,24 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
   const [busy, setBusy] = useState<string | null>(null) // the id (or 'new') of the app being connected
   const [error, setError] = useState<string | null>(null)
   const [commands, setCommands] = useState(!hosted) // a hosted Index runs local apps only if commands are allowed
-  useEffect(() => { if (hosted) api.get<Settings>('/settings').then((s) => setCommands(s.execution === 'ask'), () => {}) }, [])
+  useEffect(() => { if (hosted) api.get<Settings>('/settings').then((s) => { setCommands(s.execution === 'ask'); setLocked(!!s.execution_locked) }, () => setLocked(false)) }, [])
+  const [locked, setLocked] = useState<boolean | null>(hosted ? null : false) // null until it's known
   const [signIn, setSignIn] = useState<SignIn | null>(null)
   const link = useRef<HTMLAnchorElement>(null)
   useEffect(() => link.current?.focus(), [signIn]) // it may appear below the visible part of the list
   const waiting = useRef<AbortController | null>(null)
   useEffect(() => () => waiting.current?.abort(), []) // the sign-in itself goes on, and the app is listed once it's done
+  const [google, setGoogle] = useState<GoogleClient | null>(null)
+  const [unknown, setUnknown] = useState(false) // Google's state couldn't be loaded
+  const loadGoogle = () => api.get<GoogleClient>('/google-client').then((c) => { setGoogle(c); setUnknown(false) }, () => setUnknown(true))
+  useEffect(() => { void loadGoogle() }, [])
+  const [consenting, setConsenting] = useState<{ client: GoogleClient; form: Form | null } | null>(null) // no form: only the text is new
+  const [accessLeft, setAccessLeft] = useState(false) // Google didn't confirm that Index's access has ended
   const matches = (p: { name: string; description?: string }) => `${p.name} ${p.description ?? ''}`.toLowerCase().includes(query)
 
   const start = (p: Preset, replace = false) => {
     setError(null)
+    setAccessLeft(false)
     setForm({
       preset: p, name: p.custom ? '' : p.name, transport: p.custom && !commands ? 'http' : p.transport, command: p.command ? [p.command, ...(p.args ?? [])].join(' ') : '',
       env: '', url: p.url ?? '', auth: p.auth ?? 'none', token: '', folder: '',
@@ -102,11 +114,11 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
     setError(null)
     try {
       await work()
-      await onChanged()
+      await Promise.all([onChanged(), loadGoogle()])
       return true
     } catch (e) {
       setError((e as Error).message)
-      await onChanged()
+      await Promise.all([onChanged(), loadGoogle()])
       return false
     } finally {
       setBusy(null)
@@ -159,7 +171,8 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
     </p>
   )
 
-  const submit = async (f: Form) => {
+  const submit = async (f: Form, agreed: GoogleClient | null = null) => {
+    if (!agreed && mustAgree(f.client)) return setConsenting({ client: f.client!, form: f })
     const words = [...splitCommand(f.command), ...(f.preset.folder ? [f.folder.trim()] : [])]
     const env = Object.fromEntries(f.env.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
       const at = l.indexOf('=')
@@ -170,18 +183,34 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
       : { name: f.name, transport: 'http', url: f.url, auth: f.auth, token: f.token }
     const work = async () => {
       const tab = tabFor(f) // before saving the client, which could take too long for the browser to still allow a tab
+      if (agreed) {
+        const client = await agree(agreed).catch((e: Error) => { tab?.close(); throw e })
+        setForm((now) => (now?.preset === f.preset ? { ...now, client } : now))
+      }
       if (f.setup) {
         const client = await api.put<GoogleClient>('/google-client', { client_id: f.clientId.trim(), client_secret: f.secret.trim() })
           .catch((e: Error) => { tab?.close(); throw e })
         setForm((now) => (now?.preset === f.preset ? { ...now, client, setup: false, clientId: '', secret: '' } : now))
       }
-      const old = f.preset.google && apps.find((a) => a.url === f.preset.url) // connected already: only its client was replaced
-      await (old ? connect(old, `/apps/${old.id}/connect`, {}, tab) : connect(f, '/apps', body, tab))
+      await (f.preset === GOOGLE ? connect(f, '/google', {}, tab) : connect(f, '/apps', body, tab))
     }
     if (await run('new', work)) setForm((now) => (now?.preset === f.preset ? null : now)) // another may have been opened after Cancel
   }
 
-  const connectedGoogle = PRESETS.find((p) => p.google && apps.filter(matches).some((a) => a.url === p.url))
+  const connectedGoogle = apps.filter(matches).some(isGoogle) || (matches(GOOGLE) && !!google?.google?.signed_in)
+  const offered = google?.apps ?? GOOGLE_APPS
+  const signedIn = !!google?.google?.signed_in
+  const missing = google?.google?.missing ?? []
+  const entry = { ...GOOGLE, description: `${list(offered)}, with one sign-in` }
+  /** Until Google is signed in, its apps are one entry. After that, each one that was removed can be added back. */
+  const shown = [
+    ...((google || unknown) && offered.length && (!signedIn || form?.preset === GOOGLE) && matches(entry) ? [GOOGLE] : []),
+    ...PRESETS.filter((p) => matches(p) && (!p.google || (signedIn && offered.includes(p.name) && !missing.includes(p.name) && !connectedTo(apps, p)))),
+  ]
+  const remove = (path: string) => async () => {
+    const { access_left } = (await api.delete<{ access_left?: boolean } | null>(path)) ?? {}
+    setAccessLeft(!!access_left && (path === '/google' || apps.some((a) => path.endsWith(a.id) && isGoogle(a))))
+  }
 
   return (
     <div className="overflow-y-auto px-8 pb-8">
@@ -189,7 +218,7 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
         Apps give agents tools: reading your issues, searching your files, fetching pages. Choose which apps each agent can use on its page. Agents ask before each tool call.
       </p>
 
-      {apps.filter(matches).length > 0 && (
+      {(apps.filter(matches).length > 0 || connectedGoogle) && (
         <section className="mb-6">
           <h3 className="mb-2 font-semibold">Connected</h3>
           <div className="grid grid-cols-1 gap-x-8 sm:grid-cols-2">
@@ -204,10 +233,10 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
                         : a.state === 'connected' ? `${a.tools.length} ${a.tools.length === 1 ? 'tool' : 'tools'}` : a.state === 'error' ? `Not connected: ${a.error}` : 'Connects when an agent uses it'}
                     </span>
                   </span>
-                  <button className="icon-btn" aria-label={`Reconnect ${a.name}`} title="Reconnect" disabled={!!busy}
-                    onClick={() => run(a.id, () => connect(a, `/apps/${a.id}/connect`, {}))}><RefreshCw size={14} className={busy === a.id ? 'animate-spin' : ''} /></button>
+                  {!isGoogle(a) && <button className="icon-btn" aria-label={`Reconnect ${a.name}`} title="Reconnect" disabled={!!busy}
+                    onClick={() => run(a.id, () => connect(a, `/apps/${a.id}/connect`, {}))}><RefreshCw size={14} className={busy === a.id ? 'animate-spin' : ''} /></button>}
                   <ConfirmButton label={`Remove ${a.name}`} confirm="Remove?" className="btn !h-8 !px-3 text-xs"
-                    onConfirm={() => run(a.id, () => api.delete(`/apps/${a.id}`))}>Remove</ConfirmButton>
+                    onConfirm={() => run(a.id, remove(`/apps/${a.id}`))}>Remove</ConfirmButton>
                 </div>
                 {busy === a.id && signIn && (
                   <div className="mt-1 flex items-center justify-between gap-2 pl-[52px]">
@@ -225,19 +254,35 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
             ))}
           </div>
           {connectedGoogle && (
-            <p className="mt-1 text-xs text-muted">Index's access to Google ends only when you remove the last Google app, or end it in{' '}
-              <a className="underline hover:text-fg" href="https://myaccount.google.com/connections" target="_blank" rel="noopener noreferrer">your Google account</a>.{' '}
-              <button className="underline hover:text-fg" disabled={!!busy} onClick={() => start(connectedGoogle, true)}>Replace the client ID and secret</button></p>
+            <div className="mt-2 flex flex-col gap-2 rounded-2xl border border-line px-4 py-3" role="group" aria-label="Google">
+              {mustAgree(google) && (
+                <p>The text about Google is new, and your Google apps wait until you accept it.{' '}
+                  <button className="underline" disabled={!!busy} onClick={() => setConsenting({ client: google!, form: null })}>Read it</button></p>
+              )}
+              {signedIn && missing.length > 0 && <p>Google didn't give Index every permission for {list(missing)}. Sign in again and tick everything to use {missing.length === 1 ? 'it' : 'them'}.</p>}
+              <p className="text-xs text-muted">Index's access to Google ends only when you remove the last Google app, disconnect Google, or end it in{' '}
+                <a className="underline hover:text-fg" href="https://myaccount.google.com/connections" target="_blank" rel="noopener noreferrer">your Google account</a>.
+                {!google?.managed && <>{' '}<button className="underline hover:text-fg" disabled={!!busy} onClick={() => start(GOOGLE, true)}>Replace the client ID and secret</button></>}</p>
+              <div className="flex flex-wrap gap-2">
+                <button className="btn !h-8 !px-3 text-xs" disabled={!!busy} onClick={() => start(GOOGLE)}>Sign in to Google again</button>
+                <ConfirmButton label="Disconnect Google" confirm="Disconnect all Google apps?" className="btn !h-8 !px-3 text-xs" onConfirm={() => run('google', remove('/google'))}>Disconnect Google</ConfirmButton>
+              </div>
+            </div>
           )}
         </section>
       )}
 
+      {accessLeft && (
+        <p role="alert" className="mb-6">Index has no Google sign-in anymore, but Google may still list its access. To be sure, remove Index in{' '}
+          <a className="underline" href="https://myaccount.google.com/connections" target="_blank" rel="noopener noreferrer">your Google account</a>.</p>
+      )}
       <section>
         <h3 className="mb-2 font-semibold">Apps</h3>
-        {PRESETS.filter(matches).length === 0 && <p className="py-4 text-muted">No app matches “{query}”.</p>}
+        {shown.length === 0 && <p className="py-4 text-muted">No app matches “{query}”.</p>}
         <div className="grid grid-cols-1 gap-x-8 sm:grid-cols-2">
-          {PRESETS.filter(matches).map((p) => {
+          {shown.map((p) => {
             const editing = form?.preset === p
+            const description = p === GOOGLE ? entry.description : p.description
             const off = !p.custom && p.transport === 'stdio' && !commands
             const away = hosted && p.localOnly
             return (
@@ -246,9 +291,9 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
                   <Tile name={p.name} url={p.url ?? ''} />
                   <span className="min-w-0 flex-1">
                     <span className="block">{p.name}</span>
-                    <span className={`block text-xs text-muted ${editing ? '' : 'truncate'}`} title={p.description}>{p.description}</span>
+                    <span className={`block text-xs text-muted ${editing ? '' : 'truncate'}`} title={description}>{description}</span>
                     {away && <span className="block text-xs text-muted">Works only in Index on your computer.</span>}
-                    {off && <span className="block text-xs text-muted">Needs commands turned on in Settings. We recommend leaving them off.</span>}
+                    {off && locked !== null && <span className="block text-xs text-muted">{locked ? COMMANDS_LOCKED : 'Needs commands turned on in Settings. We recommend leaving them off.'}</span>}
                   </span>
                   {away ? null : connectedTo(apps, p) && !editing
                     ? <span className="text-xs text-muted">Connected</span>
@@ -331,7 +376,13 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
                       </>
                     )}
                     {p.note && <p>{p.note}</p>}
-                    {form.client && !form.setup && !busy && (
+                    {p === GOOGLE && !form.setup && (
+                      <>
+                        <p>Google will ask for one permission after another. Tick all of them: an app that lacks one stays off.{offered.includes('Gmail') && ' They include reading, writing and sending mail, though Index currently gets no tool for sending.'}</p>
+                        {connectedGoogle && <p>This ends the sign-in you have now. If you stop halfway, Google stays disconnected until you sign in.</p>}
+                      </>
+                    )}
+                    {p === GOOGLE && form.client && !form.client.managed && !form.setup && !busy && (
                       <button type="button" className="self-start text-xs text-muted underline hover:text-fg"
                         onClick={() => { setError(null); setForm({ ...form, setup: true }) }}>Replace the client ID and secret</button>
                     )}
@@ -354,6 +405,15 @@ export function AppsTab({ apps, query, onChanged }: { apps: App[]; query: string
         </div>
       </section>
       {error && !form && <p role="alert" className="mt-4">{error}</p>}
+      {consenting && (
+        <GoogleConsent client={consenting.client} onClose={() => { setConsenting(null); if (consenting.form?.preset === GOOGLE) setForm(null) }}
+          onAgree={() => {
+            const { client, form } = consenting
+            setConsenting(null)
+            if (form) void submit(form, client) // which opens the sign-in tab during this click
+            else void run('google', () => agree(client))
+          }} />
+      )}
     </div>
   )
 }

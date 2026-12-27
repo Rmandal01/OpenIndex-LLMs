@@ -38,6 +38,9 @@ class FakeRuns:
     def __init__(self, *outcomes):
         self.outcomes, self.started, self.turns = list(outcomes), [], []
 
+    def exhausted(self, conversation_id):
+        return None
+
     def agent_conversation(self, agent_id):
         return f"chat of {agent_id}"
 

@@ -10,6 +10,7 @@ from keyring.errors import KeyringError
 
 from backend.api.app import DIST, Hosted, create_app
 from backend.core import keys
+from backend.limits import Limits
 
 HOST = "sb-x.vercel.run"
 SECRET = "s" * 32
@@ -25,7 +26,7 @@ def folder(tmp_path, monkeypatch):
 
 
 def hosted(secret=SECRET, host=HOST):
-    app = create_app("t", hosted=Hosted([HOST], secret))
+    app = create_app("t", hosted=Hosted([HOST], secret, Limits()))
     return TestClient(app, base_url=f"https://{host}", headers={"X-Index-Token": "t"})
 
 

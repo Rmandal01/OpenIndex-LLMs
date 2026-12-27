@@ -24,6 +24,14 @@ class GoogleClient:
 
 class FakeApp:
     def __init__(self, pages: str = "https://sign-in.example.com", google: "GoogleClient | None" = None, shares: "FakeApp | None" = None):
+        self.user = "ann"  # who agrees at the sign-in page
+        self.belongs: dict[str, str] = {}  # each token's user
+        self.rights: dict[str, list[str]] = {}  # each token's scopes, at Google
+        self.leaves_out: set[str] = set()  # the permissions that the user doesn't tick
+        self.silent = False  # whether a renewal doesn't name the rights
+        self.moved_to: str | None = None  # where the server sends every request to
+        self.headers_seen: list[str] = []  # the `Authorization` of each request to the server
+        self.used: list[str] = []  # the tokens of the calls, at Google
         self.google = google  # acts like one of Google's servers, for a client that was made by hand
         self.signs_in = shares or self  # the app whose sign-in server this one uses too
         self.metadata_for_call: dict | None = None  # what the odd address in Google's 401 leads to, if anything
@@ -78,6 +86,8 @@ class FakeApp:
                 if not token or token.removeprefix("Bearer ") not in self.signs_in.access:
                     where = f'Bearer resource_metadata="{self.origin}/.well-known/oauth-protected-resource/lamps"'
                     return JSONResponse({"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": True}}, 401, {"WWW-Authenticate": where})
+            if calls:
+                self.used.append(token.removeprefix("Bearer "))
             if calls and self.refuses_call:
                 status, answer = self.refuses_call
                 return JSONResponse({"jsonrpc": "2.0", "id": json.loads(body)["id"], **answer}, status)
@@ -92,6 +102,10 @@ class FakeApp:
 
         @app.middleware("http")
         async def check(request: Request, call_next):
+            if request.url.path == "/mcp" and (sent := request.headers.get("authorization")):
+                self.headers_seen.append(sent)
+            if request.url.path == "/mcp" and self.moved_to:
+                return RedirectResponse(self.moved_to, 307)
             if self.loses_answer and request.url.path == "/mcp" and b'"tools/call"' in await request.body():
                 await anext((await call_next(request)).body_iterator, None)
                 if self.loses_answer == "slow":
@@ -154,19 +168,29 @@ class FakeApp:
                 return JSONResponse({"error": "invalid_grant"}, 400)
             if self.google and form["grant_type"] == "refresh_token":  # which stays the same
                 self.access.add(access := f"access-{secrets.token_hex(8)}")
-                return {"access_token": access, "token_type": "Bearer", "expires_in": self.lifetime}
+                self.belongs[access] = self.belongs[form["refresh_token"]]
+                all_rights = self.rights[form["refresh_token"]]
+                self.rights[access] = [s for s in form.get("scope", " ".join(all_rights)).split() if s in all_rights]
+                named = {} if self.silent else {"scope": " ".join(self.rights[access])}
+                return {"access_token": access, "token_type": "Bearer", "expires_in": self.lifetime, **named}
             access, refresh = f"access-{secrets.token_hex(8)}", f"refresh-{secrets.token_hex(8)}"
+            self.belongs |= dict.fromkeys((access, refresh), asked["user"] if form["grant_type"] == "authorization_code" else self.user)
             self.access.add(access)
             self.refresh.add(refresh)
-            return {"access_token": access, "refresh_token": refresh, "token_type": "Bearer", "expires_in": self.lifetime}
+            answer = {"access_token": access, "refresh_token": refresh, "token_type": "Bearer", "expires_in": self.lifetime}
+            if self.google:
+                self.rights[access] = self.rights[refresh] = [s for s in asked["scope"].split() if s not in self.leaves_out]
+                answer["scope"] = " ".join(self.rights[access])
+            return answer
 
         @app.post("/revoke")
         async def revoke(request: Request):
             self.revoked.append(parse_qs((await request.body()).decode())["token"][0])
             self.on_revoke()
-            if self.google:  # it ends every sign-in with this client
-                self.access.clear()
-                self.refresh.clear()
+            if self.google:  # it ends every sign-in of this user with this client
+                user = self.belongs[self.revoked[-1]]
+                for tokens in (self.access, self.refresh):
+                    tokens -= {t for t in tokens if self.belongs[t] == user}
             return {}
 
         app.mount("/", inner)
@@ -176,6 +200,6 @@ class FakeApp:
         """Where the browser is sent once the user agrees at the sign-in page `url`. None removes a value."""
         asked = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
         code = f"code-{secrets.token_hex(8)}"
-        self.codes[code] = asked
+        self.codes[code] = {**asked, "user": self.user}
         answer = {"code": code, "state": asked["state"], "iss": self.origin, **change}
         return f"{asked['redirect_uri']}?{urlencode({k: v for k, v in answer.items() if v is not None})}"

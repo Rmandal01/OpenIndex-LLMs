@@ -43,6 +43,7 @@ document.addEventListener('input', (e) => {
 })
 document.addEventListener('submit', (e) => typed.forEach((field) => { if (field.form === e.target) typed.delete(field) }))
 let leaving = false
+const SIGNED_OUT = 'signed-out'
 const unsent = () => !leaving && [document.getElementById('composer') as HTMLTextAreaElement | null, ...typed].some((field) => field?.isConnected && field.value.trim())
 
 export function App({ initial }: { initial: Initial }) {
@@ -188,8 +189,21 @@ export function App({ initial }: { initial: Initial }) {
     const answer = await fetch('/logout', { method: 'POST' }).catch(() => null)
     if (!answer?.ok) throw new Error(GONE)
     leaving = true
+    localStorage.clear() // the next person at this browser may have an Index of their own
+    sessionStorage.clear()
+    localStorage.setItem(SIGNED_OUT, String(Date.now())) // tells the other tabs
     location.assign('/login')
   }
+  useEffect(() => {
+    if (!hosted) return
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== SIGNED_OUT || !e.newValue) return
+      leaving = true
+      location.assign('/login') // or this tab would go on showing the chats
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
   const exit = hosted ? signOut : quit
   /** Quits or signs out, asking first if that would interrupt something. A hosted Index runs on, so only typed text matters there. */
   const askToLeave = async () => {

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -15,7 +16,7 @@ from test_backend import FakeProvider, drive, new_chat
 from test_sign_in import BROWSER, HOST, call, finish, start  # noqa: F401 - a fixture
 
 from backend.core import apps as apps_module
-from backend.core import review
+from backend.core import connect_app, review
 from backend.core.apps import Apps, Connection
 from backend.database.db import connect
 from backend.providers.base import ToolCall
@@ -52,8 +53,9 @@ def add(client, app, name="Lamps"):
 
 
 def connected(client, lamp, app=None, name="Lamps"):
-    sign_in = add(client, app or lamp, name).json()["sign_in"]
-    assert finish(client, lamp.agree(sign_in["url"])).json() == {"state": "connected", "error": None}
+    """Adds the app, and signs in if there is no sign-in yet."""
+    if sign_in := add(client, app or lamp, name).json().get("sign_in"):
+        assert finish(client, lamp.agree(sign_in["url"])).json() == {"state": "connected", "error": None}
     return client.get("/api/apps").json()[-1]
 
 
@@ -88,7 +90,8 @@ def test_the_client_is_saved_and_its_secret_never_shown(start, keys, tmp_path): 
     assert res.status_code == 422 and MINE.secret not in res.text
     assert client.get("/api/google-client").json()["client_id"] == ""
     res = client.put("/api/google-client", json={"client_id": f" {MINE.id}\n", "client_secret": f" {MINE.secret} "})
-    assert res.json() == client.get("/api/google-client").json() == {"client_id": MINE.id, "redirect_uri": redirect}
+    assert res.json() == client.get("/api/google-client").json() == {
+        "client_id": MINE.id, "redirect_uri": redirect, "google": {"signed_in": False, "missing": []}}
     assert apps_module.google_client() == CLIENT and "google-client" in keys
     assert MINE.secret.encode() not in b"".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
 
@@ -116,7 +119,7 @@ def test_signing_in_comes_first_and_asks_for_what_index_needs(start, lamp, tmp_p
     assert finish(client, lamp.agree(res.json()["sign_in"]["url"])).json()["state"] == "connected"
     app, = client.get("/api/apps").json()
     assert call(client, app["id"]) == ("37 lamps", False) and not lamp.registered
-    hidden = [MINE.secret, *lamp.access, *lamp.refresh, *(f["code"] for f in lamp.token_forms)]
+    hidden = [MINE.secret, *lamp.access, *lamp.refresh, *(f["code"] for f in lamp.token_forms if "code" in f)]
     answers = [client.get(f"/api/{p}").content for p in ("apps", "google-client", "backup")]
     kept = [p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()]
     assert {"index.sqlite", "oauth.sqlite3"} <= {p.name for p in tmp_path.rglob("*")} and len(answers[2]) > 1000
@@ -126,7 +129,7 @@ def test_signing_in_comes_first_and_asks_for_what_index_needs(start, lamp, tmp_p
 
 def test_no_other_address_gets_the_client(start, lamp):  # noqa: F811
     client = ready(start)
-    del apps_module.GOOGLE_SCOPES[lamp.url]
+    del apps_module.GOOGLE_SCOPES[lamp.url]  # nearly the same isn't enough
     apps_module.GOOGLE_SCOPES[lamp.url + "/"] = apps_module.GOOGLE_SCOPES[lamp.url + "/v1"] = SCOPES
     other = FakeApp()
     try:
@@ -136,8 +139,10 @@ def test_no_other_address_gets_the_client(start, lamp):  # noqa: F811
         assert not any("client_secret" in form for form in other.token_forms)
     finally:
         other.stop()
-    settings = client.portal.call(apps_module._server_settings, apps_module.AuthContext(server_url=lamp.url, user_id="local"))
-    assert settings is None
+    for url in (lamp.url, lamp.origin, lamp.origin + "/mcp/", "https://accounts.google.com/x"):
+        for account in (None, "a"):
+            context = apps_module.AuthContext(server_url=url, user_id="local", account=account)
+            assert (client.portal.call(apps_module._server_settings, context) is None) == (url != lamp.origin + "/mcp/")
 
 
 def test_it_is_renewed_after_a_restart_without_the_user(start, lamp):  # noqa: F811
@@ -159,7 +164,7 @@ def test_signing_in_again_after_it_ended(start, lamp, leads_to, restart):  # noq
     lamp.refresh.clear()
     if restart:
         client = start()
-    assert call(client, app["id"]) == ("Sign in to Lamps again, under Apps.", True)
+    assert call(client, app["id"]) == ("Sign in to Google again, under Apps.", True)
     assert client.get("/api/apps").json()[0]["state"] == "error"
     assert finish(client, lamp.agree(again(client, app)["url"])).json()["state"] == "connected"
     assert call(client, app["id"]) == ("37 lamps", False)
@@ -172,7 +177,7 @@ def test_another_client_ends_the_sign_ins_of_the_old_one(start, lamp, desk):  # 
     client = ready(start)
     first, second = connected(client, lamp), connected(client, lamp, desk, "Desk")
     third = add(client, desk, "Third").json()
-    assert third["state"] == "connected"  # it uses the sign-in that Desk has
+    assert third["state"] == "connected"
     client.delete(f"/api/apps/{second['id']}")
     assert not lamp.revoked and call(client, third["id"]) == ("37 lamps", False)  # so that sign-in stays
 
@@ -182,7 +187,7 @@ def test_another_client_ends_the_sign_ins_of_the_old_one(start, lamp, desk):  # 
     assert client.put("/api/google-client", json={"client_id": NEW.id, "client_secret": NEW.secret}).json()["client_id"] == NEW.id
     assert saved == [MINE.id] and len(lamp.revoked) == 1 and not apps.live
     lamp.google = NEW
-    assert call(client, first["id"]) == ("Sign in to Lamps again, under Apps.", True)
+    assert call(client, first["id"]) == ("Sign in to Google again, under Apps.", True)
     sign_in = again(client, first)
     assert "client_id=456-def" in sign_in["url"]
     assert finish(client, lamp.agree(sign_in["url"])).json()["state"] == "connected"
@@ -203,7 +208,7 @@ def test_only_another_secret_keeps_the_sign_ins(start, lamp):  # noqa: F811
     client.put("/api/google-client", json={"client_id": MINE.id, "client_secret": "another-secret"})
     lamp.access.clear()
     assert call(client, app["id"]) == ("37 lamps", False) and not lamp.revoked
-    assert lamp.token_forms[-1]["client_secret"] == "another-secret" and len(lamp.token_forms) == 2
+    assert lamp.token_forms[-1]["client_secret"] == "another-secret" and lamp.asked.count("authorization_code") == 1
 
 
 def test_a_secret_that_stops_working_can_be_replaced_at_once(start, lamp):  # noqa: F811
@@ -247,10 +252,9 @@ def test_an_app_without_a_sign_in_never_opens(start, lamp):  # noqa: F811
     client = ready(start)
     app = connected(client, lamp)
     apps = client.app.state.scheduler.runs.apps
-    client.portal.call(apps.close, app["id"])
-    client.portal.call(apps._auth(lamp.url).delete_tokens)
+    client.portal.call(apps.disconnect_google)
     tools, _, missing = client.portal.call(apps.tools_for, [app["id"]])
-    assert not tools and missing == [("Lamps", "Sign in to Lamps again, under Apps.")]
+    assert not tools and missing == [("Lamps", "Sign in to Google again, under Apps.")]
     assert "url" in again(client, app)
 
 
@@ -269,32 +273,315 @@ def test_removing_one_app_keeps_the_others(start, lamp, desk):  # noqa: F811
     first, second = connected(client, lamp), connected(client, lamp, desk, "Desk")
     client.delete(f"/api/apps/{first['id']}")
     assert not lamp.revoked and call(client, second["id"]) == ("37 lamps", False)
-    sign_in = add(client, lamp).json()["sign_in"]  # its own sign-in is gone
-    client.delete(f"/api/apps/sign-in/{sign_in['id']}")
-    client.delete(f"/api/apps/{second['id']}")
-    assert len(lamp.revoked) == 1
+    first = add(client, lamp).json()
+    assert first["state"] == "connected"  # the sign-in is still there
+    client.delete(f"/api/apps/{first['id']}")
+    assert client.delete(f"/api/apps/{second['id']}").json() == {"access_left": False} and len(lamp.revoked) == 1
+    assert "sign_in" in add(client, lamp).json()
 
 
-def test_a_waiting_sign_in_keeps_the_others_from_being_revoked(start, lamp, desk):  # noqa: F811
+def test_removing_the_last_two_at_once_ends_the_sign_in(start, lamp, desk):  # noqa: F811
+    client = ready(start)
+    apps = [connected(client, lamp), connected(client, lamp, desk, "Desk")]
+
+    with ThreadPoolExecutor() as pool:
+        answers = list(pool.map(lambda a: client.delete(f"/api/apps/{a['id']}").json(), apps))
+    assert answers == [{"access_left": False}] * 2
+    assert len(lamp.revoked) == 1 and not lamp.refresh and not google(client)["signed_in"]
+
+
+def test_removing_the_last_app_during_a_new_sign_in(start, lamp, desk):  # noqa: F811
     client = ready(start)
     first = connected(client, lamp)
-    sign_in = add(client, desk, "Desk").json()["sign_in"]
+    sign_in = client.post("/api/google", json={"browser": BROWSER}).json()["sign_in"]
     client.delete(f"/api/apps/{first['id']}")
-    assert not lamp.revoked
-    assert finish(client, lamp.agree(sign_in["url"])).json()["state"] == "connected"
+    assert finish(client, lamp.agree(sign_in["url"])).json()["state"] == "failed"  # none of the real apps is in this test
+    assert finish(client, lamp.agree(add(client, desk, "Desk").json()["sign_in"]["url"])).json()["state"] == "connected"
 
 
 def test_an_app_that_was_not_saved_keeps_the_others_too(start, lamp, desk, monkeypatch):  # noqa: F811
     client = ready(start)
     first = connected(client, lamp)
-    sign_in = add(client, desk, "Desk").json()["sign_in"]
 
     async def fails(_):
         raise apps_module.AppError("It can't be opened")
 
-    monkeypatch.setattr(client.app.state.scheduler.runs.apps, "add", fails)
-    assert finish(client, lamp.agree(sign_in["url"])).json()["state"] == "failed"
+    with monkeypatch.context() as m:
+        m.setattr(client.app.state.scheduler.runs.apps, "add", fails)
+        assert add(client, desk, "Desk").status_code == 400
     assert not lamp.revoked and call(client, first["id"]) == ("37 lamps", False)
+
+
+# One sign-in for all of them
+
+
+@pytest.fixture
+def both(lamp, desk, monkeypatch):
+    """Lamps and Desk are the apps of the list."""
+    monkeypatch.setattr(connect_app, "APPS", {"Lamps": lamp.url, "Desk": desk.url})
+    apps_module.GOOGLE_SCOPES[desk.url] = ["https://www.googleapis.com/auth/desk"]
+    return lamp
+
+
+ALL = [*SCOPES, "https://www.googleapis.com/auth/desk"]
+
+
+def google(client):
+    return client.get("/api/google-client").json()["google"]
+
+
+def begin_google(client):
+    res = client.post("/api/google", json={"browser": BROWSER})
+    assert res.status_code == 200, res.text
+    return res.json()["sign_in"]
+
+
+def named(client):
+    return {a["name"]: a["id"] for a in client.get("/api/apps").json()}
+
+
+def test_one_sign_in_connects_all_and_each_server_gets_only_its_own_rights(start, both, desk):  # noqa: F811
+    client = ready(start)
+    sign_in = begin_google(client)
+    asked = {k: v[0] for k, v in parse_qs(urlsplit(sign_in["url"]).query).items()}
+    assert asked["scope"].split() == ALL and "resource" not in asked and (asked["access_type"], asked["prompt"]) == ("offline", "consent")
+    assert finish(client, both.agree(sign_in["url"])).json() == {"state": "connected", "error": None}
+    apps = named(client)
+    assert set(apps) == {"Lamps", "Desk"} and google(client) == {"signed_in": True, "missing": []}
+    assert call(client, apps["Lamps"]) == call(client, apps["Desk"]) == ("37 lamps", False)
+    assert [both.rights[t] for t in both.used] == [SCOPES] and [both.rights[t] for t in desk.used] == [ALL[2:]]
+    assert both.asked == ["authorization_code", "refresh_token", "refresh_token"] and not any("resource" in f for f in both.token_forms)
+    client.post("/api/agents", json={"name": "Ada", "head": "dome", "body": "slight"})
+    assert client.get("/api/agents").json()[0]["apps"] == []  # which agent may use them is another question
+
+
+def test_calls_at_the_same_moment_renew_once(start, both):  # noqa: F811
+    client = ready(start)
+    finish(client, both.agree(begin_google(client)["url"]))
+    app = named(client)["Lamps"]
+    call(client, app)
+    both.access.clear()
+    before = len(both.asked)
+
+    async def many():
+        apps = client.app.state.scheduler.runs.apps
+        return await asyncio.gather(*(apps.call(app, "lamps", {}) for _ in range(8)))
+
+    assert client.portal.call(many) == [("37 lamps", False)] * 8 and len(both.asked) == before + 1
+
+
+def test_a_permission_that_was_left_out(start, both):  # noqa: F811
+    client = ready(start)
+    both.leaves_out = {ALL[2]}
+    finish(client, both.agree(begin_google(client)["url"]))
+    assert set(named(client)) == {"Lamps"} and google(client) == {"signed_in": True, "missing": ["Desk"]}
+    assert call(client, named(client)["Lamps"]) == ("37 lamps", False)
+    both.leaves_out = set()
+    assert finish(client, both.agree(begin_google(client)["url"])).json()["state"] == "connected"
+    assert set(named(client)) == {"Lamps", "Desk"} and google(client) == {"signed_in": True, "missing": []}
+    both.leaves_out = {ALL[0], ALL[2]}  # so no app has all it needs
+    client.delete("/api/google")
+    res = finish(client, both.agree(begin_google(client)["url"])).json()
+    assert res["state"] == "failed" and "no permission for any app" in res["error"] and named(client) == {}
+    assert not both.refresh and google(client)["signed_in"] is False  # a sign-in that no app uses isn't kept
+
+
+def test_an_app_that_the_user_asked_for_but_did_not_allow(start, both, desk):  # noqa: F811
+    client = ready(start)
+    both.leaves_out = {ALL[2]}
+    res = finish(client, both.agree(add(client, desk, "Desk").json()["sign_in"]["url"])).json()
+    assert res["state"] == "failed" and "didn't give Index all permissions for Desk" in res["error"]
+    assert set(named(client)) == {"Lamps"} and call(client, named(client)["Lamps"]) == ("37 lamps", False) and not both.revoked
+
+
+def test_a_renewal_that_names_no_rights_changes_nothing(start, both):  # noqa: F811
+    client = ready(start)
+    both.leaves_out = {ALL[2]}
+    finish(client, both.agree(begin_google(client)["url"]))
+    both.silent = True
+    both.access.clear()
+    assert call(client, named(client)["Lamps"]) == ("37 lamps", False) and google(client)["missing"] == ["Desk"]
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_when_it_ended_one_sign_in_brings_all_back(start, both, restart):  # noqa: F811
+    client = ready(start)
+    finish(client, both.agree(begin_google(client)["url"]))
+    apps = named(client)
+    client.patch(f"/api/apps/{apps['Desk']}", json={"always_allow": []})
+    both.access.clear()
+    both.refresh.clear()
+    if restart:
+        client = start()
+    ended = ("Sign in to Google again, under Apps.", True)
+    assert call(client, apps["Lamps"]) == call(client, apps["Desk"]) == ended and google(client)["signed_in"] is False
+    assert finish(client, both.agree(again(client, {"id": apps["Desk"]})["url"])).json()["state"] == "connected"
+    assert named(client) == apps and google(client)["signed_in"] is True
+    assert call(client, apps["Lamps"]) == call(client, apps["Desk"]) == ("37 lamps", False)
+
+
+def test_an_app_that_was_removed_does_not_come_back(start, both):  # noqa: F811
+    client = ready(start)
+    finish(client, both.agree(begin_google(client)["url"]))
+    client.delete(f"/api/apps/{named(client)['Desk']}")
+    both.access.clear()
+    both.refresh.clear()
+    app = {"id": named(client)["Lamps"]}
+    call(client, app["id"])
+    finish(client, both.agree(again(client, app)["url"]))
+    assert set(named(client)) == {"Lamps"}
+
+
+def test_another_account_replaces_the_first_one(start, both):  # noqa: F811
+    client = ready(start)
+    finish(client, both.agree(begin_google(client)["url"]))
+    call(client, named(client)["Lamps"])
+    both.user = "bob"
+    sign_in = begin_google(client)
+    assert not both.refresh and google(client)["signed_in"] is False  # the first one is ended before it could be forgotten
+    assert finish(client, both.agree(sign_in["url"])).json()["state"] == "connected"
+    for app in named(client).values():
+        assert call(client, app) == ("37 lamps", False)
+    assert both.belongs[both.used[-1]] == "bob" and {both.belongs[t] for t in both.refresh} == {"bob"}
+
+
+def test_nothing_of_an_earlier_sign_in_is_used_after_a_new_one(start, both):  # noqa: F811
+    client = ready(start)
+    finish(client, both.agree(begin_google(client)["url"]))
+    app = named(client)["Lamps"]
+    apps = client.app.state.scheduler.runs.apps
+    call(client, app)
+    first = client.portal.call(apps._google_auth, {"name": "Lamps", "url": both.url})
+    # Only the sign-in is lost, not the app's token, which is still good: as if Index was stopped halfway
+    client.portal.call(lambda: apps._auth(apps_module._google()).delete_tokens(revoke=False))
+    both.user = "bob"
+    finish(client, both.agree(begin_google(client)["url"]))
+    assert call(client, app) == ("37 lamps", False) and both.belongs[both.used[-1]] == "bob"
+    with pytest.raises(apps_module.AuthorizationRequiredError):
+        client.portal.call(first.refresh)
+
+
+def test_a_late_renewal_of_the_first_sign_in_is_not_used_later(start, both, monkeypatch):  # noqa: F811
+    client = ready(start)
+    finish(client, both.agree(begin_google(client)["url"]))
+    app = named(client)["Lamps"]
+    apps = client.app.state.scheduler.runs.apps
+
+    async def go():
+        user = await apps._google_auth({"name": "Lamps", "url": both.url})
+        both.access.clear()
+        real, waiting, let_go = apps_module._google_grant, asyncio.Event(), asyncio.Event()
+
+        async def slow(ctx):
+            form = await real(ctx)
+            waiting.set()
+            await let_go.wait()
+            return form
+
+        monkeypatch.setattr(apps_module, "_google_grant", slow)
+        late = asyncio.create_task(user.refresh())
+        await waiting.wait()
+        monkeypatch.setattr(apps_module, "_google_grant", real)
+        await apps.disconnect_google()
+        let_go.set()
+        await asyncio.wait([late])
+        assert late.exception()
+        return await user.get_tokens()
+
+    assert client.portal.call(go) is None and not both.access
+    both.user = "bob"
+    finish(client, both.agree(begin_google(client)["url"]))
+    assert call(client, app) == ("37 lamps", False) and both.belongs[both.used[-1]] == "bob"
+
+
+def test_disconnecting_removes_all_and_says_if_google_did_not_confirm(start, both, desk):  # noqa: F811
+    client = ready(start)
+    finish(client, both.agree(begin_google(client)["url"]))
+    client.post("/api/agents", json={"name": "Ada", "head": "dome", "body": "slight", "apps": list(named(client).values())})
+    assert client.delete("/api/google").json() == {"access_left": False} and named(client) == {} and len(both.revoked) == 1
+    assert client.get("/api/agents").json()[0]["apps"] == [] and google(client) == {"signed_in": False, "missing": []}
+    assert client.delete("/api/google").json() == {"access_left": False}  # nothing was left
+    finish(client, both.agree(begin_google(client)["url"]))
+    both.stop()
+    assert client.delete("/api/google").json() == {"access_left": True} and google(client)["signed_in"] is False
+
+
+def test_separate_sign_ins_of_an_earlier_version_are_ended(start, both, desk, monkeypatch):  # noqa: F811
+    client = ready(start)
+    apps = client.app.state.scheduler.runs.apps
+    now = apps_module._server_settings
+
+    async def before(ctx):  # as it was until 099fd55
+        s = await now(ctx)
+        return apps_module.replace(s, resource=ctx.server_url, token_params={}, scopes=apps_module.GOOGLE_SCOPES[ctx.server_url])
+
+    with monkeypatch.context() as m:
+        m.setattr(apps_module, "_server_settings", before)
+        apps._oauth_app = None
+        for i, (app, user) in enumerate(((both, "ann"), (desk, "bob"))):  # even of two accounts
+            both.user = user
+            request = client.portal.call(lambda app=app: apps._auth(app.url).start_authorization(session_id=BROWSER))
+            answer = both.agree(request.url)
+            client.portal.call(lambda answer=answer: apps._oauth_app.finish_authorization(answer, user_id="local", session_id=BROWSER))
+            with connect() as db:
+                db.execute("INSERT INTO apps (id, name, transport, url, auth) VALUES (?, ?, 'http', ?, 'oauth')", (str(i), f"Old {i}", app.url))
+    apps._oauth_app = None
+    assert len(both.refresh) == 2 and call(client, "0") == ("Sign in to Google again, under Apps.", True) and not both.revoked
+    sign_in = again(client, {"id": "0"})
+    assert len(both.revoked) == 2 and not both.refresh
+    assert finish(client, both.agree(sign_in["url"])).json()["state"] == "connected"
+    assert call(client, "0") == call(client, "1") == ("37 lamps", False) and set(named(client)) == {"Old 0", "Old 1"}
+
+
+def test_an_agent_only_uses_the_apps_that_are_on_for_it(start, both, monkeypatch):  # noqa: F811
+    client = ready(start)
+    finish(client, both.agree(begin_google(client)["url"]))
+    apps = named(client)
+    ada = client.post("/api/agents", json={"name": "Ada", "head": "dome", "body": "slight", "apps": [apps["Lamps"]]}).json()
+    cid = new_chat(client, agent_id=ada["id"])
+
+    def use_tool(name, change=lambda: None):
+        class Model(FakeProvider):
+            async def stream(self, *args):
+                if not self.calls:
+                    change()
+                async for part in super().stream(*args):
+                    yield part
+
+        model = Model([[ToolCall("c", name, {})], ["ok"]])
+        with connect() as db:
+            db.execute("INSERT OR IGNORE INTO providers (id, kind, name, base_url) VALUES ('p', 'openai', 'P', 'https://x.test')")
+        monkeypatch.setattr("backend.core.chat.from_row", lambda row: model)
+
+        async def allow(_):
+            return "allow"
+
+        monkeypatch.setattr(client.app.state.scheduler.runs.apps, "ask", allow)
+        client.post(f"/api/conversations/{cid}/chat", json={"provider_id": "p", "model": "m", "content": "go"})
+        return client.get(f"/api/conversations/{cid}/messages").json()[-1]["tools"][-1]
+
+    assert use_tool("Desk__lamps")["result"] == "There is no tool called Desk__lamps"
+    assert use_tool("Lamps__lamps")["result"] == "37 lamps"
+    used = len(both.used)
+
+    def turn_off():
+        with connect() as db:
+            db.execute("UPDATE agents SET apps = '[]'")
+
+    assert use_tool("Lamps__lamps", turn_off)["result"] == "The user turned off Lamps for you" and len(both.used) == used
+
+
+def test_a_redirect_never_carries_the_token_to_another_host(start, both):  # noqa: F811
+    client = ready(start)
+    finish(client, both.agree(begin_google(client)["url"]))
+    app = named(client)["Lamps"]
+    other = FakeApp()
+    try:
+        both.moved_to = other.url
+        assert call(client, app)[1]
+        assert not other.headers_seen
+    finally:
+        other.stop()
 
 
 def test_missing_rights_never_lead_to_asking_for_more(start, lamp):  # noqa: F811
@@ -310,7 +597,7 @@ def test_missing_rights_never_lead_to_asking_for_more(start, lamp):  # noqa: F81
     lamp.access.clear()
     lamp.refresh.clear()
     call(client, app["id"])
-    assert parse_qs(urlsplit(again(client, app)["url"]).query)["scope"][0].split() == SCOPES
+    assert parse_qs(urlsplit(again(client, app)["url"]).query)["scope"][0].split() == SCOPES  # not what the server named
 
 
 @pytest.mark.parametrize("status", [200, 400])
@@ -362,12 +649,25 @@ def test_a_local_index_signs_in_through_its_own_browser(client, lamp, desk, monk
         lamp.wants_more = False
         lamp.access.clear()
         lamp.refresh.clear()
-        assert call(client, app["id"]) == ("37 lamps", False) and len(opened) == 2
+        assert call(client, app["id"]) == ("Sign in to Google again, under Apps.", True) and len(opened) == 1
+        assert client.post(f"/api/apps/{app['id']}/connect", json={}).json().get("state") == "connected" and len(opened) == 2
+        assert call(client, app["id"]) == ("37 lamps", False)
         other = add(client, desk, "Desk").json()
         client.delete(f"/api/apps/{app['id']}")
-        assert len(opened) == 3 and not lamp.revoked and call(client, other["id"]) == ("37 lamps", False)
+        assert len(opened) == 2 and other["state"] == "connected" and call(client, other["id"]) == ("37 lamps", False)
         asked = [parse_qs(r.history[1].url.query.decode())["scope"][0].split() for r in opened]
-        assert asked == [SCOPES, SCOPES, SCOPES[:1]]
+        assert asked == [SCOPES, SCOPES]  # Desk needs one of the same
+        revoked = len(lamp.revoked)
+        monkeypatch.setattr(connect_app, "APPS", {"Lamps": lamp.url, "Desk": desk.url})
+        assert client.post("/api/google", json={}).json() == {} and len(opened) == 3 and len(lamp.revoked) == revoked + 1
+        assert set(named(client)) == {"Lamps", "Desk"} and call(client, named(client)["Lamps"]) == ("37 lamps", False)
+        client.delete("/api/google")
+        assert named(client) == {} and add(client, lamp).json()["state"] == "connected" and len(opened) == 4
+        assert set(named(client)) == {"Lamps", "Desk"}  # one sign-in, wherever it starts
+        client.delete("/api/google")
+        lamp.leaves_out = {SCOPES[0]}
+        apps_module.GOOGLE_SCOPES[desk.url] = SCOPES
+        assert "no permission for any app" in client.post("/api/google", json={}).json()["detail"] and not lamp.refresh
 
 
 # Which of Google's tools may run without the user

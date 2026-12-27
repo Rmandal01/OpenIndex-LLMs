@@ -109,6 +109,20 @@ def test_changes_need_the_exact_origin(signed_in, cloud, origin):
     assert not cloud.starts
 
 
+def test_the_name_stays_after_a_wrong_password(gateway, cloud, monkeypatch):
+    client, name = gateway(), 'Ann "><script>x</script><!--privacy-->'
+    kept = 'value="Ann &quot;&gt;&lt;script&gt;x&lt;/script&gt;&lt;!--privacy--&gt;"'
+
+    def say(password="s3cret"):
+        res = client.post("/login", data={"name": name, "password": password}, headers=ORIGIN)
+        assert kept in res.text and "<script" not in res.text and "s3cret" not in res.text
+        return res.status_code
+    assert [say() for _ in range(6)] == [401] * 5 + [429]
+    monkeypatch.setattr(cloud, "names", None)
+    assert say() == 503
+    assert 'name="name" value=""' in client.get("/login").text
+
+
 def test_other_addresses_are_refused(gateway):
     client = gateway()
     assert client.get("/login", headers={"Host": "old-deployment.vercel.app"}).status_code == 421

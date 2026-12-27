@@ -141,10 +141,21 @@ def test_only_the_owners_index_gets_the_owners_flag(signed_in, invite, cloud, ga
         assert signed_in("Ann", "Ann!", gateway(env)).get("/api/whoami").status_code == 200
         usual = {"INDEX_TOKEN", "INDEX_SECRET_KEY", "INDEX_HOST", "PORT"}
         assert set(cloud.starts[i]) == usual | {"INDEX_OWNER"} and cloud.starts[i]["INDEX_OWNER"] == "1"
-        assert set(ann.starts[i]) == usual | {"INDEX_FRIEND"} | (set(extra) if given else set()) and ann.starts[i]["INDEX_FRIEND"] == "1"
+        assert set(ann.starts[i]) == usual | {"INDEX_FRIEND", "INDEX_NAME"} | (set(extra) if given else set()) and ann.starts[i]["INDEX_FRIEND"] == "1"
         for own in (cloud, ann):
             own.crash()
             own.status = "stopped"
+
+
+def test_a_friends_index_is_told_their_name(signed_in, invite, cloud, gateway, tick):
+    name = "Zoë \"O'Neil\" $(id)"
+    zoe = invite(name)
+    signed_in(name, f"{name}!").get("/api/whoami")
+    zoe.crash()
+    zoe.status = "stopped"
+    zoe.put(f"next/{int(time.time())}")
+    tick()  # by a gateway that hasn't seen them sign in
+    assert [s["INDEX_NAME"] for s in zoe.starts] == [name] * 2
 
 
 def test_googles_apps_are_off_until_the_owner_turns_them_on_for_one_person(signed_in, invite, cloud, gateway, quick, monkeypatch, capsys):
@@ -302,7 +313,8 @@ def test_an_unknown_name_looks_like_a_wrong_password(invite, gateway, monkeypatc
     client = gateway()
     for i in range(auth.TRIES + 1):
         known, unknown = login(client, "Ann", "x", "a"), login(client, "Eve", "x", "b")
-        assert (known.status_code, known.text) == (unknown.status_code, unknown.text)
+        assert known.status_code == unknown.status_code
+        assert known.text.replace('value="Ann"', 'value="Eve"') == unknown.text  # only what was typed differs
     assert known.status_code == 429 and len(checked) == 2 * auth.TRIES
 
 

@@ -86,10 +86,10 @@ class Config:
     friends: Mapping[str, str] = _secret()
     id: str = ""  # a friend's, or empty for the owner
 
-    def of(self, id: str, password_hash: str) -> "Config":
+    def of(self, id: str, password_hash: str = "", name: str = "") -> "Config":
         """A friend's: their own password and keys instead of the owner's."""
         return replace(
-            self, id=id, password_hash=password_hash, extra=self.friends,
+            self, id=id, password_hash=password_hash, extra={**self.friends, **({"INDEX_NAME": name} if name else {})},
             token_key=_derived(self.token_key, f"friend's token|{id}"), secret_key=_derived(self.secret_key, f"friend's keys|{id}"),
         )
 

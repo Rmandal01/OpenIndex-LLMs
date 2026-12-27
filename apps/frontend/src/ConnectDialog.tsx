@@ -1,7 +1,7 @@
 import { Cloud, Monitor, Search, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { AppsTab } from './AppsTab'
-import { api, hosted, type App, type Preset, type Provider } from './api'
+import { api, hosted, type App, type Preset, type Provider, type Settings } from './api'
 import { Tile } from './Tile'
 import { ConfirmButton } from './ui'
 
@@ -11,6 +11,13 @@ const CUSTOM: Preset = {
 }
 
 type Tab = 'models' | 'apps'
+
+/** How much of the included AI is used today. The limit can be on more than requests, so `reached` decides. */
+export function Usage({ usage }: { usage: Provider['usage'] }) {
+  if (!usage) return 'Comes with this Index'
+  const time = new Date(usage.resets_at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+  return usage.reached ? `Today's limit is reached. It starts again at ${time}.` : `${usage.used} of ${usage.limit} requests used today. Starts again at ${time}.`
+}
 
 /** Where model providers and apps are connected. Keys and tokens go to the system's credential store, or an encrypted file when hosted. */
 export function ConnectDialog({ tab, onTab, providers, apps, onChanged, onAppsChanged, onClose }: {
@@ -26,6 +33,12 @@ export function ConnectDialog({ tab, onTab, providers, apps, onChanged, onAppsCh
 
   useEffect(() => dialog.current?.showModal(), [])
   useEffect(() => { void onAppsChanged() }, [onAppsChanged]) // tools and permissions change while agents work
+  const [locked, setLocked] = useState<boolean | null>(hosted ? null : false) // null until it's known
+  useEffect(() => {
+    if (!hosted) return
+    void onChanged().catch(() => {}) // how much of the included AI is used
+    api.get<Settings>('/settings').then((s) => setLocked(!!s.providers_locked), () => setLocked(false))
+  }, [])
   useEffect(() => { api.get<Preset[]>('/presets').then(setPresets, (e: Error) => setError(e.message)) }, [])
 
   const q = query.trim().toLowerCase()
@@ -87,10 +100,10 @@ export function ConnectDialog({ tab, onTab, providers, apps, onChanged, onAppsCh
                   <Tile name={p.name} url={p.base_url} />
                   <span className="min-w-0 flex-1">
                     <span className="flex items-center gap-1.5">{p.name}{p.local ? <Monitor size={12} className="text-muted" aria-label="Local" /> : <Cloud size={12} className="text-muted" aria-label="Cloud" />}</span>
-                    <span className="block truncate text-xs text-muted">{p.base_url}</span>
+                    <span className={`block text-xs text-muted ${p.managed ? '' : 'truncate'}`}>{p.managed ? <Usage usage={p.usage} /> : p.base_url}</span>
                   </span>
-                  <ConfirmButton label={`Remove ${p.name}`} confirm="Remove?" className="btn !h-8 !px-3 text-xs"
-                    onConfirm={() => api.delete(`/providers/${p.id}`).then(onChanged)}>Remove</ConfirmButton>
+                  {p.managed ? <span className="text-xs text-muted">Included</span> : <ConfirmButton label={`Remove ${p.name}`} confirm="Remove?" className="btn !h-8 !px-3 text-xs"
+                    onConfirm={() => api.delete(`/providers/${p.id}`).then(onChanged)}>Remove</ConfirmButton>}
                 </div>
               ))}
             </div>
@@ -99,9 +112,10 @@ export function ConnectDialog({ tab, onTab, providers, apps, onChanged, onAppsCh
 
         <section>
           <h3 className="mb-2 font-semibold">Providers</h3>
-          {available.length === 0 && <p className="py-4 text-muted">No provider matches “{query}”.</p>}
+          {locked && <p className="text-muted">This Index has Google apps, or had them, so it can only use the AI that comes with it. For a provider of your own, ask its owner for an Index without Google apps.</p>}
+          {locked === false && available.length === 0 && <p className="py-4 text-muted">No provider matches “{query}”.</p>}
           <div className="grid grid-cols-1 gap-x-8 sm:grid-cols-2">
-            {available.map((p) => {
+            {locked === false && available.map((p) => {
               const editing = form && (form.custom ? p === CUSTOM : p.base_url === form.base_url && p !== CUSTOM)
               return (
                 <div key={p.name} className={editing ? 'py-2.5 sm:col-span-2' : 'py-2.5'}>

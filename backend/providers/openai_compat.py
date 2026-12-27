@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .. import limits
 from .base import Message, Model, ProviderError, Tool, ToolCall, Usage, too_often
 
 TIMEOUT = httpx.Timeout(30, read=600)  # reasoning models can be silent for minutes
@@ -53,12 +54,14 @@ def _used_up(body: str) -> bool:
 
 
 class OpenAICompatible:
+    max_output: int | None = None  # tokens
+
     def __init__(self, name: str, base_url: str, key: str | None, transport: httpx.AsyncBaseTransport | None = None):
         self.name, self.base_url, self.key, self.transport = name, base_url.rstrip("/"), key, transport
 
     def _client(self) -> httpx.AsyncClient:
         headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
-        return httpx.AsyncClient(headers=headers, timeout=TIMEOUT, transport=self.transport)
+        return limits.http_client(headers=headers, timeout=TIMEOUT, transport=self.transport)
 
     def _error(self, status: int, body: bytes) -> ProviderError:
         try:
@@ -113,6 +116,8 @@ class OpenAICompatible:
             "messages": ([{"role": "system", "content": system}] if system else [])
             + [_wire(m) for m in messages],
         }
+        if self.max_output:
+            body["max_tokens"] = self.max_output
         if tools:
             body["tools"] = [
                 {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}}
@@ -183,7 +188,7 @@ class OpenAICompatible:
                     length += len(text)
                     yield text
             if u := chunk.get("usage"):  # some servers send a running total with every chunk
-                usage = Usage(u.get("prompt_tokens") or 0, u.get("completion_tokens") or 0)
+                usage = Usage(u.get("prompt_tokens") or 0, u.get("completion_tokens") or 0, u.get("total_tokens") or 0)
         if usage:
             yield usage
         # Checked before the tool calls: one that was cut off may have lost some of its arguments.
@@ -193,6 +198,8 @@ class OpenAICompatible:
             )
             raise ProviderError(f"{self.name}: the reply was cut off. Try again.")
         if finish == "length":
+            if self.max_output:
+                raise ProviderError(f"This reply was cut off: it reached this Index's limit of {self.max_output:,} tokens. Ask for the rest.")
             raise ProviderError(f"{self.name}: the reply hit the model's length limit")
         if finish == "content_filter":
             raise ProviderError(f"{self.name}: the reply was blocked by the provider's content filter")

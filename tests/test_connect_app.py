@@ -12,7 +12,7 @@ import httpx
 import pytest
 from fake_oauth import FakeApp
 from test_backend import FakeProvider
-from test_google import CLIENT, desk, lamp as google  # noqa: F401 - fixtures
+from test_google import CLIENT, SCOPES, lamp as google  # noqa: F401 - fixtures
 from test_sign_in import BROWSER, begin, call, finish, lamp, start  # noqa: F401 - fixtures
 
 from backend.core import apps as apps_module
@@ -573,3 +573,27 @@ def test_stopping_during_a_local_reconnect_keeps_the_app(client, lamp, monkeypat
         assert (saved["id"], saved["state"], saved["error"]) == (app, "idle", None)
         with pytest.raises(httpx.TransportError):
             httpx.get(opened[0])
+
+
+def test_one_sign_in_covers_all_of_googles_apps_but_the_card_turns_on_one(start, google, monkeypatch, request):  # noqa: F811
+    desk = FakeApp(google=google.google, shares=google)
+    request.addfinalizer(desk.stop)
+    monkeypatch.setitem(apps_module.GOOGLE_SCOPES, desk.url, SCOPES[:1])
+    monkeypatch.setattr(connect_app, "APPS", {"Gmail": google.url, "Google Docs": desk.url})
+    monkeypatch.setattr(connect_app, "POLL", 0.01)
+    client = start()
+    prepare(client)
+    client.put("/api/google-client", json=CLIENT)
+    agent = add_agent(client)
+    cid = client.post("/api/conversations", json={"agent_id": agent}).json()["id"]
+    reply = Chat(client, monkeypatch, cid, [ask()], ["ok"])
+    assert reply.card()["connect"]["google"] == ["Gmail", "Google Docs"]  # what the sign-in is for
+    assert finish(client, google.agree(reply.sign_in()["url"])).json()["state"] == "connected"
+    assert reply.end()["status"] == "done"
+    ids = {a["name"]: a["id"] for a in client.get("/api/apps").json()}
+    assert set(ids) == {"Gmail", "Google Docs"} and apps_of(client, agent) == [ids["Gmail"]]
+
+    reply = Chat(client, monkeypatch, cid, [ask(app="Google Docs")], ["ok"])
+    assert "google" not in reply.card()["connect"] and reply.answer().status_code == 200
+    assert reply.end()["status"] == "done" and not any("sign_in" in r for r in reply.shown)
+    assert apps_of(client, agent) == [ids["Gmail"], ids["Google Docs"]] and google.asked.count("authorization_code") == 1

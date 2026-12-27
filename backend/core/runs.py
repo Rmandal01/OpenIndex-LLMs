@@ -11,6 +11,7 @@ from contextlib import aclosing
 from uuid import uuid4
 
 from ..database.db import connect
+from ..providers import shared
 from . import chat
 from .apps import Apps
 from .chat import Turn, TurnError
@@ -185,6 +186,10 @@ class Runs:
             return None
         reply = live.reply
         return "waiting" if reply and any(t["status"] == "waiting" for t in reply["tools"]) else "working"
+
+    def exhausted(self, conversation_id: str) -> str | None:
+        """Why a background turn here couldn't get an answer today, or None."""
+        return shared.exhausted() if _model(conversation_id)[0] == shared.SHARED else None
 
     def user_is_there(self, conversation_id: str) -> bool:
         """Whether the user asked for the reply in progress, by a message or Regenerate. A window may not show it at the

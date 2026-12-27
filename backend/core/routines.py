@@ -210,9 +210,12 @@ class Scheduler:
 
     async def _follow(self, run_id: str, r: dict) -> None:
         try:
-            turn = self.runs.start(self.runs.agent_conversation(r["agent_id"]), r["task"], "routine", r["name"])
-            await asyncio.wait([turn])  # unlike awaiting it, this tells a stopped turn from this task being cancelled
-            error = "Stopped" if turn.cancelled() else turn.result()
+            conversation_id = self.runs.agent_conversation(r["agent_id"])
+            error = self.runs.exhausted(conversation_id)  # then the chat doesn't fill with tasks that nobody does
+            if not error:
+                turn = self.runs.start(conversation_id, r["task"], "routine", r["name"])
+                await asyncio.wait([turn])  # unlike awaiting it, this tells a stopped turn from this task being cancelled
+                error = "Stopped" if turn.cancelled() else turn.result()
         except Exception as e:  # noqa: BLE001 - every failure becomes the run's error
             error = str(e) or type(e).__name__
         with connect() as db:

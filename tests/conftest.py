@@ -2,10 +2,17 @@ import keyring
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import limits
 from backend.api.app import create_app
 from backend.database.db import connect
 
 TOKEN = "test-token"
+
+
+@pytest.fixture(autouse=True)
+def no_limits(monkeypatch):
+    """An Index with limits sets them for the whole process, so they must not last longer than its test."""
+    monkeypatch.setattr(limits, "current", limits.Limits())
 
 
 @pytest.fixture

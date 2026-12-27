@@ -9,9 +9,10 @@ from uuid import uuid4
 from keyring.errors import KeyringError
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from .. import limits
 from ..database.db import connect
 from ..providers.base import Tool
-from .apps import AppError
+from .apps import AppError, is_offered
 from .args import problem
 from .context import Context
 
@@ -32,6 +33,7 @@ APPS = {
 }
 NOT_HOSTED = {"Vercel"}  # it lets only programs on the user's computer, or ones that it has approved, sign in
 NO_NEW_FILES = {"Google Docs", "Google Sheets", "Google Slides"}  # they have no tool for a new one; Google Drive does
+NEW_FILES = "Google Docs, Sheets and Slides can only read and change files that exist. To create one, you need Google Drive as well. "
 MAX_APPS = 20  # per agent, as on its page
 POLL = 0.5  # seconds between looks at a sign-in
 
@@ -45,13 +47,17 @@ def _hosted(ctx: Context | None) -> bool:
     return bool(ctx and ctx.runs and ctx.runs.apps.hosted)
 
 
+def available() -> dict[str, str]:
+    return {name: url for name, url in APPS.items() if is_offered(url)}
+
+
 def tools(ctx: Context) -> list[Tool]:
-    names = [name for name in APPS if not (name in NOT_HOSTED and _hosted(ctx))]
+    names = [name for name in available() if not (name in NOT_HOSTED and _hosted(ctx))]
     return [Tool(
         CONNECT_APP,
         "Ask the user to connect one of these apps and turn it on for you. They get a card in this chat and decide there. "
-        "Use it only when the user wants the app connected. Google Docs, Sheets and Slides can only read and change files "
-        "that exist. To create one, you need Google Drive as well. The user can add any other app under Connect models > Apps.",
+        "Use it only when the user wants the app connected. " + (NEW_FILES if "Google Drive" in names else "") +
+        "The user can add any other app under Connect models > Apps.",
         {
             "type": "object",
             "properties": {"app": {"type": "string", "enum": names, "description": "The app to connect"}},
@@ -76,7 +82,7 @@ def _find(agent_id: str, url: str) -> tuple[list[str] | None, dict | None]:
 
 def _then(ctx: Context, name: str) -> str:
     """What the agent should know once it has this app."""
-    if name not in NO_NEW_FILES:
+    if name not in NO_NEW_FILES or "Google Drive" not in available():
         return ""
     mine, drive = _find(ctx.agent_id, APPS["Google Drive"])
     if drive and drive["id"] in (mine or []):
@@ -113,6 +119,9 @@ async def carry_out(
     if name in NOT_HOSTED and _hosted(ctx):
         run.update(status="error", result=f"Nothing was connected. {name} doesn't accept sign-ins from an Index on a server.")
         return
+    if name not in available():
+        run.update(status="error", result=f"Nothing was connected. {name} {limits.NOT_HERE}")
+        return
     if not ctx.runs.user_is_there(ctx.conversation_id):
         run.update(status="error", result=f"Only the user can connect {name}, and they have to be in the chat. Ask them to write to you about it here.")
         return
@@ -137,6 +146,8 @@ async def carry_out(
     card = {"name": name, "agent": ctx.agent_name, "connected": bool(row)}
     if row and (always := json.loads(row["always_allow"])):
         card["always_allow"] = always
+    if covers := await apps.google_covers(url):
+        card["google"] = covers
     run.update(status="waiting", can_always_allow=False, connect=card)
     apps.expect(run["id"])
     ctx.chain.not_connected.add(name)  # until it is

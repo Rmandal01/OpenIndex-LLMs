@@ -1,7 +1,7 @@
 """The contract every model provider implements."""
 
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 
@@ -38,6 +38,7 @@ class Model:
 class Usage:
     input_tokens: int
     output_tokens: int
+    total: int = field(default=0, compare=False)  # as the provider says; it may count more, such as thinking
 
 
 class ProviderError(Exception):

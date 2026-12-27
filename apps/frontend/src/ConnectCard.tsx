@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react'
 import { api, hosted, type App, type ToolRun } from './api'
 import { PRESETS } from './AppsTab'
 import { reveal } from './format'
+import { agree, GoogleConsent, list, mustAgree, type GoogleClient } from './google'
 import { hold } from './sessions'
 import { isSafe, newBrowser, openTab, startedHere } from './signIn'
 import { Tile } from './Tile'
@@ -16,7 +17,7 @@ export const Connecting = createContext({
 
 /** An agent's request to connect an app. All its text is ours: only `connect` is read, never what the model wrote. */
 export function ConnectCard({ run }: { run: ToolRun }) {
-  const { name, agent, connected } = run.connect!
+  const { name, agent, connected, google } = run.connect!
   const { status, sign_in: signIn } = run
   const { apps, open, openApps, onConnected } = useContext(Connecting)
   const preset = PRESETS.find((p) => p.name === name)
@@ -39,12 +40,12 @@ export function ConnectCard({ run }: { run: ToolRun }) {
   }
 
   // Google needs the user's own client ID first. It may be saved in Connect, or in another window.
-  const asksGoogle = waiting && !!preset?.google && !listed
-  const [client, setClient] = useState<'unknown' | 'missing' | 'saved'>('unknown')
+  const asksGoogle = waiting && !!preset?.google
+  const [client, setClient] = useState<GoogleClient | 'unknown' | 'failed'>('unknown')
+  const [consenting, setConsenting] = useState(false)
   useEffect(() => {
     if (!asksGoogle || open) return
-    const check = () => api.get<{ client_id: string }>('/google-client')
-      .then((c) => setClient(c.client_id ? 'saved' : 'missing'), () => setClient('saved')) // if not, Connect says why
+    const check = () => api.get<GoogleClient>('/google-client').then(setClient, () => setClient('failed')) // then Connect says why
     void check()
     window.addEventListener('focus', check)
     return () => window.removeEventListener('focus', check)
@@ -55,7 +56,8 @@ export function ConnectCard({ run }: { run: ToolRun }) {
     away.current = false
     card.current?.focus() // back from Connect
   }, [open])
-  const missing = asksGoogle && client === 'missing'
+  const saved = typeof client === 'object' ? client : null
+  const missing = asksGoogle && !listed && saved?.client_id === ''
 
   useEffect(() => { if (waiting) onConnected() }, []) // the page's list may be older than the card
   const before = useRef(status)
@@ -86,14 +88,16 @@ export function ConnectCard({ run }: { run: ToolRun }) {
       setSent(false)
     }
   }
-  const decide = (decision: 'allow' | 'deny') => {
-    if (hosted && decision === 'allow' && !listed) {
+  const decide = (decision: 'allow' | 'deny', agreed: GoogleClient | null = null) => {
+    if (decision === 'allow' && !agreed && asksGoogle && mustAgree(saved)) return setConsenting(true)
+    if (hosted && decision === 'allow' && (preset?.google ? google : !listed)) {
       hold(true)
       tab.current = openTab(name) // during the click
     }
-    void act(() => api.post(`/approvals/${encodeURIComponent(run.id)}`, {
-      decision, ...(hosted && decision === 'allow' && { browser: newBrowser(run.id) }),
-    }))
+    void act(async () => {
+      if (agreed) setClient(await agree(agreed))
+      await api.post(`/approvals/${encodeURIComponent(run.id)}`, { decision, ...(hosted && decision === 'allow' && { browser: newBrowser(run.id) }) })
+    })
   }
   const [cancelled, setCancelled] = useState(false)
   const cancel = () => act(async () => {
@@ -116,6 +120,7 @@ export function ConnectCard({ run }: { run: ToolRun }) {
           <>
             <p>{listed ? `It's already connected to Index. This turns it on for ${agent} only.` : `This also turns it on for ${agent}, and for no other agent.`}</p>
             {always.length > 0 && <p>Runs without asking: {always.map(reveal).join(', ')}.</p>}
+            {google && <p>You sign in to Google once for {list(google)}. All of them get connected if you tick every permission, but only {name} is turned on for {agent}.{saved?.google?.signed_in && ' This ends the Google sign-in you have now. If you stop halfway, Google stays disconnected.'}</p>}
             {preset?.note && <p className="text-muted">{preset.note}</p>}
             {missing && <p className="text-muted">Google needs you to make a client ID for Index. You do this once, for all of its apps here.</p>}
             <div className="flex flex-wrap justify-end gap-2">
@@ -142,6 +147,7 @@ export function ConnectCard({ run }: { run: ToolRun }) {
             {safe && here && <a ref={link} className={`${small} btn-primary`} href={signIn.url} target="_blank" rel="noopener noreferrer">Continue to {new URL(signIn.url).host}</a>}
           </div>
         )}
+        {consenting && saved && <GoogleConsent client={saved} onClose={() => setConsenting(false)} onAgree={() => { setConsenting(false); decide('allow', saved) }} />}
         {error && <p role="alert" className="text-red-400 [[data-theme=light]_&]:text-red-700">{error}</p>}
       </div>
     </section>

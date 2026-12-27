@@ -88,6 +88,13 @@ def _user_text(row: sqlite3.Row) -> str:
     return row["content"]
 
 
+def _still_on(agent_id: str | None, app_id: str) -> bool:
+    """Whether the agent may use the app now. The user may have turned it off during the reply."""
+    with connect() as db:
+        row = db.execute("SELECT apps FROM agents WHERE id = ?", (agent_id,)).fetchone()
+    return bool(row) and app_id in json.loads(row["apps"])
+
+
 def _system(name: str | None, about: str) -> str:
     return f"Your name is {name}.\n\n{about}".strip() if name else ""
 
@@ -384,6 +391,8 @@ async def _reply(
                     yield {"type": "tool", "run": {**run}}
                     if module:
                         result, failed = await module.call(tool, call.args, ctx)
+                    elif not _still_on(speaker.agent_id, app_id):
+                        result, failed = f"The user turned off {app_name} for you", True
                     else:
                         result, failed = await apps.call(app_id, tool, call.args)
                     run.update(status="error" if failed else "done", result=_clean(result))

@@ -13,6 +13,7 @@ from backend.api.app import Hosted, create_app
 from backend.core import apps as apps_module
 from backend.core import keys as keys_module
 from backend.database.db import connect
+from backend.limits import Limits
 
 TOKEN = "t" * 32
 BROWSER = "browser-0123456789-0123456789"
@@ -37,7 +38,7 @@ def start(tmp_path, monkeypatch, keys):
         while running:
             running.pop().__exit__(None, None, None)
         client = TestClient(
-            create_app(TOKEN, hosted=Hosted([HOST, "sandbox.example.com"], "s" * 32)), base_url="http://127.0.0.1",
+            create_app(TOKEN, hosted=Hosted([HOST, "sandbox.example.com"], "s" * 32, Limits())), base_url="http://127.0.0.1",
             headers={"X-Index-Token": TOKEN},
         )
         running.append(client.__enter__())
