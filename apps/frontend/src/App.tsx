@@ -3,16 +3,18 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { api, GONE, hosted, type Agent, type App as AppInfo, type Conversation, type ModelChoice, type Provider, type Routine, type Settings } from './api'
 import { AgentsPage } from './Agents'
+import { isGoogle } from './AppsTab'
 import { AvatarRenderer } from './Avatar'
 import { ChatPage } from './Chat'
 import { Connecting } from './ConnectCard'
 import { ConnectDialog } from './ConnectDialog'
 import { GroupDialog } from './Groups'
 import { useModels } from './ModelPicker'
+import { NewAgentDialog } from './NewAgent'
 import { notify } from './notify'
 import { Palette } from './Palette'
 import { RoutinesPage } from './Routines'
-import { forget, giveBack, leave, send, startEmpty } from './sessions'
+import { drafts, forget, giveBack, leave, send, startEmpty } from './sessions'
 import { inTab, LeaveDialog, SettingsPage, ShortcutsDialog, tabKeys } from './SettingsPage'
 import { arrange, Sidebar } from './Sidebar'
 import { SkillsPage } from './Skills'
@@ -44,12 +46,13 @@ document.addEventListener('input', (e) => {
 document.addEventListener('submit', (e) => typed.forEach((field) => { if (field.form === e.target) typed.delete(field) }))
 let leaving = false
 const SIGNED_OUT = 'signed-out'
-const unsent = () => !leaving && [document.getElementById('composer') as HTMLTextAreaElement | null, ...typed].some((field) => field?.isConnected && field.value.trim())
+const unsent = () => !leaving && (drafts.size > 0 || [document.getElementById('composer') as HTMLTextAreaElement | null, ...typed].some((field) => field?.isConnected && field.value.trim()))
 
 export function App({ initial }: { initial: Initial }) {
   const [view, setView] = useState<View>(() => startView(initial.agents))
   const [settings, setSettings] = useState(initial.settings)
   const [connecting, setConnecting] = useState<'models' | 'apps' | null>(null)
+  const [making, setMaking] = useState(false) // a new agent
   const [grouping, setGrouping] = useState<Conversation | 'new' | null>(null)
   const [apps, setApps] = useState<AppInfo[]>([])
   const [conversations, setConversations] = useState(initial.conversations)
@@ -64,6 +67,7 @@ export function App({ initial }: { initial: Initial }) {
   const [asking, setAsking] = useState<string[] | null>(null) // what would be interrupted by quitting or signing out
   const [stopped, setStopped] = useState(false)
   const [palette, setPalette] = useState(false)
+  const [finding, setFinding] = useState<string | null>(null) // the chat that is searched
   const [shortcuts, setShortcuts] = useState(false)
   const guest = !!settings.guest
   const models = useModels(providers)
@@ -136,6 +140,9 @@ export function App({ initial }: { initial: Initial }) {
 
   const starting = useRef<Promise<string> | null>(null) // the conversation being created, which a second quick message goes to as well
   useEffect(() => { starting.current = null }, [view])
+  const [fresh, setFresh] = useState(0)
+  const now = useRef(view)
+  now.current = view
   /** Sends to the open conversation, creating it on the first message. */
   const submit = async (turn: { content?: string; from?: string; replyTo?: string }) => {
     if (view.page !== 'chat' || !model) return false
@@ -143,15 +150,25 @@ export function App({ initial }: { initial: Initial }) {
     if (!id) {
       starting.current ??= api.post<Conversation>('/conversations', { agent_id: view.agentId }).then(({ id }) => {
         startEmpty(id)
+        if (now.current !== view) return id // the user went elsewhere, and stays there
         // The new chat has a message box of its own. It gets what was typed meanwhile at once, so no key falls between the two.
         const typed = (document.getElementById('composer') as HTMLTextAreaElement | null)?.value
         if (typed) giveBack(id, typed)
         flushSync(() => setView({ page: 'chat', id, agentId: view.agentId }))
+        drafts.delete('new')
         return id
       }).catch((e) => { starting.current = null; throw e })
-      id = await starting.current
+      id = await starting.current.catch((e) => {
+        // Its message box is gone, so the text waits for the next new chat. If one is open already, it starts anew to take it.
+        if (now.current !== view && turn.content) {
+          drafts.set('new', [turn.content, drafts.get('new')].filter(Boolean).join('\n\n'))
+          setFresh((n) => n + 1)
+        }
+        throw e
+      })
     }
     const done = send(id, model, turn)
+    if (open.current !== id) leave(id)
     setTimeout(() => void refresh().catch(() => {}), 150) // the title and order are saved as the turn starts
     const ok = await done
     // A reply you watched arrive is read; one that finished while you were elsewhere stays unread.
@@ -187,6 +204,19 @@ export function App({ initial }: { initial: Initial }) {
       if (title && title !== grouping.title) await api.patch(`/conversations/${grouping.id}`, { title })
       await refresh()
     }
+  }
+
+  const branch = async (id: string, messageId: string) => {
+    const made = await api.post<Conversation>(`/conversations/${id}/branch`, { message_id: messageId })
+    await refresh() // before opening it, so the chat knows its agents
+    setView((now) => (now === view ? { page: 'chat', id: made.id, agentId: null } : now)) // unless the user has moved on
+  }
+
+  const find = () => {
+    flushSync(() => setFinding(openId))
+    const field = document.getElementById('find') as HTMLInputElement | null
+    field?.focus()
+    field?.select()
   }
 
   const quit = async () => {
@@ -297,10 +327,11 @@ export function App({ initial }: { initial: Initial }) {
       const digit = e.shiftKey || (tab && e.code.startsWith('Numpad')) ? 0 // Alt and the number pad type characters on Windows
         : Number(/^[1-9]$/.exec(e.key)?.[0] ?? /^Digit([1-9])$/.exec(e.code)?.[1] ?? 0) // the code is for layouts where digits need Shift
       const action =
-        own && key === 'n' ? () => (e.shiftKey ? setGrouping('new') : setView({ page: 'agents', id: null }))
+        own && key === 'n' ? () => (e.shiftKey ? setGrouping('new') : setMaking(true))
         : own && digit ? () => { if (listed[digit - 1]) openAgent(listed[digit - 1]) }
         : e.altKey ? (mod || e.shiftKey ? null : key === 'arrowup' ? () => step(-1) : key === 'arrowdown' ? () => step(1) : null)
         : !mod ? null
+        : key === 'f' && !e.shiftKey && openId && !inTab() ? find // a tab has the browser's own search
         : key === 'k' ? () => setPalette(true)
         : key === 'b' ? toggleSidebar
         : key === ',' ? () => setView({ page: 'settings' })
@@ -343,9 +374,15 @@ export function App({ initial }: { initial: Initial }) {
               const url = `${location.pathname}?${key}=${encodeURIComponent(id)}#${sessionStorage.getItem('token') ?? ''}`
               window.open(url, '_blank', 'popup,width=1100,height=820')
             },
+            newAgent: chosenIn(() => setMaking(true)),
             newGroup: chosenIn(() => setGrouping('new')),
             editGroup: chosenIn((id) => setGrouping(conversations.find((c) => c.id === id)!)),
             editAgent: chosenIn((id) => setView({ page: 'agents', id })),
+            duplicateAgent: chosenIn(async (id: string) => {
+              const copy = await api.post<Agent>(`/agents/${id}/duplicate`, {})
+              await refresh()
+              setView((now) => (now === view ? { page: 'agents', id: copy.id } : now)) // unless the user has moved on
+            }),
             deleteAgent: async (id) => {
               if (agentId === id) newChat()
               await api.delete(`/agents/${id}`)
@@ -372,13 +409,13 @@ export function App({ initial }: { initial: Initial }) {
         {view.page === 'chat' && (
           <Connecting value={{ apps, open: connecting !== null, openApps: () => setConnecting('apps'), onConnected }}>
           <ChatPage
-            key={view.id ?? `new-${view.agentId}`}
+            key={view.id ?? `new-${view.agentId}-${fresh}`}
             id={view.id} title={conversation?.title ?? ''} conversation={conversation ?? null} inset={narrow || !sidebar}
             agent={agents.find((a) => a.id === agentId) ?? null} agents={agents} members={members}
             providers={providers} models={models} model={model}
-            onModel={chooseModel} onSend={submit} onSeen={markRead}
-            onAgent={newChat} onEditAgent={(id) => setView({ page: 'agents', id })} onEditGroup={() => setGrouping(conversation!)}
-            onConnect={() => setConnecting('models')} guest={guest}
+            onModel={chooseModel} onSend={submit} onSeen={markRead} onBranch={branch}
+            onAgent={newChat} onEditAgent={(id) => setView({ page: 'agents', id })} onEditGroup={() => setGrouping(conversation!)} onOpen={(id) => setView({ page: 'chat', id, agentId: null })}
+            onConnect={() => setConnecting('models')} finding={!!openId && finding === openId} onFound={() => setFinding(null)} guest={guest}
           />
           </Connecting>
         )}
@@ -388,7 +425,7 @@ export function App({ initial }: { initial: Initial }) {
             key={view.id} agents={agents} apps={apps} id={view.id} guest={guest} actAlone={!!settings.act_alone} onConnectApps={() => setConnecting('apps')} onChat={(id) => openAgent(agents.find((a) => a.id === id)!)}
             onChange={async (openId) => {
               await refresh()
-              setView((now) => (now === view ? { page: 'agents', id: openId } : now)) // unless the user has moved on
+              setView((now) => (now !== view ? now : openId ? { page: 'agents', id: openId } : { page: 'chat', id: null, agentId: null })) // unless the user has moved on
             }}
           />
         )}
@@ -411,6 +448,14 @@ export function App({ initial }: { initial: Initial }) {
         <ConnectDialog guest={guest} tab={connecting} providers={providers} apps={apps} onTab={setConnecting}
           onChanged={loadProviders} onAppsChanged={loadApps} onClose={() => setConnecting(null)} />
       )}
+      {making && (
+        <NewAgentDialog agents={agents} google={!guest && !!settings.act_alone && apps.some(isGoogle)} onClose={() => setMaking(false)} onCreated={async (id, open) => {
+          await refresh().catch(() => {}) // the agent exists all the same, and its chat shows it once the next poll brings it
+          if (!open) return
+          flushSync(() => setView((now) => (now === view ? { page: 'chat', id: null, agentId: id } : now))) // unless the user has moved on
+          if (!document.querySelector('dialog[open]')) document.getElementById('composer')?.focus()
+        }} />
+      )}
       {grouping && (
         <GroupDialog agents={agents} group={grouping === 'new' ? null : grouping} onSave={saveGroup} onClose={() => setGrouping(null)} />
       )}
@@ -421,8 +466,9 @@ export function App({ initial }: { initial: Initial }) {
           agents={agents} conversations={conversations} onClose={() => setPalette(false)}
           onOpen={(id) => setView({ page: 'chat', id, agentId: null })} onAgent={(id) => openAgent(agents.find((a) => a.id === id)!)}
           actions={[
+            ...(openId ? [{ label: 'Find in this chat', keys: inTab() ? undefined : 'Ctrl+F', run: find }] : []),
             { label: 'New chat', keys: 'Ctrl+Shift+O', run: () => newChat() },
-            { label: 'New agent', keys: tabKeys() ? 'Alt+N' : 'Ctrl+N', run: () => setView({ page: 'agents', id: null }) },
+            { label: 'New agent', keys: tabKeys() ? 'Alt+N' : 'Ctrl+N', run: () => setMaking(true) },
             { label: 'New group', keys: tabKeys() ? 'Alt+Shift+N' : 'Ctrl+Shift+N', run: () => setGrouping('new') },
             { label: 'Skills', run: () => setView({ page: 'skills' }) },
             ...(guest ? [] : [{ label: 'Routines', run: () => setView({ page: 'routines' }) }]),

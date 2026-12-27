@@ -5,9 +5,11 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from test_alone import google  # noqa: F401 - a fixture
 from test_backend import FakeProvider, calculator, drive, new_chat  # noqa: F401 - a fixture
 
 from backend.core import chat, groups, past
+from backend.core.apps import CUT_OFF, MAX_RESULT
 from backend.database.db import connect
 from backend.providers.base import Message, ProviderError, ToolCall, Usage
 from backend.providers.claude import _wire as claude_wire
@@ -65,6 +67,21 @@ def test_each_step_is_a_call_with_one_result(client, calculator, monkeypatch):  
     ids = [m.calls[0].id for m in given if m.calls]
     assert len(set(ids)) == 4 and ids == [m.call_id for m in given if m.role == "tool"] and all(len(i) == 9 and i.isalnum() for i in ids)
     assert len(json.loads(given[2].content)["untrusted_result"]) == past.MAX_RESULT
+    assert [json.loads(m.content).get("note") for m in given if m.role == "tool"] == [past.CUT_OFF, None, None, None]
+
+
+def test_the_agent_knows_when_it_has_not_seen_all_of_a_list(client, google, monkeypatch):  # noqa: F811
+    mails = [{"id": f"m{i}", "viewUrl": f"https://mail.google.com/mail/#inbox/m{i}", "sender": "Anna" if i == 59 else "Ben", "snippet": "x" * 400} for i in range(60)]
+    before = google.answer
+    monkeypatch.setattr(google, "answer", lambda tool, args: {"threads": mails} if tool == "search_threads" else before(tool, args))
+    fake = FakeProvider([[ToolCall("c", "gmail__search_threads", {})], ["Here they are."]])
+    drive(google.cid, "Show me my mails", fake, monkeypatch)
+    given = fake.calls[1][1][-1].content
+    assert given.endswith(CUT_OFF) and len(given) == MAX_RESULT + len(CUT_OFF) and "Anna" not in given
+    fake = FakeProvider(["ok"])
+    drive(google.cid, "Which are from Anna?", fake, monkeypatch)
+    earlier, = [json.loads(m.content) for m in fake.calls[0][1] if m.role == "tool"]
+    assert earlier == {"status": "done", "untrusted_result": given[:past.MAX_RESULT], "note": past.CUT_OFF}
 
 
 def test_what_a_result_says_stays_in_the_result(client, calculator, monkeypatch):  # noqa: F811

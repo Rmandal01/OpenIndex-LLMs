@@ -3,13 +3,16 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { api, type Agent, type Memory, type Routine } from './api'
 import { Avatar } from './Avatar'
 import { scheduleText } from './format'
+import { want } from './found'
+import { Library } from './Library'
+import type { Reply } from './made'
 import { ConfirmButton, Switch } from './ui'
 
 const here = Intl.DateTimeFormat().resolvedOptions().timeZone
 const when = (iso: string, timeZone = here) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone })
 
 /** What an agent does on its own and what it remembers, beside its chat. */
-export function Details({ agent, guest, onEdit, onClose }: { agent: Agent; guest: boolean; onEdit: () => void; onClose: () => void }) {
+export function Details({ agent, guest, onEdit, onOpen, onClose }: { agent: Agent; guest: boolean; onOpen: (conversation: string) => void; onEdit: () => void; onClose: () => void }) {
   const [routines, setRoutines] = useState<Routine[] | null>(null)
   const [memories, setMemories] = useState<Memory[] | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -42,14 +45,23 @@ export function Details({ agent, guest, onEdit, onClose }: { agent: Agent; guest
     await refresh()
   }
 
+  const show = (reply: Reply) => {
+    want(reply.id)
+    if (getComputedStyle(panel.current!).position === 'absolute') { // it covers the chat
+      (document.activeElement as HTMLElement | null)?.blur() // the message gets the focus, not the name
+      onClose()
+    }
+    onOpen(reply.conversation_id)
+  }
+
   return (
-    <aside ref={panel} aria-label={`Details of ${agent.name}`} className="appear flex w-80 flex-none flex-col overflow-y-auto border-l border-line px-5 pb-6 @max-3xl:absolute @max-3xl:inset-0 @max-3xl:w-full @max-3xl:border-0 @max-3xl:bg-bg"
+    <aside ref={panel} aria-label={`Details of ${agent.name}`} className="appear flex w-80 flex-none flex-col overflow-y-auto scroll-pt-14 border-l border-line px-5 pb-6 @max-3xl:absolute @max-3xl:inset-0 @max-3xl:w-full @max-3xl:border-0 @max-3xl:bg-bg"
       onKeyDown={(e) => {
         if (e.key !== 'Escape') return
         e.preventDefault() // keeps Esc from stopping a reply
         onClose()
       }}>
-      <div className="flex h-14 flex-none items-center justify-end gap-1">
+      <div className="sticky top-0 z-[1] flex h-14 flex-none items-center justify-end gap-1 bg-bg">
         <button className="icon-btn" aria-label={`Edit ${agent.name}`} title={`Edit ${agent.name}`} onClick={onEdit}><Pencil size={16} /></button>
         <button ref={close} className="icon-btn" aria-label="Close details" title="Close (Esc)" onClick={onClose}><X size={16} /></button>
       </div>
@@ -76,6 +88,8 @@ export function Details({ agent, guest, onEdit, onClose }: { agent: Agent; guest
           </li>
         ))}
       </ul>
+
+      <Library agent={agent} onShow={show} />
 
       <h3 ref={memoryHeading} tabIndex={-1} className="mt-6 font-semibold">Memories</h3>
       {memories?.length === 0 && <p className="mt-2 text-muted">Nothing remembered yet.</p>}

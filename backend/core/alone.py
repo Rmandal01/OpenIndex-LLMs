@@ -86,7 +86,7 @@ CREATE_EMPTY = (
 )
 EDIT_WITH = {"document": "Google Docs", "spreadsheet": "Google Sheets", "presentation": "Google Slides"}
 CREATED = "To change this file later, use the tools of {0}, and don't create it again. If you don't have them, load {0} with connect_app.\n\n"
-HAS_READ = "{} is on “Always allow”, but this chat has read from your Google account, so it asks once per reply."
+HAS_READ = "{} is on “Always allow”, but this chat has read from your Google account{}, so it asks once per reply."
 
 
 def on() -> bool:
@@ -196,7 +196,11 @@ class Alone:
                 return Verdict()
             if not self.apps.allowed(app_id, tool):
                 return Verdict(must_ask=True)
-            return Verdict() if app_id in self.agreed else Verdict(must_ask=True, card={"why": HAS_READ.format(tool)}, covers=app_id)
+            if app_id in self.agreed:
+                return Verdict()
+            with connect() as db:  # files can only be attached after this
+                files = db.execute("SELECT 1 FROM settings WHERE key = 'files_notice' AND value = 'true'").fetchone()
+            return Verdict(must_ask=True, card={"why": HAS_READ.format(tool, " or a file you attached" if files else "")}, covers=app_id)
         if tool in READS[name]:
             return Verdict(self.apps.only_reads(app_id, tool))
         args = {k: v for k, v in args.items() if v is not None and v != "" and v != []}

@@ -1,6 +1,8 @@
 import { BODY_NAMES, HEAD_NAMES } from 'visi-react'
 import { expect, test } from 'vitest'
 import { newLook } from './Agents'
+import type { Agent } from './api'
+import { newLooks } from './NewAgent'
 import { INDEX } from './Figure'
 
 test('new agents start with a look no other agent has, until all are taken', () => {
@@ -15,4 +17,10 @@ test('new agents start with a look no other agent has, until all are taken', () 
   }
   expect(new Set(agents.slice(0, 7).map((a) => a.head)).size).toBe(7) // different heads first
   expect(newLook(agents).head).toBeTruthy() // every look is taken now, so one repeats
+})
+
+test('the faces to choose from differ from each other and from the agents already there', () => {
+  const taken = newLook([]) as Agent
+  const looks = newLooks([taken])
+  expect(new Set([taken, ...looks].map((l) => `${l.head} ${l.hue}`)).size).toBe(looks.length + 1)
 })

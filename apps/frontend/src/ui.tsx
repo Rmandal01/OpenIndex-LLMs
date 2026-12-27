@@ -42,7 +42,7 @@ export function CopyButton({ text, label = 'Copy' }: { text: string | (() => str
   return (
     <button type="button" className="icon-btn" aria-label={copied ? 'Copied' : label} title={label}
       onClick={() => navigator.clipboard.writeText(typeof text === 'function' ? text() : text).then(() => setCopied(true), () => {})}>
-      {copied ? <Check size={14} /> : <Copy size={14} />}
+      {copied ? <Check size={16} /> : <Copy size={16} />}
     </button>
   )
 }

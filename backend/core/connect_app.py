@@ -13,7 +13,7 @@ from .. import limits
 from ..database.db import connect
 from ..providers.base import Tool
 from . import alone
-from .apps import GOOGLE_SCOPES, AppError, is_offered
+from .apps import GOOGLE_SCOPES, AppError, Apps, is_offered, prefix
 from .args import problem
 from .context import SKIPPED, Context
 
@@ -39,7 +39,8 @@ ON_DEMAND = (
     " Google's apps are only loaded into a chat when you call this: Google Drive finds, reads, organises and creates files, also new "
     "Google Docs, Sheets and Slides. Google Docs, Google Sheets and Google Slides read and change those that exist. Gmail reads "
     "and labels mail and writes drafts. Google Calendar reads and creates events. Call it when a task needs one of them; if it "
-    "needs several, load all of them first, before you use any. You don't need to ask the user in words first. If their OK is needed, Index asks."
+    "needs several, load all of them first, before you use any. Tools of theirs that you don't have now don't exist until you call this, "
+    "even if you used them earlier in this chat. You don't need to ask the user in words first. If their OK is needed, Index asks."
 )
 # Google's apps that an agent may load without a card although the user didn't turn them on for it, if they let it work alone
 FREE_FILES = {"Google Drive", *NO_NEW_FILES}
@@ -133,6 +134,25 @@ def loaded(conversation_id: str, agent_id: str | None, app_ids: list[str], by_us
     used = {r.get("app_id") for m in replies for r in json.loads(m["tools"]) if r["status"] == "done"}
     off = json.loads(agent["apps_off"]) if agent else [*GOOGLE_SCOPES]
     return [i for i in app_ids if i not in google] + [i for i, url in google.items() if i in used and (i in app_ids or url not in off and undecided_is_free(url, by_user))]
+
+
+def no_such_tool(called: str, offered: list[Tool], route: dict[str, tuple[str, str, str]], apps: Apps, not_connected: set[str]) -> str:
+    """The answer to a call of a tool that isn't there. If it is named like one of an app from the list above, or like the user
+    calls that app, it says how to get that app's tools, or which ones there are. It opens nothing."""
+    text = f"There is no tool called {called}"
+    names = next((t.schema["properties"]["app"]["enum"] for t in offered if t.name == CONNECT_APP), [])
+    with connect() as db:
+        known = [*((n, APPS[n]) for n in names), *db.execute("SELECT name, url FROM apps ORDER BY created_at")]
+    url = next((u for n, u in known if called.startswith(f"{prefix(n)}__")), None)
+    name = next((n for n in names if APPS[n] == url), None)
+    if not name:
+        return text
+    if there := [t for t, (app_id, _, _) in route.items() if apps.url(app_id) == APPS[name]]:
+        return f"{text}. The tools of {name} are: {', '.join(there)}"
+    if name in not_connected:  # the user was asked already
+        return text
+    return (f"{text}, because {name} isn't loaded. If the task needs it, call {CONNECT_APP} with the app \"{name}\" first. "
+            "Then use only the tools you get, by their exact names, and don't guess any.")
 
 
 async def _loads(ctx: Context, name: str, row: dict | None, mine: list[str]) -> bool:

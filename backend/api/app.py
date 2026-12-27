@@ -3,6 +3,7 @@
 import getpass
 import json
 import secrets
+from base64 import b64encode
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
@@ -12,19 +13,20 @@ from typing import Annotated, Literal
 from uuid import UUID, uuid4
 from zoneinfo import available_timezones
 
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from keyring.errors import KeyringError
 from pydantic import BaseModel, Field, StringConstraints, field_validator
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .. import limits
-from ..core import alone, computer, connect_app
+from ..core import alone, computer, connect_app, files
 from ..core.apps import (
-    CONSENT, GOOGLE_SCOPES, AppError, Apps, SignIn, delete_secret, google_client, has_consent, included_ai, offered_google, save_consent, save_secret,
+    CONSENT, GOOGLE_SCOPES, GOOGLE_URLS, AppError, Apps, SignIn, delete_secret, google_client, has_consent, included_ai, offered_google, save_consent, save_secret,
 )
 from ..core.chat import TurnError
 from ..core.routines import Scheduler
@@ -34,7 +36,7 @@ from ..limits import Limits
 from ..providers import registry, shared
 from ..providers.base import ProviderError
 from . import hosted as hosting
-from . import memory, review, routines, skills
+from . import library, memory, review, routines, skills
 
 DIST = Path(__file__).parents[2] / "apps" / "frontend" / "dist"
 CSP = (
@@ -130,6 +132,10 @@ class ConversationIn(BaseModel):
     title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=80)] = ""
 
 
+class BranchIn(BaseModel):
+    message_id: str  # the last one to copy, a reply
+
+
 class MembersIn(BaseModel):
     agent_ids: list[str]
 
@@ -150,6 +156,14 @@ class SearchIn(BaseModel):
     q: Annotated[str, StringConstraints(max_length=1000)]
 
 
+class FileIn(BaseModel):
+    id: Annotated[str, StringConstraints(max_length=100)]
+    name: Annotated[str, StringConstraints(max_length=1000)]
+
+
+Files = Annotated[list[FileIn], Field(max_length=100)]  # how many it can really be is up to core.files
+
+
 class ChatIn(BaseModel):
     provider_id: str
     model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
@@ -157,12 +171,14 @@ class ChatIn(BaseModel):
     from_id: str | None = None
     seen: int = 0  # how many messages from routines and agents the window shows after from_id
     reply_to_id: str | None = None  # the earlier message that a new one replies to
+    files: Files | None = None  # of the content; editing without it leaves them as they are
 
 
 class MessageIn(BaseModel):
     id: UUID  # made by the window, which knows its own message by it
-    content: Annotated[str, StringConstraints(max_length=2_000_000, pattern=r"\S")]
+    content: Annotated[str, StringConstraints(max_length=2_000_000, pattern=r"\S")] | None = None  # only with files
     reply_to_id: str | None = None
+    files: Files = []
 
 
 class LastModel(BaseModel):
@@ -180,6 +196,7 @@ class Settings(BaseModel):
     execution: Literal["ask", "always", "never"] | None = None  # commands on this computer
     timezone: str | None = None
     notifications: bool | None = None
+    files_notice: bool | None = None  # whether the user has read where files go
     primary_agent_id: str | None = None
 
     @field_validator("timezone")
@@ -257,6 +274,8 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
 
         keys.install(data_dir() / "keys.bin", hosted.secret_key)
     migrate()
+    with connect() as db:
+        files.clean_up(db)
     limits.start(hosted.limits if hosted else Limits())
     shared.set_up(limits.current.provider)
     if hosted:  # commands are off until the user allows them, also if the data comes from a local Index
@@ -413,6 +432,24 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
         )
         return agent_out(one("SELECT * FROM agents WHERE id = ?", aid))
 
+    @api.post("/agents/{aid}/duplicate")
+    def duplicate_agent(aid: str) -> dict:
+        """A new agent with the same look, instructions, model and apps. It has no chats, memories or routines."""
+        copied = ("instructions", "label", "head", "body", "hue", "mood", "group_name", "provider_id", "model", "apps", "apps_off")
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")  # so two copies at once don't get the same name
+            a = db.execute("SELECT * FROM agents WHERE id = ?", (aid,)).fetchone()
+            if not a:
+                raise HTTPException(404, "Not found")
+            taken = {r["name"].casefold() for r in db.execute("SELECT name FROM agents")}
+            names = (f"{a['name'][:80 - len(end)].rstrip()}{end}" for n in range(1, len(taken) + 2) for end in [" copy" if n == 1 else f" copy {n}"])
+            # Mail and calendar are only on for an agent that the user turned them on for. The copy opens them when a task needs them
+            personal = {r["id"] for r in db.execute("SELECT id, url FROM apps") if r["url"] in (GOOGLE_URLS["gmail"], GOOGLE_URLS["calendar"])}
+            new = {**{k: a[k] for k in copied}, "id": str(uuid4()), "name": next(n for n in names if n.casefold() not in taken),
+                   "apps": json.dumps([i for i in json.loads(a["apps"]) if i not in personal])}
+            db.execute(f"INSERT INTO agents ({', '.join(new)}) VALUES ({', '.join('?' * len(new))})", [*new.values()])
+        return agent_out(one("SELECT * FROM agents WHERE id = ?", new["id"]))
+
     @api.put("/agents/{aid}")
     def update_agent(aid: str, a: AgentIn) -> dict:
         others = rows(
@@ -496,6 +533,45 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
         run("INSERT INTO conversations (id, agent_id) VALUES (?, ?)", cid, c.agent_id)
         return conversation(cid)
 
+    @api.post("/conversations/{cid}/branch")
+    def branch(cid: str, b: BranchIn) -> dict:
+        """A new chat with the messages up to this reply. Nothing starts in it by itself."""
+        new = str(uuid4())
+        with connect() as db:
+            # First, because writing locks the database: so the marks and the messages are of the same moment. The marks count
+            # for the whole chat, whatever is copied. Without them it would look as if it had read nothing from outside
+            made = db.execute(
+                f"INSERT INTO conversations (id, title, agent_id, saw_private, saw_outside, read_at) "
+                f"SELECT ?, CASE title WHEN '' THEN '' ELSE substr('Branch of ' || title, 1, 80) END, agent_id, saw_private, saw_outside, {NOW} "
+                "FROM conversations WHERE id = ?", (new, cid),
+            ).rowcount
+            last = db.execute("SELECT seq FROM messages WHERE id = ? AND conversation_id = ? AND role = 'assistant'", (b.message_id, cid)).fetchone()
+            if not made or not last:  # raising undoes it
+                raise HTTPException(404, "That reply isn't saved yet, or it no longer exists")
+            db.execute(
+                "INSERT INTO conversation_agents (conversation_id, agent_id, position) "
+                "SELECT ?, agent_id, position FROM conversation_agents WHERE conversation_id = ?", (new, cid),
+            )
+            ids: dict[str, str] = {}
+            file_ids: dict[str, str] = {}
+            for m in db.execute("SELECT * FROM messages WHERE conversation_id = ? AND seq <= ? ORDER BY seq", (cid, last["seq"])).fetchall():
+                ids[m["id"]] = str(uuid4())
+                steps = json.loads(m["tools"])
+                for step in steps:
+                    step.pop("sign_in", None)
+                    if step["status"] in ("waiting", "running"):  # no question can be answered in two chats
+                        step["status"] = "stopped"
+                copy = {**m, "id": ids[m["id"]], "conversation_id": new, "tools": json.dumps(steps), "reply_to_id": ids.get(m["reply_to_id"])}
+                if m["left_out"]:  # or the model gets files again that it didn't take
+                    copy["left_out"] = json.dumps([{**f, "id": file_ids.get(f["id"], f["id"])} for f in json.loads(m["left_out"])])
+                del copy["seq"]
+                db.execute(f"INSERT INTO messages ({', '.join(copy)}) VALUES ({', '.join('?' * len(copy))})", [*copy.values()])
+                try:
+                    file_ids |= files.copy(db, m["id"], copy["id"], bool(hosted))
+                except files.FileError as e:  # raising undoes it all
+                    raise refused(e) from e
+        return conversation(new)
+
     @api.put("/conversations/{cid}/agents")
     def update_members(cid: str, m: MembersIn) -> dict:
         if not conversation(cid)["agent_ids"]:
@@ -534,7 +610,9 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
     @api.get("/conversations/{cid}/messages")
     def list_messages(cid: str) -> list[dict]:
         one("SELECT id FROM conversations WHERE id = ?", cid)
-        return [{**m, "tools": json.loads(m["tools"])} for m in rows("SELECT * FROM messages WHERE conversation_id = ? ORDER BY seq", cid)]
+        with connect() as db:
+            attached = files.of(db, cid)
+            return [files.message_out(m, attached) for m in db.execute("SELECT * FROM messages WHERE conversation_id = ? ORDER BY seq", (cid,))]
 
     @api.post("/search")  # what the user types stays out of addresses, which servers on the way may log
     def search(s: SearchIn) -> list[dict]:
@@ -561,10 +639,48 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
             match, q.strip(),
         )
 
+    # Files of messages. They are uploaded first, one by one, and get their name when the message is sent
+
+    def refused(e: files.FileError) -> HTTPException:
+        return HTTPException(e.status, {"message": str(e), "gone": e.gone} if e.gone else str(e))
+
+    @api.post("/files")
+    async def add_file(request: Request) -> dict:
+        """The body is the file, and nothing else about it is asked for."""
+        if not rows("SELECT 1 FROM settings WHERE key = 'files_notice' AND value = 'true'"):
+            raise HTTPException(400, "Read where your files go first.")
+        allowed, data = files.most(bool(hosted)), bytearray()
+        async for part in request.stream():
+            data += part
+            if len(data) > allowed.file:
+                raise refused(files.too_large(allowed))
+        try:
+            return await run_in_threadpool(files.add, bytes(data), bool(hosted))
+        except files.FileError as e:
+            raise refused(e) from e
+
+    @api.get("/files/{fid}")
+    def get_file(fid: str, response: Response) -> dict:
+        """As JSON, so that no address ever opens a file itself."""
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        row = one("SELECT name, kind, type, size, data FROM files WHERE id = ?", fid)
+        return {**row, "data": b64encode(row["data"]).decode()}
+
+    @api.delete("/files/{fid}")
+    def delete_file(fid: str) -> None:
+        """Only one that isn't sent yet."""
+        if runs.holds(fid):
+            raise HTTPException(404, "Not found")
+        run("DELETE FROM files WHERE id = ? AND message_id IS NULL", fid)
+
     @api.post("/conversations/{cid}/chat")
     async def send(cid: str, body: ChatIn) -> StreamingResponse:
+        given = None if body.files is None else [f.model_dump() for f in body.files]
+        content = body.content or (files.without_words(len(given)) if given else None)
         try:
-            return stream(await runs.stream(cid, body.provider_id, body.model, body.content, body.from_id, body.seen, body.reply_to_id))
+            return stream(await runs.stream(cid, body.provider_id, body.model, content, body.from_id, body.seen, body.reply_to_id, given))
+        except files.FileError as e:
+            raise refused(e) from e
         except TurnError as e:
             raise HTTPException(400, str(e)) from e
 
@@ -574,8 +690,12 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
         one("SELECT id FROM conversations WHERE id = ?", cid)
         if rows("SELECT 1 FROM messages WHERE id = ? AND conversation_id != ?", str(m.id), cid):
             raise HTTPException(400, "This message id is already in use")
+        if not m.content and not m.files:
+            raise HTTPException(400, "Write a message, or attach a file")
         try:
-            added = await runs.add(cid, str(m.id), m.content, m.reply_to_id)
+            added = await runs.add(cid, str(m.id), m.content or files.without_words(len(m.files)), m.reply_to_id, [f.model_dump() for f in m.files])
+        except files.FileError as e:
+            raise refused(e) from e
         except TurnError as e:
             raise HTTPException(400, str(e)) from e
         if not added:
@@ -784,6 +904,8 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
             locked["act_alone_locked"] = True
         if limits.current.guest:
             locked["guest"] = True
+        most = files.most(bool(hosted))
+        locked["files"] = {"file_bytes": most.file, "message_files": most.number, "message_bytes": most.message, "pdf": most.pdf}
         return {"name": limits.current.user_name or ("Guest" if limits.current.guest else getpass.getuser()), **saved, "act_alone": alone.on(), **locked}
 
     @api.patch("/settings")
@@ -800,7 +922,7 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
                     continue
                 db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, json.dumps(value)))
 
-    for module in (hosting, memory, review, routines, skills):
+    for module in (hosting, library, memory, review, routines, skills):
         api.include_router(module.router)
     app.include_router(api)
 

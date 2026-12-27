@@ -31,11 +31,11 @@ export function graphics() {
   return kind
 }
 
-/** A plain face in the agent's colour, for browsers without WebGL or a graphics card, and until the real picture is ready. */
+/** A plain face in about the colour visi gives the agent (it turns from sand towards red), for browsers without WebGL or a graphics card, and until the real picture is ready. */
 export function DrawnFace({ hue }: { hue: number }) {
   return (
     <svg viewBox="0 0 40 40" className="size-full" aria-hidden>
-      <path d="M7 34V20a13 13 0 0 1 26 0v14q-13 4-26 0Z" fill={`hsl(${hue + 50} 38% 70%)`} />
+      <path d="M7 34V20a13 13 0 0 1 26 0v14q-13 4-26 0Z" fill={`hsl(${46 - hue} 42% 72%)`} />
       <rect x="11.5" y="19" width="6" height="8" rx="3" fill="#fff" /><rect x="22.5" y="19" width="6" height="8" rx="3" fill="#fff" />
     </svg>
   )

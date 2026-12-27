@@ -42,6 +42,7 @@ export interface Message {
   source_name: string | null
   seq?: number // once it is saved
   reply_to_id?: string | null // the earlier message it answers
+  chosen_model?: string | null; switch_reason?: 'limit' | 'busy' | null // only if another model than the chosen one wrote at least its end
 }
 /** One tool call made while writing a reply. `at` is where in the reply's text it happened. */
 export interface ToolRun {
@@ -55,14 +56,16 @@ export interface ToolRun {
   document?: { title: string; others: boolean } // that document; no title: unknown. others: other people may see it
   other_way?: boolean // not run, because Index told the agent a better way. Its status is 'error', but nothing went wrong
   alone?: boolean // it ran without a card, because the user lets agents work on their own
-  app_id?: string // with `alone`: the app was only loaded for this chat, not turned on for the agent
   also?: string[] // more apps that were turned on with the one that connect_app was called for
   memory?: { id: string; shared: boolean } // what `remember` saved, for every agent or only for itself. It may have been deleted since
+  sign_in_needed?: boolean // it failed because the sign-in to `app_id` has ended. It stays so, even once the user has signed in again
+  app_id?: string // with `alone`: the app was only loaded for this chat, not turned on for the agent
   made?: { id: string; kind: string } // what it created in a Google app: 'document', 'event' and so on
   can_always_allow?: boolean // false: it asks every time. Missing in older chats
   google?: string // which of Google's own apps it is: 'drive', 'docs', 'sheets', 'slides', 'gmail' or 'calendar'
   ask?: string // the question that covers the whole call, with the names Index looked up for it, and effects one can't see
   names?: Record<string, unknown>; effects?: string[]
+  warn?: string[] // what the general question warns about, by Index's own rules
   connect?: { name: string; agent: string; connected: boolean; always_allow?: string[]; google?: string[] } // asks to connect an app; always_allow: tools that already run without asking; google: the apps its sign-in at Google covers, if it needs one
   sign_in?: { id: string; url: string } // while a hosted Index waits for the user to sign in to that app
   detail?: string // why connecting it failed, for the user
@@ -96,6 +99,7 @@ export interface Settings {
 export type ChatEvent =
   | { type: 'snapshot'; messages: Message[]; pending?: Message[] } // first event of /watch: everything so far, with the reply being written last; pending: see 'queued'
   | { type: 'start'; id: string; user_id: string | null; provider_name: string; model: string; agent_id: string | null; agent_name: string | null }
+  | { type: 'model'; model: string; chosen_model: string; switch_reason: 'limit' | 'busy' } // another model writes on; may come more than once
   | { type: 'delta'; text: string }
   | { type: 'tool'; run: ToolRun }
   | { type: 'done'; input_tokens: number | null; output_tokens: number | null; more: boolean } // more: another agent replies next

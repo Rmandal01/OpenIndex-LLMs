@@ -6,6 +6,7 @@ import re
 from ..providers.base import Message, ToolCall
 
 MAX_RESULT = 2000
+CUT_OFF = "Only the start of this result is kept."
 # How earlier versions wrote past steps into an agent's own words. Models learned to write that instead of calling a tool
 CALL_AS_TEXT = '[Tool call: {"app": "'
 NOT_DONE = "This step wasn't carried out."
@@ -56,7 +57,8 @@ def _made(row: dict) -> list[dict]:
 
 
 def _outcome(run: dict) -> dict:
-    return {"status": run["status"], "untrusted_result": (run.get("result") or "")[:MAX_RESULT]}
+    result = run.get("result") or ""
+    return {"status": run["status"], "untrusted_result": result[:MAX_RESULT], **({"note": CUT_OFF} if len(result) > MAX_RESULT else {})}
 
 
 def steps(row: dict) -> list[dict]:

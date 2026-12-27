@@ -5,10 +5,15 @@ from collections.abc import AsyncIterator
 import anthropic
 
 from .. import limits
-from .base import Message, Model, ProviderError, Tool, ToolCall, Usage, too_often
+from .base import Attached, Message, Model, ProviderError, Tool, ToolCall, Usage, too_often
 
 MAX_OUTPUT = 64_000
 DEFAULT_OUTPUT = 8192  # when the server doesn't say what the model can write
+
+
+def _file(f: Attached) -> dict:
+    kind = "image" if f.kind == "image" else "document"
+    return {"type": kind, "source": {"type": "base64", "media_type": f.type, "data": f.base64()}}
 
 
 def _wire(messages: list[Message]) -> list[dict]:
@@ -27,7 +32,9 @@ def _wire(messages: list[Message]) -> list[dict]:
             calls = [{"type": "tool_use", "id": c.id, "name": c.name, "input": c.args} for c in m.calls]
             out.append({"role": "assistant", "content": text + calls})
         elif m.role == "user" and out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
-            out[-1]["content"].append({"type": "text", "text": m.content})  # results and what follows them are one message
+            out[-1]["content"] += [*map(_file, m.files), {"type": "text", "text": m.content}]  # results and what follows them are one message
+        elif m.files:
+            out.append({"role": m.role, "content": [*map(_file, m.files), {"type": "text", "text": m.content}]})
         else:
             out.append({"role": m.role, "content": m.content})
     return out

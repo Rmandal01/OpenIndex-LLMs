@@ -1,5 +1,5 @@
 import {
-  AppWindow, BellOff, Blocks, Plus, ChevronsUpDown, Clock, Copy, EyeOff, FolderInput, FolderPlus, Keyboard, LoaderCircle, LogOut, MoreHorizontal, PanelLeft, Pencil, Pin, PinOff,
+  AppWindow, BellOff, Blocks, Plus, ChevronsUpDown, Clock, Copy, CopyPlus, EyeOff, FolderInput, FolderPlus, Keyboard, LoaderCircle, LogOut, MoreHorizontal, PanelLeft, Pencil, Pin, PinOff,
   Plug, Power, ScrollText, Search, Settings2, SquarePen, Star, SunMoon, Trash2, Users, X,
 } from 'lucide-react'
 import { useCallback, useRef, useState } from 'react'
@@ -57,6 +57,8 @@ export interface SidebarActions {
   markRead: (id: string) => void
   newWindow: (target: { conversation: string } | { agent: string }) => void
   editAgent: (id: string) => void
+  duplicateAgent: (id: string) => void
+  newAgent: () => void
   newGroup: () => void
   editGroup: (id: string) => void
   deleteAgent: (id: string) => void
@@ -119,6 +121,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
     'separator',
     { label: 'Copy conversation ID', icon: <Copy size={14} />, disabled: !a.conversation_id, onSelect: () => copy(a.conversation_id!) },
     { label: 'Edit agent', icon: <Pencil size={14} />, onSelect: () => act.editAgent(a.id) },
+    { label: 'Duplicate', icon: <CopyPlus size={14} />, onSelect: () => act.duplicateAgent(a.id) },
     'separator',
     { label: 'Hide from sidebar', icon: <EyeOff size={14} />, onSelect: () => act.patchAgent(a.id, { hidden: true }) },
     { label: 'Delete', icon: <Trash2 size={14} />, danger: true, confirm: 'Delete agent? Chats are kept', onSelect: () => act.deleteAgent(a.id) },
@@ -218,7 +221,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
         <div className="mb-4 grid grid-cols-2 pointer-coarse:mb-0">
-          {navButton('New agent', <Plus size={16} />, () => onView({ page: 'agents', id: null }), view.page === 'agents' && !view.id)}
+          {navButton('New agent', <Plus size={16} />, act.newAgent)}
           {navButton('New group', <Users size={16} />, act.newGroup)}
           {navButton('Skills', <ScrollText size={16} />, () => onView({ page: 'skills' }), view.page === 'skills')}
           {!guest && navButton('Routines', <Clock size={16} />, () => onView({ page: 'routines' }), view.page === 'routines')}

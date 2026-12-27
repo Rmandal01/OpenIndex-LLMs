@@ -115,7 +115,7 @@ def test_an_ended_sign_in_only_gives_an_error_until_the_user_starts_a_new_one(st
     assert call(client, app["id"]) == ("Sign in to Lamps again, under Apps.", True)
     runs = client.app.state.scheduler.runs
     _, _, missing = client.portal.call(runs.apps.tools_for, [app["id"]])
-    assert missing == [("Lamps", "Sign in to Lamps again, under Apps.")] and not [s for s in runs.apps.sign_ins.values() if s.state == "waiting"]
+    assert missing == [("Lamps", "Sign in to Lamps again, under Apps.", app["id"])] and runs.apps.sign_in_helps(app["id"], missing[0][1]) and not [s for s in runs.apps.sign_ins.values() if s.state == "waiting"]
     assert client.get("/api/apps").json()[0]["error"] == "Sign in to Lamps again, under Apps."
 
     sign_in = client.post(f"/api/apps/{app['id']}/connect", json={"browser": BROWSER}).json()["sign_in"]

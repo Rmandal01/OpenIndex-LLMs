@@ -10,7 +10,7 @@ export const inTab = () => matchMedia('(display-mode: browser)').matches
 export const tabKeys = () => inTab() && !/Mac/.test(navigator.platform)
 
 const shortcuts = () => [
-  ['Search and commands', 'Ctrl+K'], ['New chat', 'Ctrl+Shift+O'], ['New agent', tabKeys() ? 'Alt+N' : 'Ctrl+N'], ['New group', tabKeys() ? 'Alt+Shift+N' : 'Ctrl+Shift+N'],
+  ['Search and commands', 'Ctrl+K'], ...(inTab() ? [] : [['Find in this chat', 'Ctrl+F']]), ['New chat', 'Ctrl+Shift+O'], ['New agent', tabKeys() ? 'Alt+N' : 'Ctrl+N'], ['New group', tabKeys() ? 'Alt+Shift+N' : 'Ctrl+Shift+N'],
   ['Open an agent by its place in the sidebar', tabKeys() ? 'Alt+1 to 9' : 'Ctrl+1 to 9'], ['Previous or next in the sidebar', 'Alt+Up / Alt+Down'],
   ['Go to the message box', 'Ctrl+I'], ['Keyboard shortcuts', 'Ctrl+/'], ['Show or hide the sidebar', 'Ctrl+B'],
   ['Settings', 'Ctrl+,'], ['Stop a reply', 'Esc'], ['New line in a message', 'Shift+Enter'], ['Options for a chat or agent', 'Right-click'],

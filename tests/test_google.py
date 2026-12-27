@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -254,7 +255,7 @@ def test_an_app_without_a_sign_in_never_opens(start, lamp):  # noqa: F811
     apps = client.app.state.scheduler.runs.apps
     client.portal.call(apps.disconnect_google)
     tools, _, missing = client.portal.call(apps.tools_for, [app["id"]])
-    assert not tools and missing == [("Lamps", "Sign in to Google again, under Apps.")]
+    assert not tools and missing == [("Lamps", "Sign in to Google again, under Apps.", app["id"])] and apps.sign_in_helps(app["id"], missing[0][1])
     assert "url" in again(client, app)
 
 
@@ -560,7 +561,7 @@ def test_an_agent_only_uses_the_apps_that_are_on_for_it(start, both, monkeypatch
         client.post(f"/api/conversations/{cid}/chat", json={"provider_id": "p", "model": "m", "content": "go"})
         return client.get(f"/api/conversations/{cid}/messages").json()[-1]["tools"][-1]
 
-    assert use_tool("Desk__lamps")["result"] == "There is no tool called Desk__lamps"
+    assert use_tool("Desk__lamps")["result"].startswith("There is no tool called Desk__lamps, because Desk isn't loaded.")
     assert use_tool("Lamps__lamps")["result"] == "37 lamps"
     used = len(both.used)
 
@@ -610,6 +611,13 @@ def test_a_call_that_needs_googles_own_approval_was_not_made(start, lamp, status
     assert client.get("/api/apps").json()[0]["state"] == "connected"
     lamp.refuses_call = None
     assert call(client, app["id"]) == ("37 lamps", False)
+
+
+@pytest.mark.parametrize("reason, helps", [("refresh_failed", True), ("not_granted", True), ("token_rejected", False), ("new_token_rejected", False)])
+def test_a_new_sign_in_is_offered_only_if_it_helps(client, reason, helps):
+    apps = apps_module.Apps()
+    said = apps._ask_to_sign_in({"id": "g", "name": "Gmail", "url": next(iter(apps_module.GOOGLE_SCOPES))}, SimpleNamespace(reason=reason))
+    assert apps.sign_in_helps("g", said) is helps and not apps.sign_in_helps("g", "Something else") and not apps.sign_in_helps("h", said)
 
 
 def test_a_client_that_google_never_accepts_is_named_as_the_cause(start, lamp, monkeypatch):  # noqa: F811

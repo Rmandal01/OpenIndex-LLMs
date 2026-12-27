@@ -1,7 +1,7 @@
-import { Ban, Check, ChevronRight, CircleAlert, CornerDownRight, LoaderCircle, Wrench } from 'lucide-react'
-import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { api, hosted, type ToolRun } from './api'
-import { ConnectCard } from './ConnectCard'
+import { Ban, Check, ChevronRight, CircleAlert, CornerDownRight, LoaderCircle, TriangleAlert, Wrench } from 'lucide-react'
+import { Fragment, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { api, hosted, type App, type Message, type ToolRun } from './api'
+import { ConnectCard, Connecting } from './ConnectCard'
 import { reveal } from './format'
 import { list } from './google'
 import { Link } from './Link'
@@ -96,6 +96,25 @@ const EFFECTS: Record<string, string> = {
   meet_link: 'It adds a link for a video call.',
 }
 
+/** What the general question warns about. The backend decides which, see warn.py. */
+const WARNINGS: Record<string, string> = {
+  sends: "This sends an email right away. It can't be taken back.",
+  for_good: "This can't be undone.",
+  replaces: 'This replaces what is there now. Index keeps no copy of it.',
+  access: 'This gives other people access.',
+  link: 'Anyone with the link will be able to open it.',
+  link_change: 'Anyone with the link will be able to open and change it.',
+  guests: 'The guests will see this event.',
+  answer: 'The organizer will see your answer.',
+  new_file: 'This makes a new file.',
+  all_know: 'Every agent will know this.',
+  all_follow: 'Every agent will follow this.',
+  by_itself: 'The agent will do this by itself at these times.',
+}
+/** What the app says about its tool, with its name before it. A claim, so it never looks like Index's own word. */
+const CLAIMS: Record<string, string> = { says_deletes: 'says this can delete or overwrite something.', says_reads: 'says this only reads.' }
+const UNKNOWN = "Index can't say whether you can undo this, or who will see it."
+
 /** A date or time as the call gives it, never converted: "Thu, Jan 14, 2027, 12:00". On the same day as `from`, only the time. */
 function when(at: string, from?: string): string {
   const [day, time] = at.split('T')
@@ -179,6 +198,9 @@ export function Question({ run, agent = 'this agent' }: { run: ToolRun; agent?: 
   const own = command === null ? covered(run) : null
   const long = own?.full.filter((name) => [...reveal(name)].length > MAX_NAME) ?? []
   const effects = own ? run.effects!.map((e) => EFFECTS[e]).filter(Boolean) : []
+  const warn = own || run.for_reply || command !== null ? [] : run.warn ?? ['unknown']
+  const warnings = warn.filter((w) => Object.hasOwn(WARNINGS, w) || w === 'says_deletes')
+  const reads = !warnings.length && warn.length === 1 && warn[0] === 'says_reads'
   const always = !own && !builtIn && run.can_always_allow !== false // one tool can do more than the sentence says
   const tool = <p className="text-xs text-muted [overflow-wrap:anywhere]">{reveal(run.app)} · {reveal(run.tool)}</p>
   const input = <Tall className="rounded-lg bg-raised p-3"><Value value={run.args} /></Tall>
@@ -203,7 +225,7 @@ export function Question({ run, agent = 'this agent' }: { run: ToolRun; agent?: 
     <div role="group" aria-labelledby={`${id}-question`} aria-describedby={`${id}-notes`} className="my-3 flex flex-col gap-3 border-l-2 border-fg pl-4 text-sm">
       <div className="flex flex-col gap-1">
         <NeedsOk />
-        <p id={`${id}-question`} className="text-[15px] font-medium leading-relaxed [overflow-wrap:anywhere]">
+        <p id={`${id}-question`} className="text-chat font-medium [overflow-wrap:anywhere]">
           Let <bdi>{reveal(agent)}</bdi> {own?.question ?? (command !== null ? `run this command on ${hosted ? "this Index's" : 'your'} computer?`
             : run.for_reply ? `change this ${file?.kind ?? 'file'}?` : builtIn ? 'take this step?' : <>take this step in <bdi>{reveal(run.app)}</bdi>?</>)}
         </p>
@@ -214,14 +236,18 @@ export function Question({ run, agent = 'this agent' }: { run: ToolRun; agent?: 
         {run.why && <p className="break-words">{reveal(run.why)}</p>}
         {command !== null && <p>This runs with your access to the whole computer, not only the workspace folder. It can read, change or delete anything you can.</p>}
         {run.for_reply && <p>Your yes counts until this reply ends.</p>}
+        {warnings.map((w) => (
+          <p key={w} className="flex gap-2"><TriangleAlert size={14} aria-hidden className="mt-[3px] flex-none" /><span className="min-w-0">{Object.hasOwn(WARNINGS, w) ? WARNINGS[w] : <><Name>{run.app}</Name> {CLAIMS[w]}</>}</span></p>
+        ))}
+        {warnings.length < warn.length && <p className="text-muted">{reads ? <><Name>{run.app}</Name> {CLAIMS.says_reads}</> : UNKNOWN}</p>}
         {effects.length > 0 && <p>{effects.join(' ')}</p>}
         {!own && run.for_reply && run.document?.others !== false && <p>Others may be able to see it.</p>}
       </div>
       {own?.more}
-      {command !== null ? <pre className="whitespace-pre-wrap break-words rounded-lg bg-raised p-3 text-xs">{command}</pre> // whole, since its end matters as much
+      {command !== null ? <pre className="whitespace-pre-wrap break-words rounded-lg bg-raised p-3 text-[13px]">{command}</pre> // whole, since its end matters as much
         : own ? (
           <details className="group/tool">
-            <summary className="flex min-h-7 w-fit cursor-pointer list-none items-center gap-1 rounded-lg text-xs text-muted hover:text-fg pointer-coarse:min-h-11">Details<ChevronRight size={12} className="motion-safe:transition-transform group-open/tool:rotate-90" /></summary>
+            <summary className="flex min-h-7 w-fit cursor-pointer list-none items-center gap-1 rounded-lg text-[13px] text-muted hover:text-fg pointer-coarse:min-h-11">Details<ChevronRight size={12} className="motion-safe:transition-transform group-open/tool:rotate-90" /></summary>
             <div className="mt-1 flex flex-col gap-2">{tool}{input}</div>
           </details>
         ) : <div className="flex flex-col gap-2">{tool}{input}</div>}
@@ -296,7 +322,7 @@ function TurnedOn({ names, here }: { names: string[]; here: boolean }) {
 const MADE = ['document', 'spreadsheet', 'presentation']
 
 /** The files a reply made or changed whose address isn't in its text, each once. */
-function filesOf(text: string, tools: ToolRun[]) {
+export function filesOf(text: string, tools: ToolRun[]) {
   const linked = text.replace(/(`+)[^`][\s\S]*?\1/g, '') // an address in code is no link
   const files = new Map<string, { url: string; kind: string; title?: string }>()
   for (const run of tools) {
@@ -320,6 +346,40 @@ export function leftOpen(tools: ToolRun[]): string | null {
   if (open.every((run) => run.status === 'error')) return `${steps} didn't work`
   // One that was stopped while it ran may still have had its effect
   return `${steps} ${open.length === 1 ? "wasn't" : "weren't"} ${open.some((run) => run.status === 'stopped' && !run.skipped) ? 'finished' : 'done'}`
+}
+
+/** Says that another model than the chosen one took over. The chosen one may have written the beginning. */
+export function switched({ model, chosen_model: chosen, switch_reason: reason }: Pick<Message, 'model' | 'chosen_model' | 'switch_reason'>): string | null {
+  if (!model || !chosen || !reason) return null
+  const name = (id: string) => reveal(id.replace(/^models\//, ''))
+  return `Finished by ${name(model)}, because ${name(chosen)} ${reason === 'limit' ? 'has no requests left for now' : 'was overloaded'}.`
+}
+
+/** The apps that these steps need the user to sign in to again, and that still need it. */
+export const signedOutOf = (tools: ToolRun[], apps: App[]) =>
+  apps.filter((a) => a.state === 'error' && tools.some((run) => run.status === 'error' && run.sign_in_needed && run.app_id === a.id))
+
+/** Asks the user to sign in to an app again. Connect does it, as it also knows what Google needs. */
+export function SignInAgain({ tools }: { tools: ToolRun[] }) {
+  const { apps, openApps, onConnected } = useContext(Connecting)
+  const asked = tools.some((run) => run.sign_in_needed)
+  useEffect(() => { if (asked) onConnected() }, [asked, onConnected]) // the page's list may be older than the step
+  const names = signedOutOf(tools, apps).map((a) => reveal(a.name))
+  if (!names.length) return null
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2">
+      <p className="min-w-0 break-words"><bdi>{list(names)}</bdi> {names.length === 1 ? 'needs' : 'need'} you to sign in again.</p>
+      <button className="btn !h-8 pointer-coarse:!h-11" onClick={openApps}>Open Apps</button>
+    </div>
+  )
+}
+
+/** How a finished reply ended, and what its steps left open. The newest one leaves out what SignInAgain says. */
+export function Ended({ status, tools, last }: { status: Message['status']; tools: ToolRun[]; last: boolean }) {
+  const { apps } = useContext(Connecting)
+  const out = last ? signedOutOf(tools, apps) : []
+  const left = leftOpen(tools.filter((run) => !(run.sign_in_needed && out.some((a) => a.id === run.app_id))))
+  return [status === 'stopped' ? 'Stopped' : status === 'error' && 'Incomplete', left].filter(Boolean).join(', ')
 }
 
 const GOOGLE = ['Gmail', 'Google Calendar', 'Google Drive', 'Google Docs', 'Google Sheets', 'Google Slides']
@@ -385,7 +445,7 @@ export function Behind({ id, tools, model, agentId = null }: { id: string; tools
   )
 }
 
-const BUBBLE = 'my-2 w-fit max-w-full rounded-3xl bg-raised px-4 py-2.5 first:mt-0 last:mb-0 [&>*+*]:mt-3'
+const BUBBLE = 'my-2 w-fit max-w-full rounded-3xl bg-raised px-4 py-1.5 first:mt-0 last:mb-0 [&>*+*]:mt-3'
 
 /** A reply as a person would write it: its text, and what needs the user. The steps are in Behind. */
 export function ReplyBody({ text, tools, agent, finished = false, coming = false }: { text: string; tools: ToolRun[]; agent?: string; finished?: boolean; coming?: boolean }) {
@@ -419,7 +479,7 @@ export function ReplyBody({ text, tools, agent, finished = false, coming = false
   }
   write(text.length, true)
   for (const file of finished ? filesOf(text, tools) : []) {
-    parts.push(<p key={file.url} className="text-[15px]"><Link href={file.url} text="">{file.title ? <bdi>{reveal(file.title).replace(/\n/g, ' ')}</bdi> : `Open the ${file.kind}`}</Link></p>)
+    parts.push(<p key={file.url} className="text-chat"><Link href={file.url} text="">{file.title ? <bdi>{reveal(file.title).replace(/\n/g, ' ')}</bdi> : `Open the ${file.kind}`}</Link></p>)
   }
   close()
   return (

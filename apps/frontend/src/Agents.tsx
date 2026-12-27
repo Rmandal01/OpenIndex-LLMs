@@ -6,7 +6,7 @@ import { Figure, INDEX } from './Figure'
 import { ModelPicker, type ModelLists } from './ModelPicker'
 import { ConfirmButton } from './ui'
 
-const BLANK: AgentDraft = { name: '', instructions: '', head: 'capsule', body: 'slight', hue: 0, mood: 'neutral', pinned: false, group_name: '', apps: [], apps_off: [], provider_id: null, model: '', label: '' }
+export const BLANK: AgentDraft = { name: '', instructions: '', head: 'capsule', body: 'slight', hue: 0, mood: 'neutral', pinned: false, group_name: '', apps: [], apps_off: [], provider_id: null, model: '', label: '' }
 const HUES = [0, 45, 90, 135, 180, 225, 270, 315]
 const pick = <T,>(from: readonly T[]) => from[Math.floor(Math.random() * from.length)]
 

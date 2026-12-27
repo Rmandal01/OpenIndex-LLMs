@@ -700,7 +700,7 @@ def test_a_locked_credential_store_is_an_app_failure_and_closing_gives_a_readabl
         return (await opening)[2], (await apps.tools_for(["web"]))[2]
 
     closed, refused = asyncio.run(go())
-    assert closed == [("Stub", "Couldn't connect to Stub: it was closed while starting")]
+    assert closed == [("Stub", "Couldn't connect to Stub: it was closed while starting", "stub")]
     assert refused[0][0] == "Web" and "credential store refused" in refused[0][1]
 
 

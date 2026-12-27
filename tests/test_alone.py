@@ -3,6 +3,7 @@ with the names and hints that Google's servers listed in December 2026."""
 
 import asyncio
 import json
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -14,7 +15,7 @@ from test_backend import FakeProvider, drive, new_chat
 from test_owner import start  # noqa: F401 - a fixture
 
 from backend.core import alone, chat, connect_app, direct, review
-from backend.core.apps import GOOGLE_URLS, Apps, Connection
+from backend.core.apps import GOOGLE_URLS, Apps, Connection, prefix
 from backend.core.context import Context
 from backend.core.runs import Runs
 from backend.database.db import MIGRATIONS, connect
@@ -350,6 +351,13 @@ def test_an_app_that_was_turned_off_meanwhile(google, do, monkeypatch):
 
 
 # Other apps, once the chat has seen the user's data
+
+
+@pytest.mark.parametrize("files", [False, True])
+def test_the_question_names_a_file_only_if_files_can_be_attached(google, do, client, files):
+    client.patch("/api/settings", json={"files_notice": files})
+    why = do(("gmail", "search_threads", {}), ("web", "fetch", {"url": "https://example.com"}))[1]["card"]["why"]
+    assert "read from your Google account" + " or a file you attached" * files + ", so it asks" in why
 
 
 def test_an_always_allowed_app_asks_once_per_reply_in_a_chat_that_has_read(google, do, client):
@@ -843,6 +851,103 @@ def test_an_app_stays_loaded_while_it_is_used(client, google, monkeypatch):
     assert [offered() for _ in range(connect_app.KEEP_LOADED + 1)] == [{"web", "drive"}] * connect_app.KEEP_LOADED + [{"web"}]
     reply(google, [[ToolCall("x", "web__fetch", {"app_id": "gmail"})], ["ok"]])
     assert offered() == {"web"}  # an argument of the model's says nothing
+
+
+CREATE = ToolCall("c", "Google_Drive__create_file", NATIVE)
+LIST = ToolCall("l", "Google_Drive__list_files", {})
+
+
+@pytest.fixture
+def as_named(client, google, monkeypatch):
+    """Google Drive has the name that Index gives it, and nobody decided whether the agent may use it."""
+    nothing_decided(client)
+    real_loading(monkeypatch)
+    with connect() as db:
+        db.execute("UPDATE apps SET name = 'Google Drive' WHERE id = 'drive'")
+
+
+def test_a_guessed_tool_is_answered_with_how_to_get_the_real_ones(google, as_named):
+    runs = reply(google, [[CREATE], [CREATE, LIST], [LOAD("Google Drive")], [LIST], [CREATE], ["ok"]])
+    assert [r["status"] for r in runs] == ["error"] * 3 + ["done", "error", "done"] and not any(r["card"] for r in runs)
+    for r in runs[:3]:
+        assert r["app"] == "Unknown app" and "app_id" not in r
+        assert "because Google Drive isn't loaded" in r["result"] and 'call connect_app with the app "Google Drive" first' in r["result"]
+    assert runs[4]["result"].startswith("There is no tool called Google_Drive__list_files. The tools of Google Drive are: Google_Drive__")
+    assert "Google_Drive__create_file" in runs[4]["result"] and "web__" not in runs[4]["result"]
+    assert [name for name, _ in google.calls] == ["create_file"]
+
+
+def test_a_guess_loads_nothing_now_or_later(google, as_named):
+    for _ in range(2):
+        run, = reply(google, [[CREATE], ["ok"]])
+        assert run["status"] == "error" and not run["card"] and not google.calls
+        assert not any(t.startswith("Google_Drive__") for call in google.model.calls for t in call[2])
+
+
+def test_an_app_that_is_off_still_needs_the_users_yes(client, google, as_named):
+    with connect() as db:
+        db.execute("UPDATE agents SET apps_off = ?", (json.dumps([GOOGLE_URLS["drive"]]),))
+    runs = reply(google, [[CREATE], [LOAD("Google Drive")], [CREATE], ["ok"]])
+    assert [(r["status"], r["card"]) for r in runs] == [("error", False), ("denied", True), ("error", False)] and not google.calls
+    assert "connect_app" in runs[0]["result"] and runs[2]["result"] == "There is no tool called Google_Drive__create_file"  # they said no
+
+
+@pytest.mark.parametrize("name", ["Dropbox__list_files", "web__find", "Google_Drive_list_files", "list_files"])
+def test_other_names_that_do_not_exist_get_no_advice(google, as_named, name):
+    run, = reply(google, [[ToolCall("x", name, {"app": "Google Drive"})], ["ok"]])
+    assert run["result"] == f"There is no tool called {name}"
+
+
+GOOGLES = {name: app for name, url in connect_app.APPS.items() for app, address in GOOGLE_URLS.items() if url == address}
+
+
+def test_every_app_has_a_prefix_of_its_own():
+    assert {n: prefix(n) for n in connect_app.APPS} == {n: n.replace(" ", "_") for n in connect_app.APPS} and len(GOOGLES) == 6
+    assert (prefix("Mail, for work & everything else"), prefix("1. Mail"), prefix("…")) == ("Mail_for_work_everyt", "app_1_Mail", "app")
+
+
+@pytest.mark.parametrize("how, act_alone", [("named", True), ("named", False), ("renamed", True), ("twice", True)])
+@pytest.mark.parametrize("name, choice", [(n, c) for n in connect_app.APPS for c in ("on", "undecided", "off") if n in GOOGLES or c != "undecided"])
+def test_a_guess_leads_to_the_real_tools_of_every_app(client, google, monkeypatch, name, choice, act_alone, how):
+    url, real = connect_app.APPS[name], "fetch"
+    if name in GOOGLES:
+        real = max(alone.READS[GOOGLES[name]])
+    called = "Work: my own app, the 1st" if how == "renamed" else name
+    client.patch("/api/settings", json={"act_alone": act_alone})
+    nothing_decided(client)
+    real_loading(monkeypatch)
+    with connect() as db:
+        db.execute("DELETE FROM apps WHERE url = ?", (url,))
+        for i in range(1 + (how == "twice")):
+            db.execute("INSERT INTO apps (id, name, transport, url) VALUES (?, ?, 'http', ?)", (f"x{i}", called, url))
+        if choice == "on":
+            db.execute("UPDATE agents SET apps = ?", (json.dumps([f"x{i}"]),))
+        elif choice == "off":
+            db.execute("UPDATE agents SET apps_off = ?", (json.dumps([url]),))
+
+    async def nothing_to_open(*_):
+        return None
+
+    monkeypatch.setattr(Apps, "open", nothing_to_open)
+    guesses = [ToolCall(f"g{i}", f"{prefix(n)}__no_such", {}) for i, n in enumerate(dict.fromkeys([name, called]))]
+    *guessed, load, done = reply(google, [guesses, [LOAD(name)], [ToolCall("r", f"{prefix(called)}__{real}", {})], ["ok"]], decision="allow")
+    there = choice == "on" and not (act_alone and name in GOOGLES)
+    for r in guessed:
+        assert r["status"] == "error" and not r["card"]
+        if there:
+            assert f"The tools of {name} are: {prefix(called)}__" in r["result"] and "connect_app" not in r["result"]
+        else:
+            assert f'because {name} isn\'t loaded. If the task needs it, call connect_app with the app "{name}" first.' in r["result"]
+    assert load["status"] == "done" and load["card"] is not (choice == "on" or choice == "undecided" and act_alone)
+    assert done["status"] == "done" and done["app"] == called
+
+
+def test_the_advice_never_names_an_app_that_is_not_offered(client):
+    def advice(hosted):
+        ctx = SimpleNamespace(runs=SimpleNamespace(apps=SimpleNamespace(hosted=hosted)), agent_id="a")
+        return connect_app.no_such_tool("Vercel__deploy", connect_app.tools(ctx), {}, Apps(), set())
+
+    assert "connect_app" in advice(False) and advice(True) == connect_app.no_such_tool("Vercel__deploy", [], {}, Apps(), set()) == "There is no tool called Vercel__deploy"
 
 
 def test_in_a_group_each_agent_loads_its_own(client, google, monkeypatch):

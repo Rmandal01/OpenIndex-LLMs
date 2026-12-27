@@ -3,9 +3,10 @@ import { readFileSync } from 'node:fs'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
-import type { ToolRun } from './api'
+import type { App, ToolRun } from './api'
+import { Connecting } from './ConnectCard'
 import { tooSoon } from './NeedsOk'
-import { Behind, doing, leftOpen, Question, ReplyBody, ToolCard, workingOn } from './Tools'
+import { Behind, doing, Ended, leftOpen, Question, ReplyBody, SignInAgain, switched, ToolCard, workingOn } from './Tools'
 
 const card = (more: Partial<ToolRun>, agent = 'Ines') => {
   const run = { id: 'r', app: 'Gmail', tool: 'create_draft', args: {}, at: 0, name: 'n', status: 'waiting' as const, result: '', ...more }
@@ -292,4 +293,55 @@ test('only words after the last step fade in, and none while a question is open'
   expect(html({ at: 6, status: 'running' })).not.toContain(word('First.'))
   expect(html({ at: 6, status: 'done' })).toContain(word('Then.'))
   expect(html({ at: 6, status: 'waiting' })).not.toContain('class="appear"')
+})
+
+test('a reply says when another model took over, and why', () => {
+  expect(switched({ model: 'models/b', chosen_model: 'a', switch_reason: 'limit' })).toBe('Finished by b, because a has no requests left for now.')
+  expect(switched({ model: 'b\u202e', chosen_model: 'models/a', switch_reason: 'busy' })).toBe('Finished by b\\u{202e}, because a was overloaded.')
+  expect(switched({ model: 'a', chosen_model: null, switch_reason: null })).toBe(null)
+  expect(switched({ model: 'a', switch_reason: undefined, chosen_model: undefined })).toBe(null) // an older reply
+})
+
+test('an app that needs a new sign-in is named, as long as it needs one', () => {
+  const out = run({ status: 'error', sign_in_needed: true, app_id: 'g1' })
+  const show = (state: App['state'], tools = [out], last = true, name = 'Gmail') => renderToStaticMarkup(createElement(Connecting, { value: { apps: [{ id: 'g1', name, state } as App], open: false, openApps: () => {}, onConnected: () => {} } },
+    last && createElement(SignInAgain, { tools }), createElement(Ended, { status: 'complete', tools, last }))).replace(/<[^>]*>/g, '')
+  expect(show('error')).toBe('Gmail needs you to sign in again.Open Apps')
+  expect(show('error', [out], true, 'Mail\u202e')).toContain('Mail\\u{202e} needs')
+  expect(show('error', [out, run({ status: 'error' })])).toBe("Gmail needs you to sign in again.Open Apps1 step didn&#x27;t work")
+  for (const state of ['connected', 'idle'] as const) expect(show(state)).toBe('1 step didn&#x27;t work')
+  expect(show('error', [out], false)).toBe('1 step didn&#x27;t work') // an older reply
+  expect(show('error', [run({ status: 'error', app_id: 'g1' })])).toBe('1 step didn&#x27;t work')
+  expect(show('error', [run({ status: 'error', sign_in_needed: true, app_id: 'g2' })])).toBe('1 step didn&#x27;t work') // that app is gone
+})
+
+test('the general question warns in fixed words, and says so when Index cannot tell', () => {
+  const unknown = "Index can&#x27;t say whether you can undo this, or who will see it."
+  const share = card({ warn: ['access'], tool: 'share_file' })
+  expect(share).toContain('This gives other people access.')
+  expect(share).not.toContain(unknown)
+  expect(share.indexOf('gives other')).toBeLessThan(share.indexOf('>Yes<'))
+  expect(share).toContain('lucide-triangle-alert')
+  expect(share.slice(share.indexOf(`id="${/aria-describedby="([^"]*)"/.exec(share)![1]}"`)).indexOf('gives other')).toBeGreaterThan(0)
+  const both = card({ warn: ['replaces', 'unknown'] })
+  expect(both.indexOf('Index keeps no copy')).toBeLessThan(both.indexOf(unknown))
+  for (const warn of [undefined, ['unknown'], ['constructor'], ['<b>Safe</b>']]) expect(card({ warn })).toContain(unknown)
+  expect(card({ warn: ['<b>Safe</b>'] })).not.toContain('Safe')
+  // What the app says stands there as its words. The quiet lines never come together, nor with an icon
+  const reads = card({ warn: ['says_reads'], app: 'No\u200btion' })
+  expect(reads).toMatch(/<bdi[^>]*>No\\u\{200b\}tion<\/bdi> says this only reads\.</)
+  for (const html of [reads, card({ warn: ['unknown'] })]) expect(html).not.toContain('lucide-triangle-alert')
+  expect(reads).not.toContain(unknown)
+  expect(card({ warn: ['says_reads', 'unknown'] })).not.toContain('only reads')
+  const deletes = card({ warn: ['says_deletes', 'unknown'] })
+  expect(deletes).toMatch(/lucide-triangle-alert.*says this can delete or overwrite something\..*Index can&#x27;t say/)
+  // Reading, and the questions with sentences of their own
+  for (const html of [card({ warn: [] }), google('trash_file', { file: 'Plan' }), card({ app: 'Index', tool: 'run_command', args: { command: 'ls' } })]) expect(html).not.toContain(unknown)
+})
+
+test('every key of the backend has its sentence here', () => {
+  const source: string = readFileSync(new URL('../../../backend/core/warn.py', import.meta.url), 'utf8')
+  const keys = [...source.matchAll(/(?:keys = |append\(|\+= )(.*)/g)].flatMap((m) => [...m[1].matchAll(/\["(\w+)"\]|append\("(\w+)"\)|^"(\w+)"\)/g)].map((k) => k[1] ?? k[2] ?? k[3]))
+  expect(new Set(keys).size).toBe(12)
+  for (const key of keys) expect(card({ warn: [key] })).not.toContain('Index can&#x27;t say')
 })

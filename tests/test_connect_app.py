@@ -201,6 +201,25 @@ def test_a_no_to_an_app_that_is_connected_says_so(index, talk, lamp):  # noqa: F
     assert reply.end()["result"] == "Index asked them about connecting Gmail, and they said no."
 
 
+def test_a_step_says_when_a_new_sign_in_would_help(index, talk, lamp):  # noqa: F811
+    app = add_app(index, lamp)
+    index.patch(f"/api/apps/{app}", json={"always_allow": ["lamps"]})
+    with connect() as db:
+        db.execute("UPDATE agents SET apps = ? WHERE id = ?", (json.dumps([app]), talk.agent))
+    use = ToolCall("c", "Lamps__lamps", {})
+    lamp.refuses_call = None
+    reply = talk([use], ["ok"])
+    assert (reply.end()["status"], reply.shown[-1]["result"]) == ("done", "37 lamps") and "sign_in_needed" not in reply.saved()[0]
+    lamp.access.clear()
+    lamp.refresh.clear()
+    for _ in range(2):  # in a call, and then when the app can't be opened at all
+        reply = talk([use], ["ok"])
+        reply.end()
+        step = reply.saved()[0]
+        assert step["status"] == "error" and step["sign_in_needed"] is True and step["app_id"] == app and "again, under Apps" in step["result"]
+    assert step["name"] == "connect"
+
+
 def test_no_setting_answers_for_the_user(index, talk, monkeypatch):
     async def never(*_):
         raise AssertionError("Auto review was asked")

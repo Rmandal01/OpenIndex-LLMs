@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .. import limits
-from .base import Message, Model, ProviderError, Tool, ToolCall, Usage, too_often
+from .base import Attached, Message, Model, ProviderError, Tool, ToolCall, Usage, too_often
 
 TIMEOUT = httpx.Timeout(30, read=600)  # reasoning models can be silent for minutes
 # ponytail: name heuristic, since /models does not say what a model is for. Any hidden model can still be typed by ID.
@@ -21,7 +21,16 @@ MAX_WAIT = 60  # seconds before each; most limits are per minute
 REASONING = "reasoning_content"  # DeepSeek answers 400 if this isn't sent back with the tool calls it led to
 
 
-def _wire(m: Message) -> dict:
+def _file(f: Attached, host: str | None) -> dict:
+    if host == "api.mistral.ai":  # its own way for both
+        kind = "image_url" if f.kind == "image" else "document_url"
+        return {"type": kind, kind: f.url()}
+    if f.kind == "image":
+        return {"type": "image_url", "image_url": {"url": f.url()}}
+    return {"type": "file", "file": {"filename": f.name, "file_data": f.url()}}
+
+
+def _wire(m: Message, host: str | None = None) -> dict:
     if m.role == "tool":
         return {"role": "tool", "tool_call_id": m.call_id, "content": m.content}
     if m.calls:
@@ -33,6 +42,8 @@ def _wire(m: Message) -> dict:
         reasoning = next((c.extra[REASONING] for c in m.calls if c.extra and REASONING in c.extra), None)
         return {"role": "assistant", "content": m.content or None, "tool_calls": calls,
                 **({REASONING: reasoning} if reasoning else {})}
+    if m.files:
+        return {"role": m.role, "content": [*(_file(f, host) for f in m.files), {"type": "text", "text": m.content}]}
     return {"role": m.role, "content": m.content}
 
 
@@ -50,7 +61,7 @@ def _wait(headers: httpx.Headers, body: str) -> float | None:
 
 def _used_up(body: str) -> bool:
     """Whether the limit isn't one per minute: credit at OpenAI, a day's requests at Gemini, or a model that the key can't use."""
-    return "insufficient_quota" in body or "PerDay" in body or re.search(r"limit: 0\b", body) is not None
+    return "insufficient_quota" in body or re.search(r"per ?day|limit: 0\b", body, re.I) is not None
 
 
 class OpenAICompatible:
@@ -59,7 +70,9 @@ class OpenAICompatible:
     def __init__(self, name: str, base_url: str, key: str | None, transport: httpx.AsyncBaseTransport | None = None):
         self.name, self.base_url, self.key, self.transport = name, base_url.rstrip("/"), key, transport
         # DeepSeek answers 400 to calls from earlier replies without the reasoning of that time, which isn't saved
-        self.takes_past_calls = urlsplit(self.base_url).hostname != "api.deepseek.com"
+        self.host = urlsplit(self.base_url).hostname
+        self.takes_past_calls = self.host != "api.deepseek.com"
+        self.takes_pdf = self.host != "generativelanguage.googleapis.com"  # Google documents only images for this kind of address
 
     def _client(self) -> httpx.AsyncClient:
         headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
@@ -75,12 +88,22 @@ class OpenAICompatible:
         except (ValueError, AttributeError, IndexError):
             message = None
         text = body.decode("utf-8", "replace")
-        if (status == 429 or '"RESOURCE_EXHAUSTED"' in text) and not _used_up(text):
-            return too_often(self.name)
-        message = str(message or f"HTTP {status}")
-        if self.key:
-            message = message.replace(self.key, "[key]")
-        return ProviderError(f"{self.name}: {message[:500]}", status)
+        limited, used_up = status == 429 or '"RESOURCE_EXHAUSTED"' in text, _used_up(text)
+        if limited and not used_up:
+            e = too_often(self.name)
+        else:
+            message = str(message or f"HTTP {status}")
+            if self.key:
+                message = message.replace(self.key, "[key]")
+            e = ProviderError(f"{self.name}: {message[:500]}", status)
+        if limited:
+            e.refusal = "minute" if not used_up else "gone" if re.search(r"limit: 0\b", text) else "day"
+            e.free = "free_tier" in text and not re.search(r"paid_?tier", text, re.I)
+        elif status == 503 or '"UNAVAILABLE"' in text:
+            e.refusal = "busy"
+        elif status == 404:
+            e.refusal = "gone"
+        return e
 
     async def _get(self, path: str) -> dict | list:
         try:
@@ -116,8 +139,11 @@ class OpenAICompatible:
             "stream": True,
             "stream_options": {"include_usage": True},
             "messages": ([{"role": "system", "content": system}] if system else [])
-            + [_wire(m) for m in messages],
+            + [_wire(m, self.host) for m in messages],
         }
+        if self.host == "openrouter.ai" and any(f.kind == "pdf" for m in messages for f in m.files):
+            # Otherwise it has the PDF read by a paid service for models that can't
+            body["plugins"] = [{"id": "file-parser", "pdf": {"engine": "native"}}]
         if self.max_output:
             body["max_tokens"] = self.max_output
         if tools:

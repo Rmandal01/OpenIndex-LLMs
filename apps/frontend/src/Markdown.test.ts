@@ -4,7 +4,7 @@ import { expect, test } from 'vitest'
 import { Markdown } from './Markdown'
 
 /** The places that stand after the links of a text. */
-const places = (text: string) => [...renderToStaticMarkup(createElement(Markdown, { text })).matchAll(/<\/a><span class="text-xs text-muted"> \(<bdi dir="ltr">([^<]*)<\/bdi>\)<\/span>/g)].map((m) => m[1])
+const places = (text: string) => [...renderToStaticMarkup(createElement(Markdown, { text })).matchAll(/<\/a><span class="text-\[0\.8em\] text-muted \[overflow-wrap:anywhere\]"> \(<bdi dir="ltr">([^<]*)<\/bdi>\)<\/span>/g)].map((m) => m[1])
 
 test('a link says where it leads', () => {
   expect(places('[the report](https://example.com/a?mail=secret)')).toEqual(['example.com'])

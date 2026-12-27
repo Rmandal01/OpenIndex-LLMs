@@ -4,7 +4,7 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from ..providers.base import Message, Provider, Tool
+from ..providers.base import Attached, Message, Provider, Tool
 from . import past
 
 MAX_REPLIES = 8  # agent replies per user message, so agents can't hand work around forever
@@ -64,16 +64,17 @@ def view(rows: list[dict], agent_id: str | None, tasks: list[tuple[str, str]], r
     seen: list[Message] = []
     recorded = False  # whether the last message is a record, which the next one joins
 
-    def add(role: str, text: str) -> None:
+    def add(role: str, text: str, files: tuple[Attached, ...] = ()) -> None:
         nonlocal recorded
         if role == "user" and seen and seen[-1].role == "user" and (merge or recorded):
-            text = f"{seen.pop().content}\n\n{text}"
-        seen.append(Message(role, text))
+            before = seen.pop()
+            text, files = f"{before.content}\n\n{text}", before.files + files
+        seen.append(Message(role, text, files=files))
         recorded = False
 
     for r in rows:
         if r["role"] == "user":
-            add("user", "\n\n".join(filter(None, [r.get("reply_to"), r["text"]])))
+            add("user", "\n\n".join(filter(None, [r.get("reply_to"), r.get("notes"), r["text"]])), r.get("sent", ()))
         elif r["agent_id"] == agent_id:
             if not records:
                 seen += past.replay(r)

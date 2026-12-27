@@ -8,6 +8,7 @@ import time
 import pytest
 
 from backend.core import computer
+from backend.core.apps import CUT_OFF
 from backend.database.db import data_dir
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX commands")
@@ -126,7 +127,7 @@ def test_a_command_starts_in_the_workspace_and_reports_its_exit_code(client):
 
 def test_output_is_cut(client):
     result, failed = call("run_command", command="head -c 5000000 /dev/zero | tr '\\0' x")
-    assert not failed and result.endswith("[result cut off]") and len(result) < computer.MAX_RESULT + 50
+    assert not failed and result.endswith(CUT_OFF) and len(result) == computer.MAX_RESULT + len(CUT_OFF)
 
 
 def test_a_slow_command_is_stopped_and_keeps_its_output(client, monkeypatch):

@@ -19,6 +19,7 @@ from .base import Message, Model, ProviderError, Tool, ToolCall, Usage
 from .openai_compat import TIMEOUT, OpenAICompatible
 
 SHARED = "shared"  # the id of its row
+IMAGE = 5000  # characters that an image counts as, which is more than its tokens. PDFs aren't taken here
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 
 
@@ -215,18 +216,20 @@ class _Counted(httpx.AsyncBaseTransport):
 
     def __init__(self, p: SharedProvider, inner: httpx.AsyncBaseTransport | None):
         self.p, self.inner = p, inner or httpx.AsyncHTTPTransport()
+        self.images, self.hidden = 0, 0  # in the request that comes next, and how many characters they take in it
         self.taken: tuple[str, int] | None = None  # by the latest request, until it is settled. A reply that is stopped never is
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if not str(request.url).startswith(self.p.base_url.rstrip("/") + "/"):
             raise httpx.UnsupportedProtocol("Not the owner's provider", request=request)
-        size = len(request.content.decode())  # with the tools, which an app of the user's describes
+        images = self.images * IMAGE
+        size = len(request.content.decode()) - self.hidden + images  # with the tools, which an app of the user's describes
         if size > self.p.input_characters:
             raise ProviderError(_or_own(
                 f"This chat is too long for {self.p.name} here: {size:,} characters, and {self.p.input_characters:,} are allowed. "
                 "Start a new chat."
             ))
-        guess = len(request.content) // 3  # rather too high; corrected afterwards
+        guess = (len(request.content) - self.hidden + images) // 3  # rather too high; corrected afterwards
         self.taken = (_take(self.p, guess), guess)
         response = await self.inner.handle_async_request(request)
         if response.status_code != 200:
@@ -247,9 +250,11 @@ class Shared(OpenAICompatible):
     def __init__(self, p: SharedProvider, transport: httpx.AsyncBaseTransport | None = None):
         super().__init__(p.name, p.base_url, p.key or None, transport)
         self.p, self.max_output = p, p.output_tokens
+        self.images = self.hidden = 0
 
     def _client(self) -> httpx.AsyncClient:
         self.counted = _Counted(self.p, self.transport)
+        self.counted.images, self.counted.hidden = self.images, self.hidden
         headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
         return httpx.AsyncClient(headers=headers, timeout=TIMEOUT, transport=self.counted, follow_redirects=False)
 
@@ -260,8 +265,13 @@ class Shared(OpenAICompatible):
         return [Model(m, _shown(m)) for m in self.p.models]
 
     def _error(self, status: int, body: bytes) -> ProviderError:
-        """Without what only concerns the owner, such as the project the key belongs to."""
         e = super()._error(status, body)
+        shown = self._without_the_owners(e, status, body)
+        shown.refusal, shown.free = e.refusal, e.free
+        return shown
+
+    def _without_the_owners(self, e: ProviderError, status: int, body: bytes) -> ProviderError:
+        """Without what only concerns the owner, such as the project the key belongs to."""
         if status == 429 or '"RESOURCE_EXHAUSTED"' in body.decode("utf-8", "replace"):
             return ProviderError(_or_own(
                 f"{self.name} itself accepts no more requests at the moment. This isn't your own daily limit, so Index "
@@ -278,6 +288,8 @@ class Shared(OpenAICompatible):
     ) -> AsyncIterator[str | Usage | ToolCall]:
         if model not in self.p.models:
             raise ProviderError(f"{self.name} can only be used here with: {', '.join(map(_shown, self.p.models))}. Choose one of them.")
+        files = [f for m in messages for f in m.files]
+        self.images, self.hidden = len(files), sum(len(f.url()) for f in files)
         async for part in super().stream(model, system, messages, tools):
             if isinstance(part, Usage):
                 self.counted.settle(part.input_tokens, max(part.total - part.input_tokens, part.output_tokens))

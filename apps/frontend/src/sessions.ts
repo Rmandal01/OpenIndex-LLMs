@@ -119,7 +119,7 @@ export function leave(id: string) {
   if (current === id) current = null
   const turn = turns.get(id)
   if (!turn) return
-  if (droppable(turn)) forget(id)
+  if (droppable(turn)) unfollow(id)
   else turn.left = turn.away = true // the answer may still be a refusal
 }
 
@@ -166,7 +166,16 @@ connection.back = async () => {
   set(id, { error: 'Index stopped before it replied.' }) // which also offers to try again
 }
 
+/** What is typed but not sent, by chat. All new chats share one, so it stays while you choose an agent. */
+export const drafts = new Map<string, string>()
+
+/** For a chat that is deleted. */
 export function forget(id: string) {
+  drafts.delete(id)
+  unfollow(id)
+}
+
+function unfollow(id: string) {
   turns.get(id)?.abort.abort()
   turns.delete(id)
   sessions.delete(id)
@@ -231,12 +240,12 @@ async function interject(id: string, model: ModelChoice, content: string, replyT
   handed.set(id, mine)
   try {
     await before
-    // After a wait the chat may have been left, or opened again, so only the server knows whether a turn runs.
-    let unsure = !!before
+    // The chat may have been left meanwhile, or opened again, so only the server knows whether a turn runs.
+    let asked = false
     for (;;) {
       await until(() => !running(id) || turns.get(id)?.open !== false) // the server may not know of the turn yet
-      if (!running(id) && !unsure) break
-      unsure = false
+      if (!running(id) && asked) break
+      asked = true
       const error = await handOver(id, m)
       if (!error) {
         const late = sending.has(m.id) && !running(id) && pending().includes(m) // the turn ended before this answer came
@@ -376,6 +385,8 @@ async function follow(
             agent_id: event.agent_id, agent_name: event.agent_name,
           }
           set(id, { speaker: event.agent_id })
+        } else if (event.type === 'model') {
+          reply = { ...reply!, model: event.model, chosen_model: event.chosen_model, switch_reason: event.switch_reason }
         } else if (event.type === 'delta') {
           reply = { ...reply!, content: reply!.content + event.text }
         } else if (event.type === 'tool') {

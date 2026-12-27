@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from ..database.db import connect
 from ..providers import shared
-from . import chat
+from . import chat, files
 from .apps import Apps
 from .chat import Turn, TurnError
 from .context import Chain
@@ -47,8 +47,13 @@ class Live:
                 "id": event["id"], "role": "assistant", "content": "", "status": "complete",
                 "provider_name": event["provider_name"], "model": event["model"], "input_tokens": None,
                 "output_tokens": None, "tools": [], "agent_id": event["agent_id"], "agent_name": event["agent_name"],
-                "source": "user", "source_name": None, "reply_to_id": None,
+                "source": "user", "source_name": None, "reply_to_id": None, "chosen_model": None, "switch_reason": None,
+                "files": [], "left_out": None,
             }
+        elif event["type"] == "left_out":
+            self.reply["left_out"] = event["files"]
+        elif event["type"] == "model":
+            self.reply |= {k: event[k] for k in ("model", "chosen_model", "switch_reason")}
         elif event["type"] in ("queued", "user"):  # messages that the user sent during the turn
             pass
         elif event["type"] == "delta":
@@ -73,7 +78,7 @@ class Runs:
 
     async def stream(
         self, conversation_id: str, provider_id: str, model: str, content: str | None = None, from_id: str | None = None,
-        seen: int = 0, reply_to_id: str | None = None,
+        seen: int = 0, reply_to_id: str | None = None, attached: list[dict] | None = None,
     ) -> AsyncIterator[dict]:
         """Starts a turn for the window and returns its events. The turn goes on if the iterator is closed; `stop` ends it.
 
@@ -86,7 +91,9 @@ class Runs:
             raise TurnError("This chat is still busy. Wait for the reply to finish, or stop it.") from None
 
         def prepare() -> Turn:
-            turn = chat.prepare(conversation_id, provider_id, model, content, from_id, seen=seen, reply_to_id=reply_to_id)
+            if any(self.holds(f["id"]) for f in attached or []):
+                raise files.FileError("A file was sent already.")
+            turn = chat.prepare(conversation_id, provider_id, model, content, from_id, seen=seen, reply_to_id=reply_to_id, attached=attached)
             self.declined.pop(conversation_id, None)
             return turn
 
@@ -105,7 +112,7 @@ class Runs:
 
         return events()
 
-    async def add(self, conversation_id: str, message_id: str, content: str, reply_to_id: str | None = None) -> bool:
+    async def add(self, conversation_id: str, message_id: str, content: str, reply_to_id: str | None = None, attached: list[dict] | None = None) -> bool:
         """Gives a message by the user to the turn in progress, which reads it before its next step. False if there is
         none that can still take it. A card that waits is closed: the message is no yes. Raises TurnError if it replies to
         a message that isn't in this chat."""
@@ -116,14 +123,17 @@ class Runs:
             return True
         if not live or not live.turn or live.turn.closed or live.finished.is_set():
             return False
-        if reply_to_id:
-            with connect() as db:
+        with connect() as db:
+            if reply_to_id:
                 chat.replied_to(db, conversation_id, reply_to_id)
+            given = files.check(db, attached or [])
+        if any(self.holds(f["id"]) for f in given):
+            raise files.FileError("A file was sent already.")
         message = {
             "id": message_id, "conversation_id": conversation_id, "role": "user", "content": content, "status": "complete",
             "provider_name": None, "model": None, "input_tokens": None, "output_tokens": None, "tools": [], "agent_id": None,
             "agent_name": None, "source": "user", "source_name": None, "reply_to_id": reply_to_id,
-            "created_at": stamp(now()),
+            "chosen_model": None, "switch_reason": None, "files": given, "left_out": None, "created_at": stamp(now()),
         }
         live.turn.pending.append(message)
         live.sent = True
@@ -134,6 +144,10 @@ class Runs:
             elif sign_in := run.get("sign_in"):
                 self.apps.cancel_sign_ins(lambda s: s.id == sign_in["id"])  # noqa: B023 - it's called at once
         return True
+
+    def holds(self, file_id: str) -> bool:
+        """Whether the file belongs to a message that the agent at work hasn't read yet, so it isn't saved."""
+        return any(f["id"] == file_id for live in [*self.live.values()] if live.turn for m in live.turn.pending for f in m["files"])
 
     def _has(self, conversation_id: str, live: Live | None, message_id: str) -> bool:
         if live and live.turn and any(m["id"] == message_id for m in live.turn.pending):
@@ -200,10 +214,10 @@ class Runs:
             raise
         except Exception as e:  # noqa: BLE001 - nobody awaits this task, so every failure is passed on here
             if not live.prepared.is_set():
-                live.failure, live.error = e, str(e) if isinstance(e, TurnError) else "The turn couldn't start"
+                live.failure, live.error = e, str(e) if isinstance(e, (TurnError, files.FileError)) else "The turn couldn't start"
             else:
                 live.publish({"type": "error", "message": "Something went wrong while replying"})
-            if not isinstance(e, TurnError):
+            if not isinstance(e, (TurnError, files.FileError)):
                 logging.getLogger(__name__).exception("A turn failed")
 
     def _end(self, conversation_id: str, live: Live) -> None:
@@ -267,7 +281,8 @@ class Runs:
                 "SELECT * FROM messages WHERE conversation_id = ? AND (? IS NULL OR seq < ?) ORDER BY seq",
                 (conversation_id, cut, cut),
             ).fetchall()
-        messages = [{**dict(r), "tools": json.loads(r["tools"])} for r in rows]
+            attached = files.of(db, conversation_id)
+        messages = [files.message_out(r, attached) for r in rows]
         if queue and live.reply:
             messages.append({**live.reply})
         pending = [*live.turn.pending] if queue and live.turn else []

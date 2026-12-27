@@ -4,6 +4,8 @@
 @import 'katex/dist/katex.min.css';
 
 :root {
+  --chat: 17px; /* what the user and the agents write, and the message box */
+  --chat-line: 27px;
   color-scheme: dark;
   --bg: #101010;
   --raised: #1a1a1a;
@@ -29,6 +31,9 @@
   --color-edge: var(--edge);
   --color-muted: var(--muted);
   --color-fg: var(--fg);
+  --text-chat: var(--chat);
+  --text-chat--line-height: var(--chat-line);
+  --text-chat--font-weight: 425;
   --font-sans: 'Geist Variable', system-ui, sans-serif;
   --font-mono: 'Geist Mono Variable', ui-monospace, monospace;
 }
@@ -99,30 +104,33 @@
 dialog::backdrop { background: rgb(0 0 0 / 0.5); }
 
 /* Replies */
-.prose { font-size: 15px; line-height: 1.65; overflow-wrap: anywhere; }
-.prose > * + * { margin-top: 1em; }
-.prose h1, .prose h2, .prose h3, .prose h4 { font-weight: 600; line-height: 1.3; }
-.prose > * + :is(h1, h2, h3, h4) { margin-top: 1.6em; }
-.prose h1 { font-size: 1.4em; }
-.prose h2 { font-size: 1.2em; }
+.prose { font-size: var(--chat); line-height: var(--chat-line); font-weight: 425; overflow-wrap: anywhere; }
+.prose > * + * { margin-top: 0.75em; }
+.prose :is(h1, h2, h3, h4, strong, th) { font-weight: 650; }
+.prose :is(h1, h2, h3, h4) + * { margin-top: 0.5em; }
 .prose ul { list-style: disc; padding-left: 1.4em; }
 .prose ol { list-style: decimal; padding-left: 1.6em; }
-.prose li + li { margin-top: 0.35em; }
-.prose li > :is(ul, ol) { margin-top: 0.35em; }
+.prose li + li { margin-top: 0.15em; }
+.prose li > :is(ul, ol) { margin-top: 0.15em; }
 .prose li::marker { color: var(--muted); }
 .prose .contains-task-list { list-style: none; padding-left: 0; }
-.link { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; text-decoration-color: color-mix(in srgb, var(--fg) 25%, transparent); overflow-wrap: anywhere; }
+.link { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px; text-decoration-color: color-mix(in srgb, var(--fg) 50%, transparent); overflow-wrap: anywhere; }
+.link:has(svg) { text-decoration-color: color-mix(in srgb, var(--fg) 18%, transparent); } /* an app's icon already shows that it is a link */
 .link:hover { text-decoration-color: currentColor; }
 /* No line at the side, so that it looks less like Index's own questions, see Question in Tools.tsx. */
 .prose blockquote { padding-left: 1.4em; color: var(--muted); }
 .prose hr { border-color: var(--line); }
 .prose code { font-family: var(--font-mono); font-size: 0.88em; }
 .prose :not(pre) > code { background: var(--line); border-radius: 4px; padding: 0.15em 0.35em; }
-.prose pre { overflow-x: auto; padding: 12px 16px; font-size: 14px; line-height: 1.55; }
-.prose table { display: block; overflow-x: auto; border-collapse: collapse; }
-.prose :is(th, td) { border-bottom: 1px solid var(--line); padding: 6px 16px 6px 0; text-align: left; vertical-align: top; }
-.prose th { font-weight: 600; }
+.prose pre { overflow-x: auto; padding: 12px 16px; font-size: 0.9em; line-height: 1.55; }
+.prose table { display: block; font-size: 0.93em; overflow-x: auto; border-collapse: collapse; }
+.prose :is(th, td) { border-bottom: 1px solid var(--line); padding: 6px 16px 6px 0; text-align: left; vertical-align: top; overflow-wrap: break-word; }
 .prose .katex-display { overflow-x: auto; overflow-y: hidden; }
+
+/* What was found in the chat, see Find.tsx. The current match is set apart by more than its tone. */
+::highlight(found) { background-color: var(--edge); color: var(--fg); }
+[data-theme='light'] ::highlight(found) { background-color: #c4c4c4; }
+::highlight(found-now) { background-color: var(--fg); color: var(--bg); text-decoration: underline; }
 
 /* Code is set in weight and tone rather than colour: the agents are the only colour in Index. */
 .hljs-comment, .hljs-quote, .hljs-meta { color: var(--muted); font-style: italic; }
@@ -146,8 +154,11 @@ dialog::backdrop { background: rgb(0 0 0 / 0.5); }
 .waiting { animation: waiting 1.4s ease-in-out infinite; }
 @keyframes waiting { 50% { opacity: 0.35; } }
 /* What an agent does now: light runs through the words. */
-.shimmer { color: transparent; background: linear-gradient(100deg, var(--muted) 40%, var(--fg) 50%, var(--muted) 60%) 100% 0 / 250% 100%; background-clip: text; animation: shimmer 2.2s linear infinite; }
+.shimmer { color: transparent; background: linear-gradient(100deg, var(--muted) 40%, var(--fg) 50%, var(--muted) 60%) 100% 0 / 250% 100%; background-clip: text; animation: shimmer 2.8s linear infinite; }
 @keyframes shimmer { to { background-position: -50% 0; } }
+/* What scrolls away at the top fades out. Only as far as the space above the first message, which stays whole. */
+.fade-top { mask-image: linear-gradient(transparent, #000 16px); }
+
 .sway { animation: sway 1.1s ease-in-out infinite alternate; }
 @keyframes sway { from { transform: rotate(-7deg); } to { transform: rotate(7deg); } }
 @media (prefers-reduced-motion: reduce) {

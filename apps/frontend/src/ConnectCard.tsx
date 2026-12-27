@@ -117,7 +117,7 @@ export function ConnectCard({ run }: { run: ToolRun }) {
     <section ref={card} tabIndex={-1} aria-label={title} className={`my-3 flex min-w-0 flex-col gap-3 break-words border-l-2 pl-4 text-sm ${waiting || status === 'running' ? 'border-fg' : 'border-line'}`}>
       <div className="flex flex-col gap-1">
         {waiting && <NeedsOk />}
-        <p className="text-[15px] font-medium leading-relaxed"><bdi>{title}</bdi></p>
+        <p className="text-chat font-medium"><bdi>{title}</bdi></p>
       </div>
       {waiting && (
         <>

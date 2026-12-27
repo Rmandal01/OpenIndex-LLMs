@@ -41,6 +41,8 @@ def backup() -> Response:
     # ponytail: copied in memory, so no file with every chat can be left behind; use a file once databases outgrow that
     with connect() as db, closing(sqlite3.connect(":memory:")) as copy:
         db.backup(copy)
+        copy.execute("PRAGMA temp_store = MEMORY")
+        copy.execute("VACUUM")  # without the room that deleted files leave, or backups would never get smaller again
         data = copy.serialize()
     return Response(data, media_type="application/vnd.sqlite3", headers={
         "Content-Disposition": f'attachment; filename="index-{datetime.now(UTC):%Y-%m-%d}.sqlite"', "Cache-Control": "no-store",

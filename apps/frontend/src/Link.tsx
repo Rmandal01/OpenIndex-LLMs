@@ -57,13 +57,13 @@ export function Link({ href, text, children }: { href: string; text: string; chi
   const address = [...reveal(url?.protocol === 'mailto:' ? url.pathname : (url?.href ?? href).replace(/^https?:\/\//, '').replace(/\/$/, ''))]
   return (
     <>
-      <a href={href} target="_blank" rel="noopener noreferrer" className={`link ${app ? 'relative pl-[1.4em]' : ''}`}
+      <a href={href} target="_blank" rel="noopener noreferrer" className={`link ${app ? 'relative ml-[0.15em] pl-[1.5em]' : ''}`}
         onMouseEnter={(e) => setAt(e.currentTarget.getClientRects()[0])} onMouseLeave={() => setAt(null)}
         onFocus={(e) => { if (e.currentTarget.matches(':focus-visible')) setAt(e.currentTarget.getClientRects()[0]) }} onBlur={() => setAt(null)}>
-        {app && <span className="absolute left-0 top-[0.1em] size-[1em] [&>svg]:size-full" aria-hidden dangerouslySetInnerHTML={{ __html: ICONS[app] }} />}
+        {app && <span className="absolute left-0 top-[0.18em] size-[1em] [&>svg]:size-full" aria-hidden dangerouslySetInnerHTML={{ __html: ICONS[app] }} />}
         {children}
       </a>
-      {place && <span className="text-xs text-muted"> (<bdi dir="ltr">{place}</bdi>)</span>}
+      {place && <span className="text-[0.8em] text-muted [overflow-wrap:anywhere]"> (<bdi dir="ltr">{place}</bdi>)</span>}
       {at && createPortal(
         <span aria-hidden className="appear pointer-events-none fixed z-50 flex max-w-80 items-center gap-1 rounded-xl border border-line bg-raised px-3 py-2 text-xs text-muted shadow-lg [@media(hover:none)]:hidden"
           style={{ left: Math.max(8, Math.min(at.left, innerWidth - 328)), ...(at.top > 56 ? { bottom: innerHeight - at.top + 6 } : { top: at.bottom + 6 }) }}>

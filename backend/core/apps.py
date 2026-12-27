@@ -68,6 +68,7 @@ NOT_CONFIRMED = (
 )
 NO_GOOGLE_CLIENT = "Enter your Google client ID and secret first."
 MAX_RESULT = 20_000  # characters of a tool result kept for the model and the transcript
+CUT_OFF = "\n[Index cut this result off here. There is more that you haven't seen. If that matters, read the rest or say that it's missing.]"
 CALLBACK = "/oauth/{issuer_hash}/callback"  # where an app's sign-in page sends the user back to, when hosted
 
 # Google's own servers, and what Index asks for at each. Programs can't register at Google, so the user makes a client
@@ -190,6 +191,12 @@ def _google() -> str:
 
 def _is_google(url: str) -> bool:
     return url in GOOGLE_SCOPES or url == _google()
+
+
+def prefix(name: str) -> str:
+    """What the names of an app's tools begin with."""
+    start = re.sub(r"[^a-zA-Z0-9]+", "_", name).strip("_")[:20] or "app"
+    return f"app_{start}" if start[0].isdigit() else start  # Gemini refuses names that start with a digit
 
 
 def offered_google() -> list[str]:
@@ -323,7 +330,7 @@ def _unconfirmed(e: BaseException) -> bool:
 
 
 def cut(text: str) -> str:
-    return text if len(text) <= MAX_RESULT else text[:MAX_RESULT] + "\n[result cut off]"
+    return text if len(text) <= MAX_RESULT else text[:MAX_RESULT] + CUT_OFF
 
 
 def _text(result: Any) -> str:
@@ -435,6 +442,7 @@ class Apps:
         self.origin = f"https://{host}"
         self.sign_ins: dict[str, SignIn] = {}  # by the `state` that the app's sign-in page sends back
         self.challenges: dict[str, Challenge | None] = {}  # of apps that wait for the user to sign in
+        self.to_sign_in: dict[str, str] = {}  # what was said about an app when a new sign-in would help
         self.live: dict[str, Connection] = {}
         self.approvals: dict[str, asyncio.Future[str]] = {}
         self.browsers: dict[str, str] = {}  # the browser that agreed to connect an app, by the call that asked
@@ -558,7 +566,18 @@ class Apps:
         refused = _is_google(row["url"]) and isinstance(e, OAuthError) and e.reason == "new_token_rejected"
         return refused or isinstance(e, AuthorizationRequiredError)  # a wrong token raises it too
 
+    def sign_in_helps(self, app_id: str, result: str) -> bool:
+        """Whether a call or an app failed with this because the user has to sign in again."""
+        return self.to_sign_in.get(app_id) == result
+
     def _ask_to_sign_in(self, row: dict, e: OAuthError) -> str:
+        message = self._how_to_sign_in(row, e)
+        self.to_sign_in.pop(row["id"], None)
+        if row["url"] not in GOOGLE_SCOPES or e.reason not in ("token_rejected", "new_token_rejected"):  # those have another cause
+            self.to_sign_in[row["id"]] = message
+        return message
+
+    def _how_to_sign_in(self, row: dict, e: OAuthError) -> str:
         if self.hosted:  # else opening the app again starts the sign-in
             self.challenges[row["id"]] = getattr(e, "challenge", None)
         if row["url"] in GOOGLE_SCOPES and e.reason == "not_granted":
@@ -855,9 +874,9 @@ class Apps:
 
     async def tools_for(
         self, app_ids: list[str]
-    ) -> tuple[list[Tool], dict[str, tuple[str, str, str]], list[tuple[str, str]]]:
+    ) -> tuple[list[Tool], dict[str, tuple[str, str, str]], list[tuple[str, str, str]]]:
         """The tools of these apps, named so the model can tell them apart, a map back to (app id, app name, tool),
-        and the (name, reason) of each app that couldn't be opened."""
+        and the (name, reason, app id) of each app that couldn't be opened."""
         if not app_ids:
             return [], {}, []
         tools, route, missing = [], {}, []
@@ -865,13 +884,10 @@ class Apps:
             names = dict(db.execute("SELECT id, name FROM apps").fetchall())
         for app_id, c in (await self._open(app_ids)).items():
             if isinstance(c, str):
-                missing.append((names.get(app_id, "App"), c))
+                missing.append((names.get(app_id, "App"), c, app_id))
                 continue
-            prefix = re.sub(r"[^a-zA-Z0-9]+", "_", c.row["name"]).strip("_")[:20] or "app"
-            if prefix[0].isdigit():  # Gemini refuses names that start with a digit
-                prefix = f"app_{prefix}"
             for t in c.tools:
-                name = re.sub(r"[^a-zA-Z0-9_-]", "_", f"{prefix}__{t.name}")[:64]
+                name = re.sub(r"[^a-zA-Z0-9_-]", "_", f"{prefix(c.row['name'])}__{t.name}")[:64]
                 while name in route:
                     name = name[:60] + secrets.token_hex(2)
                 route[name] = (app_id, c.row["name"], t.name)
@@ -893,6 +909,10 @@ class Apps:
         """Whether the app itself says that this tool may delete or overwrite something."""
         c = self.live.get(app_id)
         return bool(c) and any(t.name == tool and t.annotations and t.annotations.destructive_hint is True for t in c.tools)
+
+    def claims(self, app_id: str, tool: str) -> str | None:
+        """What the app itself says about a tool, for the question to repeat as its words. It changes nothing else."""
+        return "says_deletes" if self.destroys(app_id, tool) else "says_reads" if self.only_reads(app_id, tool) else None
 
     def can_always_allow(self, app_id: str, tool: str) -> bool:
         """Whether the user may allow this tool for good. Of Google's, only those that change nothing, as far as is

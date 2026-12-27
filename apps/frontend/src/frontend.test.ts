@@ -1028,3 +1028,28 @@ test('a preview shows only the words of a reply', () => {
     ['As in [1] and (see below)', 'As in [1] and (see below)'],
   ]) expect(excerpt(text)).toBe(words)
 })
+
+test('a change of model is no error, and the last one counts', async () => {
+  const to = (model: string, switch_reason: 'limit' | 'busy'): ChatEvent => ({ type: 'model', model, chosen_model: 'm', switch_reason })
+  startEmpty('switch')
+  stream([start('r1'), delta('One '), to('b', 'busy'), delta('two '), to('c', 'limit'), delta('three.'), done()])
+  await send('switch', MODEL, { content: 'Go' })
+  expect(session('switch')).toMatchObject({ phase: 'idle', error: null })
+  expect(session('switch').messages.at(-1)).toMatchObject({ content: 'One two three.', status: 'complete', model: 'c', chosen_model: 'm', switch_reason: 'limit' })
+})
+
+test('a second message written before the first is answered arrives, also if the chat is left meanwhile', async () => {
+  let open = () => {}
+  vi.mocked(chat).mockReset().mockImplementationOnce(() => new Promise((resolve) => { open = () => resolve((async function* () { yield [start('r')]; await new Promise(() => {}) })()) }))
+    .mockRejectedValue(Object.assign(new Error('This chat is still busy.'), { status: 400 }))
+  const post = vi.spyOn(api, 'post').mockResolvedValue(null)
+  startEmpty('left')
+  void send('left', MODEL, { content: 'One' })
+  leave('left')
+  const second = send('left', MODEL, { content: 'Two' })
+  leave('left')
+  open()
+  expect(await second).toBe(true)
+  expect(post).toHaveBeenCalledWith('/conversations/left/messages', expect.objectContaining({ content: 'Two' }))
+  expect(chat).toHaveBeenCalledTimes(1)
+})

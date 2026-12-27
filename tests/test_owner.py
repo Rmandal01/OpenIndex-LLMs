@@ -112,7 +112,7 @@ def test_apps_that_run_a_program_are_refused(start, keys):
         assert res.status_code == 400 and res.json()["detail"] == refused
     assert [a["id"] for a in client.get("/api/apps").json()] == [app["id"]] and keys == before
     apps = client.app.state.scheduler.runs.apps
-    assert client.portal.call(apps.tools_for, [app["id"]]) == ([], {}, [("Stub", refused)])
+    assert client.portal.call(apps.tools_for, [app["id"]]) == ([], {}, [("Stub", refused, app["id"])])
     assert client.portal.call(apps.call, app["id"], "stub", {}) == (refused, True) and not apps.live
 
 
@@ -327,7 +327,7 @@ def test_no_google_app_unless_the_owner_names_it(start, keys, monkeypatch):
         db.execute("INSERT INTO apps (id, name, transport, url, auth) VALUES ('d', 'Docs', 'http', ?, 'oauth')", (addresses[0],))
     apps = client.app.state.scheduler.runs.apps
     assert client.post("/api/apps/d/connect", json={"browser": BROWSER}).status_code == 400
-    assert client.portal.call(apps.tools_for, ["d"])[2] == [("Docs", "Docs isn't available in this Index.")]
+    assert client.portal.call(apps.tools_for, ["d"])[2] == [("Docs", "Docs isn't available in this Index.", "d")]
     model = FakeProvider([[ToolCall("a", "connect_app", {"app": "Gmail"})], ["ok"]])
     monkeypatch.setattr(chat, "from_row", lambda row: model)  # an agent that asks for one all the same
     with connect() as db:
