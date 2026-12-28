@@ -82,9 +82,9 @@ export function Details({ agent, guest, onEdit, onOpen, onClose }: { agent: Agen
             <div className="min-w-0 flex-1">
               <p className="break-words">{r.name}</p>
               <p className="text-xs text-muted">{scheduleText(r.schedule)}{r.timezone !== here && ` (${r.timezone})`}</p>
-              <p className="text-xs text-muted">{r.paused ? 'Off' : `Next: ${when(r.next_run_at, r.timezone)}`}{r.runs[0]?.status === 'failed' && '. Last run failed'}</p>
+              <p className="text-xs text-muted">{r.paused ? 'Off' : r.next_run_at ? `Next: ${when(r.next_run_at, r.timezone)}` : 'Done'}{r.runs.some((run) => run.needs_you) ? '. Needs you' : r.runs[0]?.status === 'failed' && '. Last run failed'}</p>
             </div>
-            <Switch on={!r.paused} label={r.name} onClick={() => void change(api.patch(`/routines/${r.id}`, { paused: !r.paused }))} />
+            {r.next_run_at && <Switch on={!r.paused} label={r.name} onClick={() => void change(api.patch(`/routines/${r.id}`, { paused: !r.paused }))} />}
           </li>
         ))}
       </ul>

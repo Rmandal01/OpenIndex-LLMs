@@ -532,3 +532,11 @@ def test_an_edit_replaces_only_the_newer_messages_the_window_has_seen(agents, mo
 
     go(test)
     assert [m[1] for m in saved(cid)] == ["edited", "fresh"]
+
+
+def test_a_step_that_changes_later_keeps_its_place_for_a_page_that_comes_back():
+    live = runs.Live(True)
+    live.publish({"type": "start", "id": "m", "provider_name": "P", "model": "m", "agent_id": None, "agent_name": None})
+    for id, status in (("a", "error"), ("b", "running"), ("b", "done"), ("a", "changed")):
+        live.publish({"type": "tool", "run": {"id": id, "status": status}})
+    assert live.reply["tools"] == [{"id": "a", "status": "changed"}, {"id": "b", "status": "done"}]

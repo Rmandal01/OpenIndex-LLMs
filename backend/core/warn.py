@@ -33,10 +33,8 @@ OWN = {
     "save_skill": {"name", "description", "instructions"},
     "remember": {"content", "shared"},
     "forget": {"id"},
-    "create_routine": {"name", "task", "schedule"},
-    "delete_routine": {"id", "name"},
 }
-OWN_READS = {"read_file", "read_skill", "list_routines"}
+OWN_READS = {"read_file", "read_skill", "list_routines"}  # the other tools for routines have a question of their own
 
 
 def of_app(name: str | None, tool: str, args: dict, claim: str | None = None) -> list[str]:
@@ -76,10 +74,8 @@ def own(tool: str, args: dict) -> list[str]:
     if tool in OWN_READS or tool == computer.RUN_COMMAND:  # that question has a text of its own
         return []
     keys, known = [], set(args) <= OWN.get(tool, set())
-    if tool in ("forget", "delete_routine"):
+    if tool == "forget":
         keys = ["for_good"]
-    elif tool == "create_routine":
-        keys = ["by_itself"]
     elif tool == "remember":
         if args.get("shared") is True:
             keys = ["all_know"]

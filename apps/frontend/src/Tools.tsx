@@ -5,8 +5,11 @@ import { ConnectCard, Connecting } from './ConnectCard'
 import { reveal } from './format'
 import { list } from './google'
 import { Link } from './Link'
+import { BatchEnd, batchEnded, BatchList, batchMeans, batchOf, batchQuestion } from './Batch'
+import { addresses, Email, hasEnded, isMail, mailOf, Sent } from './Mail'
 import { Markdown } from './Markdown'
 import { NeedsOk, tooSoon } from './NeedsOk'
+import { asksRoutine, RoutineText } from './RoutineQuestion'
 import { isShared, Remembered } from './Remembered'
 
 const LABEL: Record<ToolRun['status'], string> = {
@@ -109,7 +112,6 @@ const WARNINGS: Record<string, string> = {
   new_file: 'This makes a new file.',
   all_know: 'Every agent will know this.',
   all_follow: 'Every agent will follow this.',
-  by_itself: 'The agent will do this by itself at these times.',
 }
 /** What the app says about its tool, with its name before it. A claim, so it never looks like Index's own word. */
 const CLAIMS: Record<string, string> = { says_deletes: 'says this can delete or overwrite something.', says_reads: 'says this only reads.' }
@@ -195,13 +197,16 @@ export function Question({ run, agent = 'this agent' }: { run: ToolRun; agent?: 
   const builtIn = run.app === 'Index'
   const command = builtIn && run.tool === 'run_command' && typeof run.args.command === 'string' ? reveal(run.args.command) : null
   const file = fileOf(run)
-  const own = command === null ? covered(run) : null
+  const batch = batchOf(run) // null: it can't be shown, so there is no yes to it
+  const own = command === null && batch === undefined ? covered(run) : null
+  const mail = isMail(run) ? mailOf(run) : undefined // null: it can't be shown, so it can't be sent either
+  const whole = mail ? 'mail' : batch ? 'batch' : run.routine ? 'routine' : null // what this card shows all of. Index takes no yes to it from a page that doesn't say so, as an older one can't
   const long = own?.full.filter((name) => [...reveal(name)].length > MAX_NAME) ?? []
   const effects = own ? run.effects!.map((e) => EFFECTS[e]).filter(Boolean) : []
-  const warn = own || run.for_reply || command !== null ? [] : run.warn ?? ['unknown']
+  const warn = own || run.for_reply || run.routine || command !== null || mail !== undefined || batch !== undefined ? [] : run.warn ?? ['unknown']
   const warnings = warn.filter((w) => Object.hasOwn(WARNINGS, w) || w === 'says_deletes')
   const reads = !warnings.length && warn.length === 1 && warn[0] === 'says_reads'
-  const always = !own && !builtIn && run.can_always_allow !== false // one tool can do more than the sentence says
+  const always = !own && mail === undefined && batch === undefined && !builtIn && run.can_always_allow !== false // one tool can do more than the sentence says
   const tool = <p className="text-xs text-muted [overflow-wrap:anywhere]">{reveal(run.app)} · {reveal(run.tool)}</p>
   const input = <Tall className="rounded-lg bg-raised p-3"><Value value={run.args} /></Tall>
 
@@ -212,7 +217,7 @@ export function Question({ run, agent = 'this agent' }: { run: ToolRun; agent?: 
     setSent(true)
     setError(null)
     try {
-      await api.post(`/approvals/${encodeURIComponent(run.id)}`, { decision })
+      await api.post(`/approvals/${encodeURIComponent(run.id)}`, { decision, ...(decision === 'allow' && whole && { shown: whole }) })
     } catch (e) {
       setError((e as Error).message)
       const gone = (e as { status?: number }).status === 404
@@ -226,8 +231,8 @@ export function Question({ run, agent = 'this agent' }: { run: ToolRun; agent?: 
       <div className="flex flex-col gap-1">
         <NeedsOk />
         <p id={`${id}-question`} className="text-chat font-medium [overflow-wrap:anywhere]">
-          Let <bdi>{reveal(agent)}</bdi> {own?.question ?? (command !== null ? `run this command on ${hosted ? "this Index's" : 'your'} computer?`
-            : run.for_reply ? `change this ${file?.kind ?? 'file'}?` : builtIn ? 'take this step?' : <>take this step in <bdi>{reveal(run.app)}</bdi>?</>)}
+          {mail !== undefined ? <><bdi>{reveal(agent)}</bdi> wants to send this draft</> : <>Let <bdi>{reveal(agent)}</bdi> {batch ? batchQuestion(batch) : own?.question ?? (run.routine ? asksRoutine(run.routine) : command !== null ? `run this command on ${hosted ? "this Index's" : 'your'} computer?`
+            : run.for_reply ? `change this ${file?.kind ?? 'file'}?` : builtIn ? 'take this step?' : <>take this step in <bdi>{reveal(run.app)}</bdi>?</>)}</>}
         </p>
       </div>
       {long.map((name) => <p key={name} className="[overflow-wrap:anywhere]"><span className="text-muted">In full: </span><bdi>{reveal(name)}</bdi></p>)}
@@ -235,6 +240,11 @@ export function Question({ run, agent = 'this agent' }: { run: ToolRun; agent?: 
         {run.reason && <p className="break-words"><span className="text-muted">Auto review: </span>{reveal(run.reason)}</p>}
         {run.why && <p className="break-words">{reveal(run.why)}</p>}
         {command !== null && <p>This runs with your access to the whole computer, not only the workspace folder. It can read, change or delete anything you can.</p>}
+        {mail && <p>It goes to {addresses(mail.addresses)}{mail.reply && ', as a reply in a conversation,'} and can't be taken back.</p>}
+        {mail?.outside && <p>This chat has read mail or files, which may have shaped this draft.</p>}
+        {mail === null && <p>Index can't show you all of this email, so it can't be sent from here. You find the draft in Gmail.</p>}
+        {batch && <p>{batchMeans(batch)} Your yes counts once, for exactly these. A no counts for all of them.</p>}
+        {batch === null && <p>Index can't show you everything that this is about, so you can't allow it here.</p>}
         {run.for_reply && <p>Your yes counts until this reply ends.</p>}
         {warnings.map((w) => (
           <p key={w} className="flex gap-2"><TriangleAlert size={14} aria-hidden className="mt-[3px] flex-none" /><span className="min-w-0">{Object.hasOwn(WARNINGS, w) ? WARNINGS[w] : <><Name>{run.app}</Name> {CLAIMS[w]}</>}</span></p>
@@ -244,7 +254,9 @@ export function Question({ run, agent = 'this agent' }: { run: ToolRun; agent?: 
         {!own && run.for_reply && run.document?.others !== false && <p>Others may be able to see it.</p>}
       </div>
       {own?.more}
-      {command !== null ? <pre className="whitespace-pre-wrap break-words rounded-lg bg-raised p-3 text-[13px]">{command}</pre> // whole, since its end matters as much
+      {mail && <Email mail={mail} />}
+      {batch && <BatchList batch={batch} />}
+      {run.routine ? <RoutineText asked={run.routine} /> : mail !== undefined || batch !== undefined ? null : command !== null ? <pre className="whitespace-pre-wrap break-words rounded-lg bg-raised p-3 text-[13px]">{command}</pre> // whole, since its end matters as much
         : own ? (
           <details className="group/tool">
             <summary className="flex min-h-7 w-fit cursor-pointer list-none items-center gap-1 rounded-lg text-[13px] text-muted hover:text-fg pointer-coarse:min-h-11">Details<ChevronRight size={12} className="motion-safe:transition-transform group-open/tool:rotate-90" /></summary>
@@ -253,8 +265,8 @@ export function Question({ run, agent = 'this agent' }: { run: ToolRun; agent?: 
         ) : <div className="flex flex-col gap-2">{tool}{input}</div>}
       {file && <FileLink file={file} className="w-fit" />}
       <div className="flex flex-wrap gap-2">
-        <button className="btn btn-primary !h-8 min-w-16 pointer-coarse:!h-11" disabled={sent} onClick={() => decide('allow')}>Yes</button>
-        <button className="btn !h-8 min-w-16 pointer-coarse:!h-11" disabled={sent} onClick={() => decide('deny')}>No</button>
+        {mail !== null && batch !== null && <button className="btn btn-primary !h-8 min-w-16 pointer-coarse:!h-11" disabled={sent} onClick={() => decide('allow')}>{mail ? 'Send' : 'Yes'}</button>}
+        <button className="btn !h-8 min-w-16 pointer-coarse:!h-11" disabled={sent} onClick={() => decide('deny')}>{mail === undefined ? 'No' : "Don't send"}</button>
         {always && <button className="btn !h-8 max-w-full pointer-coarse:!h-11" disabled={sent} onClick={() => decide('always')}><span className="truncate">Always allow this kind of step in {reveal(run.app)}</span></button>}
       </div>
       {error && <p role={late ? 'status' : 'alert'} className={late ? 'text-muted' : 'text-red-400 [[data-theme=light]_&]:text-red-700'}>{error}</p>}
@@ -267,6 +279,7 @@ export function ToolCard({ run }: { run: ToolRun }) {
   const file = fileOf(run)
   const why = run.status === 'error' && !run.other_way ? [...reveal(run.result)] : []
   const command = run.app === 'Index' && run.tool === 'run_command' && typeof run.args.command === 'string' ? reveal(run.args.command) : null
+  const mail = isMail(run) ? mailOf(run) : null
   return (
     <div className="my-1 text-sm">
       <details className="group/tool peer">
@@ -277,8 +290,8 @@ export function ToolCard({ run }: { run: ToolRun }) {
           <ChevronRight size={14} className="flex-none text-muted motion-safe:transition-transform group-open/tool:rotate-90" />
         </summary>
         <div className="my-1 ml-1.5 border-l border-line pl-4">
-          <p className="mb-1 text-xs text-muted">{command === null ? 'Input' : 'Command'}</p>
-          {command === null
+          <p className="mb-1 text-xs text-muted">{mail ? 'Email' : command === null ? 'Input' : 'Command'}</p>
+          {mail ? <Email mail={mail} /> : command === null
             ? <div className="max-h-60 overflow-auto rounded-lg bg-bg p-2 font-mono text-xs"><Value value={run.args} /></div>
             : <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-bg p-2 text-xs">{command}</pre>}
           {file && <FileLink file={file} className="mt-2 text-xs" />}
@@ -339,11 +352,18 @@ const NEW = ['document', 'spreadsheet', 'presentation', 'folder']
 
 /** Says that steps failed or weren't done, since the reply may not. A later step may have been about something else, so it makes none good. */
 export function leftOpen(tools: ToolRun[]): string | null {
-  const open = tools.filter((run) => !run.other_way && !(run.connect && run.status === 'error') && ['error', 'denied', 'stopped'].includes(run.status)) // a connect card that failed stays and says why
+  const listed = tools.flatMap((run) => { // BatchEnd names what became of these
+    const batch = run.status === 'waiting' ? null : batchOf(run)
+    return batch && batchEnded(batch, true) ? batch.items.map((i) => i.id) : []
+  })
+  const open = tools.filter((run) => !run.other_way && !hasEnded(run) && !listed.includes(run.id) && !(run.connect && run.status === 'error') && ['error', 'denied', 'stopped'].includes(run.status)) // a connect card that failed stays and says why
   if (!open.length) return null
   if (tools.every((run) => run.skipped && !run.connect)) return 'Stopped when you wrote. Nothing was done.'
   const steps = open.length === 1 ? '1 step' : `${open.length} steps`
-  if (open.every((run) => run.status === 'error')) return `${steps} didn't work`
+  if (open.every((run) => run.status === 'error')) {
+    const app = open[0].app // named if all of them are about one that the user knows
+    return `${steps}${open.every((run) => run.app === app) && !['Index', 'Unknown app'].includes(app) ? ` in ${reveal(app)}` : ''} didn't work`
+  }
   // One that was stopped while it ran may still have had its effect
   return `${steps} ${open.length === 1 ? "wasn't" : "weren't"} ${open.some((run) => run.status === 'stopped' && !run.skipped) ? 'finished' : 'done'}`
 }
@@ -406,9 +426,9 @@ const DOING: Record<string, Record<string, string>> = {
   'Google Sheets': { update_values: 'Filling in the spreadsheet', append_values: 'Filling in the spreadsheet', update_formulas: 'Filling in the spreadsheet' },
   'Google Slides': { update_presentation: 'Changing the slides' },
   Index: {
-    run_command: 'Running a command', read_file: 'Reading a file', write_file: 'Writing a file', read_skill: 'Reading a skill', save_skill: 'Saving a skill',
+    send_draft: 'Sending your email', run_command: 'Running a command', read_file: 'Reading a file', write_file: 'Writing a file', read_skill: 'Reading a skill', save_skill: 'Saving a skill',
     remember: 'Making a note', forget: 'Removing a note', message_agent: 'Writing to another agent', hand_off: 'Passing this on',
-    create_routine: 'Setting up a routine', list_routines: 'Looking at the routines', delete_routine: 'Deleting a routine', '': 'Working',
+    create_routine: 'Setting up a routine', list_routines: 'Looking at the routines', change_routine: 'Changing a routine', run_routine: 'Starting a routine', delete_routine: 'Deleting a routine', '': 'Working',
   },
 }
 
@@ -470,6 +490,15 @@ export function ReplyBody({ text, tools, agent, finished = false, coming = false
   }
   for (const run of tools) {
     write(run.at)
+    if (hasEnded(run)) {
+      close()
+      out.push(<Sent key={run.id} run={run} />)
+    }
+    const batch = run.status === 'waiting' ? null : batchOf(run)
+    if (batch && batchEnded(batch, finished)) {
+      close()
+      out.push(<BatchEnd key={run.id} batch={batch} tools={tools} />)
+    }
     if (!run.connect && run.status !== 'waiting') continue
     // Only hidden once it is answered, since it still has to tell the page about the new app.
     const hidden = !['waiting', 'running', 'error'].includes(run.status)

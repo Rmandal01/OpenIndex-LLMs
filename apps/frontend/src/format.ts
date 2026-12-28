@@ -36,11 +36,20 @@ export function toMarkdown(title: string, messages: Message[], agentName?: strin
 
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 
+const dayText = (date: string) => new Date(`${date}T00:00:00Z`).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
+
 /** A routine's schedule in plain words: "Every 30 minutes", "Weekdays at 08:00". */
 export function scheduleText(schedule: Schedule): string {
   if ('every_minutes' in schedule) {
     const m = schedule.every_minutes
     return m === 60 ? 'Every hour' : m % 60 ? `Every ${m} minutes` : `Every ${m / 60} hours`
+  }
+  if ('date' in schedule) return `Once, on ${dayText(schedule.date)} at ${schedule.time}`
+  if ('month_day' in schedule) {
+    const day = schedule.month_day
+    if (day < 0) return `On the last day of each month at ${schedule.time}`
+    const end = { one: 'st', two: 'nd', few: 'rd', other: 'th' }[new Intl.PluralRules('en', { type: 'ordinal' }).select(day) as 'one']
+    return `On the ${day}${end} of each month${day > 28 ? ', or its last day,' : ''} at ${schedule.time}`
   }
   const days = [...schedule.days].sort()
   const names = days.map((d) => DAYS[d])

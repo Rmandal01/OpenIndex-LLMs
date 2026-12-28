@@ -37,13 +37,13 @@ export function arrange(agents: Agent[], conversations: Conversation[], primaryI
 }
 
 /** Says what is going on in words, not only with an icon. */
-function Status({ activity, compact = false }: { activity: Conversation['activity']; compact?: boolean }) {
-  if (!activity) return null
-  const waiting = activity === 'waiting'
+function Status({ activity, needsYou, compact = false }: { activity: Conversation['activity']; needsYou: boolean; compact?: boolean }) {
+  if (!activity && !needsYou) return null
+  const waiting = activity !== 'working'
   return (
     <span key={activity} className={`appear flex flex-none items-center gap-1 ${compact ? 'text-center text-[11px] leading-tight' : 'text-xs'} ${!waiting ? 'text-muted' : compact ? 'font-medium text-fg' : 'rounded-full bg-fg px-2 py-0.5 font-medium text-bg'}`}>
       {!compact && !waiting && <LoaderCircle size={12} className="motion-safe:animate-spin" aria-hidden />}
-      {waiting ? 'Needs approval' : 'Working'}
+      {activity === 'waiting' ? 'Needs approval' : waiting ? 'Needs you' : 'Working'}
     </span>
   )
 }
@@ -102,6 +102,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
     const all = conversations.filter((c) => c.agent_id === a.id).map((c) => c.activity)
     return all.find((s) => s === 'waiting') ?? all.find(Boolean) ?? null
   }
+  const needsYou = (a: Agent) => conversations.some((c) => c.agent_id === a.id && c.needs_you)
   const groups = [...new Set(agents.map((a) => a.group_name).filter(Boolean))].sort((a, b) => a.localeCompare(b))
   const heading = 'px-3 pb-1 text-xs text-muted'
 
@@ -180,7 +181,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
           onClick={() => onView({ page: 'chat', id: c.id, agentId: null })}>
           {members.length > 0 && <span className="flex flex-none -space-x-2.5">{members.map((a) => <Avatar key={a.id} agent={a} size={28} />)}</span>}
           <span className="min-w-0 flex-1 truncate">{label}</span>
-          <Status activity={c.activity} />
+          <Status activity={c.activity} needsYou={!!c.needs_you} />
           {!!c.unread && <Unread />}
         </button>
         {more(label, chatMenu(c))}
@@ -195,7 +196,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
         className="flex min-w-0 flex-1 items-center gap-3 py-1.5 pl-2 text-left">
         <Avatar agent={a} size={size} />
         <span className="min-w-0 flex-1">
-          <span className="flex items-center gap-2"><span className="min-w-0 flex-1 truncate font-medium">{a.name}</span><Status activity={activityOf(a)} /></span>
+          <span className="flex items-center gap-2"><span className="min-w-0 flex-1 truncate font-medium">{a.name}</span><Status activity={activityOf(a)} needsYou={needsYou(a)} /></span>
           <span className="flex items-center gap-2"><span key={activityOf(a) ? 'working' : a.preview} className="appear min-w-0 flex-1 truncate text-xs text-muted">{a.preview == null ? a.label || 'No messages yet' : excerpt(a.preview)}</span>{a.unread && <Unread />}</span>
         </span>
       </button>
@@ -253,7 +254,7 @@ export function Sidebar({ view, agents, conversations: current, openAgentId, pri
                 <Avatar agent={a} size={64} unread={a.unread} />
                 <span className="w-full truncate px-1 text-center text-xs">{a.name}</span>
                 {a.label && <span className="w-full truncate px-1 text-center text-[11px] leading-tight text-muted">{a.label}</span>}
-                <Status activity={activityOf(a)} compact />
+                <Status activity={activityOf(a)} needsYou={needsYou(a)} compact />
               </button>
             ))}
           </div>

@@ -250,7 +250,7 @@ export function App({ initial }: { initial: Initial }) {
       const [chats, routines] = hosted ? [[], []] : await Promise.all([api.get<Conversation[]>('/conversations'), api.get<Routine[]>('/routines')])
       const reasons = [
         ...(chats.some((c) => c.activity) ? ['A reply is in progress. It will stop.'] : []),
-        ...(routines.some((r) => !r.paused) ? ["Your routines won't run until you open Index again."] : []),
+        ...(routines.some((r) => !r.paused && r.next_run_at) ? ["Your routines won't run until you open Index again."] : []),
         ...(unsent() ? ["What you typed but didn't send or save will be lost."] : []),
       ]
       if (reasons.length) setAsking(reasons)
@@ -302,6 +302,7 @@ export function App({ initial }: { initial: Initial }) {
     return () => NARROW.removeEventListener('change', changed)
   }, [])
   const shown = narrow ? over : sidebar
+  const needsYou = conversations.some((c) => c.needs_you) // also visible while the sidebar is closed, as on a phone
   const toggleSidebar = () => (narrow ? setOver(!over) : setSidebar(!sidebar))
   /** Closes a sidebar that lies over the page, then does what was chosen in it. */
   const chosenIn = <A extends unknown[]>(run: (...args: A) => void) => (...args: A) => {
@@ -402,12 +403,13 @@ export function App({ initial }: { initial: Initial }) {
         {/* Keeps text that scrolls from running under the button, on the pages without a header. */}
         {(narrow || !sidebar) && view.page !== 'chat' && <div className="absolute left-0 right-3 top-0 z-10 h-14 bg-bg" />}
         {(narrow || !sidebar) && (
-          <button ref={showButton} className="icon-btn absolute left-3 top-3 z-10 pointer-coarse:left-1 pointer-coarse:top-1.5" aria-label="Show sidebar" title="Show sidebar (Ctrl+B)" onClick={toggleSidebar}>
+          <button ref={showButton} className="icon-btn absolute left-3 top-3 z-10 pointer-coarse:left-1 pointer-coarse:top-1.5" aria-label={needsYou ? 'Show sidebar. An agent needs you' : 'Show sidebar'} title="Show sidebar (Ctrl+B)" onClick={toggleSidebar}>
             <PanelLeft size={16} />
+            {needsYou && <span aria-hidden className="absolute right-1.5 top-1.5 size-2 rounded-full bg-fg" />}
           </button>
         )}
         {view.page === 'chat' && (
-          <Connecting value={{ apps, open: connecting !== null, openApps: () => setConnecting('apps'), onConnected }}>
+          <Connecting value={{ apps, open: connecting !== null, openApps: () => setConnecting('apps'), onConnected, limited: !!settings.act_alone_locked }}>
           <ChatPage
             key={view.id ?? `new-${view.agentId}-${fresh}`}
             id={view.id} title={conversation?.title ?? ''} conversation={conversation ?? null} inset={narrow || !sidebar}
@@ -430,7 +432,7 @@ export function App({ initial }: { initial: Initial }) {
           />
         )}
         {view.page === 'skills' && <SkillsPage />}
-        {view.page === 'routines' && <RoutinesPage agents={agents} onOpen={(id) => openAgent(agents.find((a) => a.id === id)!)} />}
+        {view.page === 'routines' && <RoutinesPage agents={agents} apps={apps} onOpen={(id) => openAgent(agents.find((a) => a.id === id)!)} />}
         {view.page === 'settings' && (
           <SettingsPage
             settings={settings} providers={providers} agents={agents} conversations={conversations} theme={theme}
@@ -445,7 +447,7 @@ export function App({ initial }: { initial: Initial }) {
         )}
       </main>
       {connecting && (
-        <ConnectDialog guest={guest} tab={connecting} providers={providers} apps={apps} onTab={setConnecting}
+        <ConnectDialog guest={guest} limited={!!settings.act_alone_locked} tab={connecting} providers={providers} apps={apps} onTab={setConnecting}
           onChanged={loadProviders} onAppsChanged={loadApps} onClose={() => setConnecting(null)} />
       )}
       {making && (

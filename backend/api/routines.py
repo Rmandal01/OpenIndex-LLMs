@@ -49,7 +49,11 @@ def update_routine(rid: str, r: RoutineIn) -> dict:
 
 @router.patch("/routines/{rid}", dependencies=[NotForGuests])
 def pause_routine(rid: str, p: RoutinePatch) -> dict:
-    return found(routines.pause(found(routines.get(rid)), p.paused))
+    old = found(routines.get(rid))
+    try:
+        return found(routines.pause(old, p.paused))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 @router.delete("/routines/{rid}")
@@ -66,3 +70,18 @@ async def test_routine(rid: str, request: Request) -> dict:
     if not request.app.state.scheduler.run_now(rid):
         raise HTTPException(400, "This routine is already running")
     return found(routines.get(rid))
+
+
+@router.post("/routines/runs/{run_id}/again", dependencies=[NotForGuests])
+async def ask_again(run_id: str, request: Request) -> None:
+    """The user is there now, for a run whose question nobody answered."""
+    if not request.app.state.scheduler.ask_again(run_id):
+        raise HTTPException(400, "This isn't open any more, or the routine is running at the moment")
+
+
+@router.delete("/routines/runs/{run_id}/needs-you")
+def dismiss(run_id: str) -> None:
+    """Takes away the mark, and those of the routine's earlier runs in the same chat."""
+    with connect() as db:
+        if run := db.execute("SELECT needs_you, routine_id FROM routine_runs WHERE id = ?", (run_id,)).fetchone():
+            routines.seen_to(db, run["needs_you"], run["routine_id"])

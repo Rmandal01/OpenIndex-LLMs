@@ -61,8 +61,8 @@ Migrations are numbered SQL files in `backend/database/migrations`, and `PRAGMA 
 | `messages` | seq (order), id (UUID), role, content, status (`complete`/`stopped`/`error`), the provider name and model that wrote it, chosen_model and switch_reason (`limit`/`busy`; only if another model than the chosen one wrote it or its end), token counts, tools (JSON list of the tool calls in a reply), and in group chats the agent_id and agent_name of the author. The name is kept so the transcript still reads after the agent is deleted. source (`user`/`routine`/`agent`) and source_name say who a user message really came from. reply_to_id is the earlier message of the same chat that the user replies to; that message may be gone. |
 | `memories` | content, agent_id (null: shared by all agents), saw_private and saw_outside (the marks of the chat it was saved in; they count only for an agent's own memories) |
 | `skills` | name (unique, ignoring case), description, instructions |
-| `routines` | agent_id, name, task, schedule (JSON), timezone, paused, next_run_at |
-| `routine_runs` | the last 20 runs of each routine: status (`running`/`succeeded`/`failed`), error, start and end |
+| `routines` | agent_id, name, task, schedule (JSON), timezone, paused, next_run_at, apps (JSON list of ids; null in older ones), plan. For a time that older versions can't read, `plan` holds the real schedule, paused and next_run_at, and the old columns say paused. Read them through the view `routine_plans`. |
+| `routine_runs` | the last 20 runs of each routine: status (`running`/`succeeded`/`failed`), error, start and end, needs_you (the chat where a question got no answer, until the user has seen to it) |
 | `approval_rules` | Auto review's rules: effect (`allow`/`ask`), content |
 | `messages_fts` | FTS5 index over message content, kept in sync by triggers |
 | `apps` | MCP servers: name, transport (`stdio` command or `http` URL), command and args, URL, sign-in kind (`none`/`token`/`oauth`), tools allowed without asking. No secrets. |
@@ -143,7 +143,7 @@ Every agent has built-in tools, shown as the app "Index". A chat without an agen
 | `memory.py` | `remember`, `forget` | to save for every agent, unless `may_share` in `alone.py` allows it |
 | `skills.py` | `read_skill`, `save_skill` | to save |
 | `routines.py` | `create_routine`, `list_routines`, `delete_routine` | to create or delete |
-| `direct.py` | `message_agent` (one-to-one chats only) | never |
+| `direct.py` | `message_agent` (one-to-one chats only, and not in a routine's run that has a list of apps) | never |
 | `computer.py` | `run_command`, `read_file`, `write_file` | to run or write, unless the setting says otherwise |
 | `connect_app.py` | `connect_app` | to connect an app, with a question in the chat; also loads Google's apps into a chat, without asking if the app is On for the agent, or if it is neither On nor Off (in neither `apps` nor `apps_off`) and free then |
 
@@ -153,7 +153,11 @@ The system prompt lists all of an agent's own and shared memories, and the name 
 
 **Background work.** Routines and messages between agents run through `Runs.start`, in the agent's latest one-to-one chat, once that chat is free. They use the agent's own model, or the last one picked. The message reaches the model as a JSON-encoded note, `[Scheduled routine: {...}]` or `[Message from another agent: {...}]`, never as the user's words. An approval nobody answers within 30 minutes counts as declined, unless a window is following the turn. In a turn the user sent, approvals wait however long it takes. Tools set to "Always allow" run without asking, as anywhere else.
 
-**Routines** run only while Index is running, because the scheduler is part of the server. Closing the app window stops it; closing a tab of the browser version doesn't. It looks at the clock every 15 seconds. However many times were missed, a routine runs once when Index next starts. A time that comes while the last run is still going is skipped. Times follow the routine's timezone across daylight saving changes. An agent can have 50 routines, at least 5 minutes apart. Test does the real work, without changing the next time.
+**Routines** run only while Index is running, because the scheduler is part of the server. Closing the app window stops it; closing a tab of the browser version doesn't. It looks at the clock every 15 seconds. However many times were missed, a routine runs once when Index next starts. A time that comes while the last run is still going is skipped. A routine for one time stays in the list as done. A run that starts 5 minutes late or more is told when it was due. Times follow the routine's timezone across daylight saving changes. An agent can have 50 routines, at least 5 minutes apart. Test does the real work, without changing the next time.
+
+**Routines by conversation.** `carry_out` in `routines.py` handles creating, changing, pausing and deleting. It checks everything before it asks, builds the question from the checked values, and no setting or Auto review answers for the user. It works only in a turn the user began. If the routine changed or its time passed while the question waited, a yes does nothing. `run_routine` needs no yes, but also works only in such a turn, once, and only for the agent's own routine as it is saved.
+
+A run gets the apps in `apps` and no others, without turning them on for the agent; an app that is off or gone isn't there. It can't write to other agents either: they have other apps, and their answer would start a turn without this list. `Job` in `context.py` carries this through the turn. It ends as soon as the user writes into the run, and never reaches other agents. Gmail's tools that send mail are refused in every turn the user didn't begin. If a question gets no answer, the run ends and is marked "Needs you", which is only a saved mark: nothing waits or wakes Index for it. "Ask me again" starts a new run with a fixed text and the same apps, in which mail may be sent after its own question. The user still doesn't count as its author.
 
 **Messages between agents** stop after 8 in a row, or 20 in total following one message from the user or a routine, so agents can't write to each other forever. Hidden agents can't be written to.
 

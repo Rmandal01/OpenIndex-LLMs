@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sys
+from datetime import UTC, datetime
 
 import httpx
 import httpx2  # the anthropic SDK's own version of httpx
@@ -264,6 +265,20 @@ def test_other_limits_are_reported_at_once(waits, answer, asked, message):
     with pytest.raises(ProviderError) as e:
         collect(lambda _: seen.append(1) or answer)
     assert str(e.value).startswith(message) and len(seen) == asked and len(waits) == asked - 1
+
+
+@pytest.mark.parametrize("host, quota, metric, plain", [
+    ("generativelanguage.googleapis.com", "GenerateRequestsPerDayPerProjectPerModel", "generate_content_paid_tier_requests", True),
+    ("generativelanguage.googleapis.com", "GenerateRequestsPerDayPerProjectPerModel", "", True),
+    ("generativelanguage.googleapis.com", "GenerateRequestsPerDayPerProjectPerModel-FreeTier", "generate_content_free_tier_requests", False),
+    ("generativelanguage.googleapis.com", "GenerateRequestsPerDayPerProjectPerModel, limit: 0", "generate_content_paid_tier_requests", False),
+    ("x.test", "GenerateRequestsPerDayPerProjectPerModel", "", False),
+])
+def test_a_paid_gemini_key_that_is_used_up_for_today_is_said_plainly(host, quota, metric, plain):
+    body = json.dumps([{"error": {"message": "You exceeded your current quota. See https://ai.google.dev", "quota": quota, "metric": metric}}]).encode()
+    e = OpenAICompatible("Google Gemini", f"https://{host}/v1beta/openai", "k")._error(429, body)
+    assert (str(e) == "Google Gemini doesn't take more requests with this key today. Google AI Studio shows your limits.") is plain
+    assert e.status == 429 and e.refusal == ("gone" if "limit: 0" in quota else "day") and e.free is ("free_tier" in metric)
 
 
 def test_a_reply_that_has_begun_is_never_asked_for_again(waits):
@@ -668,7 +683,7 @@ def test_a_slow_app_does_not_hold_up_replies_and_is_used_once_open(client, calcu
         try:
             for _ in range(2):
                 tools, _, missing = await apps.tools_for(["calc"])
-                assert tools == [] and missing[0][0] == "Calc" and "still starting" in missing[0][1]
+                assert tools == [] and missing[0][0] == "Calc" and missing[0][1] == "It didn't answer within 0.05 seconds. Send another message to try again."
             gate.set()
             await apps.opening["calc"]
             tools, _, missing = await apps.tools_for(["calc"])
@@ -702,6 +717,53 @@ def test_a_locked_credential_store_is_an_app_failure_and_closing_gives_a_readabl
     closed, refused = asyncio.run(go())
     assert closed == [("Stub", "Couldn't connect to Stub: it was closed while starting", "stub")]
     assert refused[0][0] == "Web" and "credential store refused" in refused[0][1]
+
+
+@pytest.mark.parametrize("auth, url, hosted, sign_in", [
+    ("none", "https://x.test", False, False), ("oauth", "https://x.test", False, True), ("oauth", "https://x.test", True, False),
+    ("oauth", "https://drivemcp.googleapis.com/mcp/v1self", False, False),
+])
+def test_a_slow_app_only_mentions_the_sign_in_if_one_may_be_open(client, monkeypatch, auth, url, hosted, sign_in):
+    with connect() as db:
+        db.execute("INSERT INTO apps (id, name, transport, url, auth) VALUES ('slow', 'Slow', 'http', ?, ?)", (url, auth))
+    monkeypatch.setattr("backend.core.apps.REPLY_WAIT", 0.01)
+
+    async def go():
+        apps = Apps()
+        apps.hosted = hosted
+        monkeypatch.setattr(apps, "connect", lambda _: asyncio.sleep(1))
+        found = (await apps.tools_for(["slow"]))[2][0][1]
+        apps.opening["slow"].cancel()
+        return found
+
+    said = asyncio.run(go())
+    assert said.startswith("It didn't answer within 0.01 seconds. ") and ("sign in" in said) is sign_in
+
+
+def test_an_app_that_is_down_is_reported_in_plain_words(client):
+    import httpx2
+    from mcp import ConnectionClosedError
+
+    from backend.core.apps import _reason
+
+    down = "it can't be reached. It may be down, or there is no internet connection"
+
+    async def go():  # nothing listens on the first port, and the name can't exist
+        with connect() as db:
+            for id, url in (("down1", "http://127.0.0.1:9/mcp"), ("down2", "https://nothing.invalid/mcp")):
+                db.execute("INSERT INTO apps (id, name, transport, url) VALUES (?, 'Notion', 'http', ?)", (id, url))
+        apps = Apps()
+        try:
+            reasons = [reason for _, reason, _ in (await apps.tools_for(["down1", "down2"]))[2]]
+            assert apps.status("down1") == {"state": "error", "error": down, "tools": []}  # signing in wouldn't help
+            return reasons
+        finally:
+            await apps.close_all()
+
+    assert asyncio.run(go()) == [f"Couldn't connect to Notion: {down}"] * 2
+    group = ExceptionGroup("x", [ConnectionClosedError(-32000, "Connection closed")])
+    assert (_reason(group), _reason(httpx2.ReadTimeout(""))) == ("the connection to it was lost", "it didn't answer in time")
+    assert _reason(httpx2.ConnectError("certificate verify failed")) == "certificate verify failed"  # that is a cause of its own
 
 
 def test_half_characters_from_a_model_do_not_break_the_chat(client, monkeypatch):
@@ -740,3 +802,22 @@ def test_browsers_are_told_not_to_keep_answers(client, reply):
     chatting = client.post(f"/api/conversations/{cid}/chat", json={"provider_id": "p", "model": "m", "content": "hi"})
     for res in (chatting, client.get(f"/api/conversations/{cid}/messages")):
         assert (res.status_code, res.headers.get("cache-control")) == (200, "no-store")
+
+
+def test_agents_know_the_date_in_the_users_timezone(client, reply, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 31, 23, 30, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(chat, "datetime", Clock)
+    ada = client.post("/api/agents", json={"name": "Ada", "head": "dome", "body": "square"}).json()["id"]
+    for zone, day in (("Europe/Berlin", "Friday, 2027-01-01"), ("America/New_York", "Thursday, 2026-12-31")):
+        client.patch("/api/settings", json={"timezone": zone})
+        assert reply(new_chat(client, agent_id=ada), ["ok"], content="hi")[1].seen[0].endswith(f"\n\nToday is {day} ({zone}).")
+        assert reply(new_chat(client), ["ok"], content="hi")[1].seen[0] == ""  # some models take no system text
+    for change in ("UPDATE settings SET value = '\"Mars/Base\"' WHERE key = 'timezone'", "DELETE FROM settings WHERE key = 'timezone'"):
+        with connect() as db:  # the data may come from another computer
+            db.execute(change)
+        given = reply(new_chat(client, agent_id=ada), ["ok"], content="hi")[1].seen[0]
+        assert "\n\nToday is " in given and "Mars" not in given

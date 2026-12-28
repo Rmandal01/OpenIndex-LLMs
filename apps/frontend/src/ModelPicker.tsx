@@ -56,11 +56,11 @@ export function ModelPicker({ providers, models, value, onChange, onConnect }: {
   }
 
   return (
-    <div ref={box} className="relative min-w-0 max-sm:static" onKeyDown={open ? onKeyDown : undefined}>
+    <div ref={box} className="relative min-w-0 max-w-64 max-sm:static" onKeyDown={open ? onKeyDown : undefined}>
       <button
         type="button" aria-expanded={open} onClick={() => setOpen(!open)}
         title={provider ? `${provider.name}: ${provider.local ? 'runs on this computer' : 'messages are sent to the cloud'}` : undefined}
-        className="flex h-9 max-w-[min(16rem,100%)] items-center gap-2 rounded-full px-3 hover:bg-line"
+        className="flex h-9 max-w-full items-center gap-2 rounded-full px-3 hover:bg-line"
       >
         {provider && (provider.local ? <Monitor size={14} className="flex-none text-muted" aria-label="Local" /> : <Cloud size={14} className="flex-none text-muted" aria-label="Cloud" />)}
         <span className="truncate">{provider ? value!.name : 'Choose a model'}</span>

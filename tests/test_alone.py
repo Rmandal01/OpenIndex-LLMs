@@ -402,13 +402,12 @@ def test_auto_review_decides_nothing_for_other_apps_once_the_chat_has_read(googl
 def test_auto_review_decides_nothing_that_takes_what_was_read_elsewhere(google, client, lenient, monkeypatch, seen, on):
     client.patch("/api/settings", json={"act_alone": on})
     alone.saw(google.cid, private=seen == "mail", outside=seen == "web")
-    calls = ToolCall("m", "remember", {"content": "x", "shared": True}), ToolCall("r", "create_routine", {
-        "name": "Tea", "prompt": "Make tea", "schedule": {"kind": "daily", "time": "09:00"}})
+    share = ToolCall("m", "remember", {"content": "x", "shared": True})
     own = ToolCall("o", "remember", {"content": "y"})
-    events = drive(google.cid, "go", FakeProvider([[calls[0]], [calls[1]], [own], ["ok"]]), monkeypatch, "deny")
+    events = drive(google.cid, "go", FakeProvider([[share], [own], ["ok"]]), monkeypatch, "deny")
     asks = {e["run"]["tool"] for e in events if e["type"] == "tool" and e["run"]["status"] == "waiting"}
-    assert asks == ({"remember", "create_routine"} if seen and on else {"remember"} if seen else set())
-    assert lenient == (["remember"] if seen and on else ["create_routine", "remember"] if seen else ["remember", "create_routine", "remember"])
+    assert asks == ({"remember"} if seen else set())
+    assert lenient == (["remember"] if seen else ["remember", "remember"])
 
 
 @pytest.mark.parametrize("rule", [False, True])
@@ -770,6 +769,7 @@ def reply(google, rounds, source="user", write=None, cid=None, decision="deny", 
 
         async def follow(live):
             queue = live.follow()
+            last.update({r["id"]: r for r in (live.reply or {"tools": []})["tools"]})  # what came before
             while event := await queue.get():
                 if event["type"] == "tool":
                     last[event["run"]["id"]] = event["run"]
@@ -869,6 +869,7 @@ def as_named(client, google, monkeypatch):
 def test_a_guessed_tool_is_answered_with_how_to_get_the_real_ones(google, as_named):
     runs = reply(google, [[CREATE], [CREATE, LIST], [LOAD("Google Drive")], [LIST], [CREATE], ["ok"]])
     assert [r["status"] for r in runs] == ["error"] * 3 + ["done", "error", "done"] and not any(r["card"] for r in runs)
+    assert all(r["other_way"] for r in runs if r["app"] == "Unknown app")  # made good in the same reply
     for r in runs[:3]:
         assert r["app"] == "Unknown app" and "app_id" not in r
         assert "because Google Drive isn't loaded" in r["result"] and 'call connect_app with the app "Google Drive" first' in r["result"]
@@ -880,7 +881,7 @@ def test_a_guessed_tool_is_answered_with_how_to_get_the_real_ones(google, as_nam
 def test_a_guess_loads_nothing_now_or_later(google, as_named):
     for _ in range(2):
         run, = reply(google, [[CREATE], ["ok"]])
-        assert run["status"] == "error" and not run["card"] and not google.calls
+        assert run["status"] == "error" and "other_way" not in run and not run["card"] and not google.calls
         assert not any(t.startswith("Google_Drive__") for call in google.model.calls for t in call[2])
 
 

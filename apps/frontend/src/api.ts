@@ -25,6 +25,7 @@ export interface Conversation {
   id: string; title: string; agent_id: string | null; pinned: 0 | 1; updated_at: string; unread: 0 | 1; hidden: 0 | 1
   agent_ids: string[] // the agents in a group chat, lead first; empty for other chats
   activity: 'working' | 'waiting' | null // waiting: a tool needs approval
+  needs_you?: { run: string; name: string } | null // the latest run of a routine here whose question nobody answered
 }
 export interface Message {
   id: string
@@ -44,6 +45,13 @@ export interface Message {
   reply_to_id?: string | null // the earlier message it answers
   chosen_model?: string | null; switch_reason?: 'limit' | 'busy' | null // only if another model than the chosen one wrote at least its end
 }
+/** Someone an email goes to. name: from the draft, so it proves nothing. ascii: the address with its domain as xn--, if it has other letters. misleading: the name is another address */
+export interface Person { address: string; name?: string; ascii?: string; misleading?: boolean }
+/** An email exactly as it would go out. text: gone once the question is answered. addresses: how many different ones. outside: the chat has read something that others may have written */
+export interface Mail { from: string; from_name?: string; from_ascii?: string; from_misleading?: boolean; to: Person[]; cc: Person[]; bcc: Person[]; subject: string; text?: string; addresses: number; formatting_lost?: boolean; reply?: boolean; outside?: boolean }
+/** Several steps of one kind. outcome: how each ended; missing if the reply was stopped while it ran. count: the emails of a conversation, whose newest is shown */
+export interface Batch { do: 'archive' | 'mark_read' | 'rename' | 'move'; items: BatchItem[]; folder?: string }
+export interface BatchItem { id: string; subject?: string; from?: string; date?: string; count?: number; file?: string; title?: string; outcome?: 'done' | 'failed' | 'not_done' }
 /** One tool call made while writing a reply. `at` is where in the reply's text it happened. */
 export interface ToolRun {
   id: string; app: string; tool: string; args: Record<string, unknown>; at: number
@@ -61,6 +69,7 @@ export interface ToolRun {
   sign_in_needed?: boolean // it failed because the sign-in to `app_id` has ended. It stays so, even once the user has signed in again
   app_id?: string // with `alone`: the app was only loaded for this chat, not turned on for the agent
   made?: { id: string; kind: string } // what it created in a Google app: 'document', 'event' and so on
+  routine?: RoutineAsked // the question about creating, changing or deleting one
   can_always_allow?: boolean // false: it asks every time. Missing in older chats
   google?: string // which of Google's own apps it is: 'drive', 'docs', 'sheets', 'slides', 'gmail' or 'calendar'
   ask?: string // the question that covers the whole call, with the names Index looked up for it, and effects one can't see
@@ -69,20 +78,34 @@ export interface ToolRun {
   connect?: { name: string; agent: string; connected: boolean; always_allow?: string[]; google?: string[] } // asks to connect an app; always_allow: tools that already run without asking; google: the apps its sign-in at Google covers, if it needs one
   sign_in?: { id: string; url: string } // while a hosted Index waits for the user to sign in to that app
   detail?: string // why connecting it failed, for the user
+  mail?: Mail // what send_draft asks to send
+  batch?: Batch // the steps that one answer to this one counts for, itself first
+  not_done?: string // why Index left out this step of a batch after the yes, as a key
+  sent?: 'yes' | 'no' | 'maybe'; not_sent?: string; help?: string // how that ended, once the step is over; why not, as a key; and what the user can open then: 'drafts', 'sent' or 'enable_api'
 }
 export interface Memory { id: string; agent_id: string | null; content: string; created_at: string } // no agent: shared by all
 export interface SkillDraft { name: string; description: string; instructions: string }
 export interface Skill extends SkillDraft { id: string; updated_at: string }
 export type Schedule = { every_minutes: number } | { time: string; days: number[] } // days: 0 is Monday
-export interface RoutineDraft { agent_id: string; name: string; task: string; schedule: Schedule; timezone: string }
-export interface RoutineRun { id: string; status: 'running' | 'succeeded' | 'failed'; error: string | null; started_at: string; finished_at: string | null }
-export interface Routine extends RoutineDraft { id: string; paused: boolean; next_run_at: string; runs: RoutineRun[] } // runs: newest first
+  | { date: string; time: string } | { time: string; month_day: number } // once; and each month, where -1 is the last day
+export interface RoutineDraft { agent_id: string; name: string; task: string; schedule: Schedule; timezone: string
+  apps: string[] | null // ids of the apps its runs may use. null, as in older ones: those that are on for the agent
+}
+export interface RoutineRun { id: string; status: 'running' | 'succeeded' | 'failed'; error: string | null; started_at: string; finished_at: string | null
+  needs_you: boolean // it asked for the user's OK, and nobody has answered since
+}
+export interface Routine extends RoutineDraft { id: string; paused: boolean; next_run_at: string | null; runs: RoutineRun[] } // next_run_at: null once it is done; runs: newest first
+/** A routine in a question about it. `kind` is which of Google's apps it is; `free`: what the page says of that app needs no yes; `always`: tools on "Always allow". */
+export interface ShownRoutine extends Omit<RoutineDraft, 'agent_id' | 'apps'> {
+  paused: boolean; next_run_at: string | null; apps: { name: string; kind: string | null; free: boolean; always: string[] }[] | null
+}
+export interface RoutineAsked { agent: string; before: ShownRoutine | null; after: ShownRoutine | null; outside: boolean; review: boolean; commands: boolean; awake: boolean }
 export interface Rule { id: string; effect: 'allow' | 'ask'; content: string }
 /** An MCP server. */
 export interface App {
   id: string; name: string; transport: 'stdio' | 'http'; command: string; args: string[]; url: string
   auth: 'none' | 'token' | 'oauth'; always_allow: string[]
-  state: 'connected' | 'idle' | 'error'; error?: string | null; tools: { name: string; description: string }[]
+  state: 'connected' | 'idle' | 'error'; error?: string | null; sign_in_needed?: boolean; tools: { name: string; description: string }[]
 }
 export interface SearchHit { id: string; title: string; snippet: string }
 export interface Settings {

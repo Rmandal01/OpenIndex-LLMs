@@ -125,7 +125,11 @@ test('a file it made has one link, unless the text has it already', () => {
 test('steps that failed or were not done are counted, whatever the reply claims', () => {
   const open = (...tools: Partial<ToolRun>[]) => leftOpen(tools.map(run))
   expect(open({}, { status: 'error', other_way: true })).toBe(null)
-  expect(open({ status: 'error' })).toBe("1 step didn't work")
+  expect(open({ status: 'error' })).toBe("1 step in Google Drive didn't work")
+  expect(open({ status: 'error' }, { status: 'error' })).toBe("2 steps in Google Drive didn't work")
+  expect(open({ status: 'error' }, { status: 'error', app: 'Notion' })).toBe("2 steps didn't work")
+  for (const app of ['Index', 'Unknown app']) expect(open({ status: 'error', app })).toBe("1 step didn't work")
+  expect(open({ status: 'error', app: 'A\u202eB' })).toBe("1 step in A\\u{202e}B didn't work")
   expect(open({ status: 'denied' }, {})).toBe("1 step wasn't done")
   expect(open({ status: 'stopped', skipped: true }, { status: 'error' })).toBe("2 steps weren't done")
   expect(open({ status: 'stopped', skipped: true }, { status: 'stopped', skipped: true })).toBe('Stopped when you wrote. Nothing was done.')
@@ -133,7 +137,7 @@ test('steps that failed or were not done are counted, whatever the reply claims'
   expect(open({ status: 'stopped', skipped: true, connect: { name: 'Gmail', agent: 'Ada', connected: false } })).toBe("1 step wasn't done") // an older sign-in may have ended
   expect(open({ status: 'stopped' })).toBe("1 step wasn't finished") // it may have had its effect
   expect(open({ status: 'denied' }, { status: 'stopped' }, { status: 'error' })).toBe("3 steps weren't finished")
-  expect(open({ status: 'error' }, {})).toBe("1 step didn't work") // the second may have been about another file
+  expect(open({ status: 'error' }, {})).toBe("1 step in Google Drive didn't work") // the second may have been about another file
 })
 
 test('the details show every step with its tool, state and result, and the model', () => {
@@ -304,15 +308,15 @@ test('a reply says when another model took over, and why', () => {
 
 test('an app that needs a new sign-in is named, as long as it needs one', () => {
   const out = run({ status: 'error', sign_in_needed: true, app_id: 'g1' })
-  const show = (state: App['state'], tools = [out], last = true, name = 'Gmail') => renderToStaticMarkup(createElement(Connecting, { value: { apps: [{ id: 'g1', name, state } as App], open: false, openApps: () => {}, onConnected: () => {} } },
+  const show = (state: App['state'], tools = [out], last = true, name = 'Gmail') => renderToStaticMarkup(createElement(Connecting, { value: { apps: [{ id: 'g1', name, state } as App], open: false, openApps: () => {}, onConnected: () => {}, limited: false } },
     last && createElement(SignInAgain, { tools }), createElement(Ended, { status: 'complete', tools, last }))).replace(/<[^>]*>/g, '')
   expect(show('error')).toBe('Gmail needs you to sign in again.Open Apps')
   expect(show('error', [out], true, 'Mail\u202e')).toContain('Mail\\u{202e} needs')
-  expect(show('error', [out, run({ status: 'error' })])).toBe("Gmail needs you to sign in again.Open Apps1 step didn&#x27;t work")
-  for (const state of ['connected', 'idle'] as const) expect(show(state)).toBe('1 step didn&#x27;t work')
-  expect(show('error', [out], false)).toBe('1 step didn&#x27;t work') // an older reply
-  expect(show('error', [run({ status: 'error', app_id: 'g1' })])).toBe('1 step didn&#x27;t work')
-  expect(show('error', [run({ status: 'error', sign_in_needed: true, app_id: 'g2' })])).toBe('1 step didn&#x27;t work') // that app is gone
+  expect(show('error', [out, run({ status: 'error' })])).toBe("Gmail needs you to sign in again.Open Apps1 step in Google Drive didn&#x27;t work")
+  for (const state of ['connected', 'idle'] as const) expect(show(state)).toBe('1 step in Google Drive didn&#x27;t work')
+  expect(show('error', [out], false)).toBe('1 step in Google Drive didn&#x27;t work') // an older reply
+  expect(show('error', [run({ status: 'error', app_id: 'g1' })])).toBe('1 step in Google Drive didn&#x27;t work')
+  expect(show('error', [run({ status: 'error', sign_in_needed: true, app_id: 'g2' })])).toBe('1 step in Google Drive didn&#x27;t work') // that app is gone
 })
 
 test('the general question warns in fixed words, and says so when Index cannot tell', () => {
@@ -342,6 +346,6 @@ test('the general question warns in fixed words, and says so when Index cannot t
 test('every key of the backend has its sentence here', () => {
   const source: string = readFileSync(new URL('../../../backend/core/warn.py', import.meta.url), 'utf8')
   const keys = [...source.matchAll(/(?:keys = |append\(|\+= )(.*)/g)].flatMap((m) => [...m[1].matchAll(/\["(\w+)"\]|append\("(\w+)"\)|^"(\w+)"\)/g)].map((k) => k[1] ?? k[2] ?? k[3]))
-  expect(new Set(keys).size).toBe(12)
+  expect(new Set(keys).size).toBe(11)
   for (const key of keys) expect(card({ warn: [key] })).not.toContain('Index can&#x27;t say')
 })

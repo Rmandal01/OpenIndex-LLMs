@@ -15,8 +15,8 @@ from ..providers import shared
 from . import chat, files
 from .apps import Apps
 from .chat import Turn, TurnError
-from .context import Chain
-from .routines import now, stamp
+from .context import Chain, Job
+from .routines import Scheduler, note, now, stamp
 
 APPROVAL_TIMEOUT = 30 * 60  # seconds an approval waits in a turn the user didn't send, when no window is following it
 BUSY_GRACE = 2  # seconds a new message waits for the turn before it, so sending right after Stop works
@@ -59,8 +59,9 @@ class Live:
         elif event["type"] == "delta":
             self.reply["content"] += event["text"]
         elif event["type"] == "tool":
-            others = [t for t in self.reply["tools"] if t["id"] != event["run"]["id"]]
-            self.reply["tools"] = [*others, event["run"]]  # calls run one by one, so the newest is always last
+            tools = self.reply["tools"]
+            at = next((i for i, t in enumerate(tools) if t["id"] == event["run"]["id"]), len(tools))
+            self.reply["tools"] = [*tools[:at], event["run"], *tools[at + 1:]]  # an earlier one can change later, in its place
         else:  # done or error: it is saved now
             self.reply = None
             self.error = event.get("message")
@@ -74,6 +75,7 @@ class Runs:
         self.live: dict[str, Live] = {}
         self.failed: dict[str, str] = {}  # why a conversation's last turn failed, for a window that wasn't following it
         self.background: set[asyncio.Task] = set()
+        self.scheduler: Scheduler | None = None  # sets this itself
         self.declined: dict[str, dict[str, str]] = {}  # what the user said no to in a conversation since they last wrote
 
     async def stream(
@@ -159,24 +161,26 @@ class Runs:
 
     def start(
         self, conversation_id: str, content: str, source: str, source_name: str | None, hops: int = 0,
-        chain: Chain | None = None,
+        chain: Chain | None = None, job: Job | None = None,
     ) -> asyncio.Task[str | None]:
         """Runs a turn without a window, once the conversation is free. The task returns None or an error text.
 
-        `source` is 'routine' or 'agent'. The message is saved when its turn begins: saved any earlier, it would land
-        in the middle of the turn before it.
+        `source` is 'routine' or 'agent'. `job` is for a routine, and the turn notes in it what happened. The message is saved
+        when its turn begins: saved any earlier, it would land in the middle of the turn before it.
         """
-        task = asyncio.create_task(self._in_background(conversation_id, content, source, source_name, hops, chain or Chain()))
+        task = asyncio.create_task(self._in_background(conversation_id, content, source, source_name, hops, chain or Chain(), job))
         self.background.add(task)
         task.add_done_callback(self.background.discard)
         return task
 
     async def _in_background(
-        self, conversation_id: str, content: str, source: str, source_name: str | None, hops: int, chain: Chain
+        self, conversation_id: str, content: str, source: str, source_name: str | None, hops: int, chain: Chain, job: Job | None = None
     ) -> str | None:
         def prepare() -> Turn:
             turn = chat.prepare(conversation_id, *_model(conversation_id), content, None, source, source_name)
-            turn.hops, turn.chain = hops, chain
+            turn.hops, turn.chain, turn.job = hops, chain, job
+            if job:
+                turn.rows[-1]["text"] = note(source_name, content, job)
             chain.declined.update(self.declined.get(conversation_id, {}))
             return turn
 

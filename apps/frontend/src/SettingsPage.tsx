@@ -76,7 +76,7 @@ function AlwaysRunDialog({ onConfirm, onClose }: { onConfirm: () => void; onClos
       <div className="px-8 py-7">
         <h2 id="always-title" className="text-lg font-semibold">Run commands without asking?</h2>
         <p id="always-text" className="mt-2 text-muted">
-          Agents could then run anything on this computer without asking you, including reading, changing or deleting any of your files. A web page or app an agent reads could trick it into doing so.
+          Agents could then run anything on this computer without asking you, including reading, changing or deleting any of your files. This includes routines, which run while you're away. A web page or app an agent reads could trick it into doing so.
         </p>
         <div className="mt-6 flex justify-end gap-2">
           <button autoFocus className="btn" onClick={close}>Cancel</button>
@@ -90,7 +90,7 @@ function AlwaysRunDialog({ onConfirm, onClose }: { onConfirm: () => void; onClos
 const EXECUTION = [
   ['ask', 'Ask every time', 'You approve each command and file change.'],
   ['never', 'Never', 'Agents can\'t run commands or use files.'],
-  ['always', 'Run without asking', 'Agents can run anything on this computer.'],
+  ['always', 'Run without asking', 'Agents can run anything on this computer, also in routines while you\'re away.'],
 ] as const
 
 const HERE = Intl.DateTimeFormat().resolvedOptions().timeZone

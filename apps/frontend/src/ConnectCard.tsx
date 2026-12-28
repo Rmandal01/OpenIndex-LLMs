@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react'
 import { api, hosted, type App, type ToolRun } from './api'
-import { PRESETS } from './AppsTab'
+import { about, PRESETS } from './AppsTab'
 import { reveal } from './format'
 import { agree, GoogleConsent, list, mustAgree, type GoogleClient } from './google'
 import { NeedsOk, tooSoon } from './NeedsOk'
@@ -13,13 +13,14 @@ export const Connecting = createContext({
   open: false, // whether Connect is open, where the user may set up or connect the app meanwhile
   openApps: () => {},
   onConnected: () => {},
+  limited: true, // whether this is the Index of a friend or a guest
 })
 
 /** An agent's request to connect an app. All its text is ours: only `connect` is read, never what the model wrote. */
 export function ConnectCard({ run }: { run: ToolRun }) {
   const { name, agent, connected, google } = run.connect!
   const { status, sign_in: signIn } = run
-  const { apps, open, openApps, onConnected } = useContext(Connecting)
+  const { apps, open, openApps, onConnected, limited } = useContext(Connecting)
   const preset = PRESETS.find((p) => p.name === name)
   const app = apps.find((a) => a.url === preset?.url)
   const listed = !google && (app ? app.state !== 'error' : connected) // its sign-in may have ended
@@ -124,7 +125,7 @@ export function ConnectCard({ run }: { run: ToolRun }) {
           <p>{listed ? `It's already connected to Index. This turns it on for ${agent} only.` : `This also turns it on for ${agent}, and for no other agent.`} {agent} can then use it in every chat and routine. You can change that on the agent's page.</p>
           {always.length > 0 && <p>Runs without asking: {always.map(reveal).join(', ')}.</p>}
           {google && <p>You sign in to Google once for {list(google)}. All of them get connected if you tick every permission, but only {name} is turned on for {agent}.{saved?.google?.signed_in && ' This ends the Google sign-in you have now. If you stop halfway, the Google apps that work now stop too, until you sign in again.'}</p>}
-          {preset?.note && <p className="text-muted">{preset.note}</p>}
+          {preset?.note && <p className="text-muted">{about(preset, limited).note}</p>}
           {missing && <p className="text-muted">Google needs you to make a client ID for Index. You do this once, for all of its apps here.</p>}
           <div className="flex flex-wrap gap-2">
             {missing

@@ -124,6 +124,7 @@ class AppPatch(BaseModel):
 class Decision(BaseModel):
     decision: Literal["allow", "always", "deny"]
     browser: Browser = ""  # when the call connects an app
+    shown: Literal["mail", "batch", "routine"] | None = None  # what the page showed whole. A tab from before an update says nothing
 
 
 class ConversationIn(BaseModel):
@@ -210,6 +211,10 @@ class Settings(BaseModel):
 UNREAD = (
     "EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.role = 'assistant' "
     "AND m.created_at > c.read_at)"
+)
+NEEDS_YOU = (  # the newest run of a routine here that asked for the user's OK and got no answer
+    "(SELECT json_object('run', x.id, 'name', r.name) FROM routine_runs x JOIN routines r ON r.id = x.routine_id "
+    "WHERE x.needs_you = c.id ORDER BY x.started_at DESC LIMIT 1) AS needs_you"
 )
 AGENT_IDS = (
     "(SELECT json_group_array(agent_id) FROM (SELECT agent_id FROM conversation_agents "
@@ -492,10 +497,11 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
     # Conversations
 
     def conversation_out(row: dict) -> dict:
-        return {**row, "agent_ids": json.loads(row["agent_ids"]), "activity": runs.state(row["id"])}
+        needs_you = row["needs_you"] and json.loads(row["needs_you"])
+        return {**row, "agent_ids": json.loads(row["agent_ids"]), "activity": runs.state(row["id"]), "needs_you": needs_you}
 
     def conversation(cid: str) -> dict:
-        return conversation_out(one(f"SELECT c.*, {AGENT_IDS} FROM conversations c WHERE id = ?", cid))
+        return conversation_out(one(f"SELECT c.*, {AGENT_IDS}, {NEEDS_YOU} FROM conversations c WHERE id = ?", cid))
 
     def set_members(db: Connection, cid: str, agent_ids: list[str]) -> None:
         if not 2 <= len(agent_ids) <= 6 or len(set(agent_ids)) < len(agent_ids):
@@ -517,7 +523,7 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
     @api.get("/conversations")
     def list_conversations() -> list[dict]:
         return [conversation_out(r) for r in rows(
-            f"SELECT c.*, {UNREAD} AS unread, {AGENT_IDS} FROM conversations c ORDER BY pinned DESC, updated_at DESC"
+            f"SELECT c.*, {UNREAD} AS unread, {AGENT_IDS}, {NEEDS_YOU} FROM conversations c ORDER BY pinned DESC, updated_at DESC"
         )]
 
     @api.post("/conversations")
@@ -889,6 +895,8 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
 
     @api.post("/approvals/{call_id}")
     def approve(call_id: str, d: Decision) -> None:
+        if d.decision != "deny" and not apps.shows(call_id, d.shown):
+            raise HTTPException(409, "This page is older than your Index. Reload it to see the whole question.")
         if not apps.answer(call_id, d.decision, d.browser):
             raise HTTPException(404, "This request is no longer waiting")
 

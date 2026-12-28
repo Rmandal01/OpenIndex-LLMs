@@ -38,7 +38,7 @@ NEW_FILES = "Google Docs, Sheets and Slides can only read and change files that 
 ON_DEMAND = (
     " Google's apps are only loaded into a chat when you call this: Google Drive finds, reads, organises and creates files, also new "
     "Google Docs, Sheets and Slides. Google Docs, Google Sheets and Google Slides read and change those that exist. Gmail reads "
-    "and labels mail and writes drafts. Google Calendar reads and creates events. Call it when a task needs one of them; if it "
+    "and labels mail, writes drafts and sends them if the user says yes. Google Calendar reads and creates events. Call it when a task needs one of them; if it "
     "needs several, load all of them first, before you use any. Tools of theirs that you don't have now don't exist until you call this, "
     "even if you used them earlier in this chat. You don't need to ask the user in words first. If their OK is needed, Index asks."
 )
@@ -131,7 +131,7 @@ def loaded(conversation_id: str, agent_id: str | None, app_ids: list[str], by_us
             f"SELECT tools FROM messages m WHERE conversation_id = ? AND role = 'assistant' AND {alone.OWN_REPLY} ORDER BY seq DESC LIMIT ?",
             (conversation_id, agent_id, KEEP_LOADED),
         ).fetchall()
-    used = {r.get("app_id") for m in replies for r in json.loads(m["tools"]) if r["status"] == "done"}
+    used = {r.get("app_id") for m in replies for r in json.loads(m["tools"]) if r["status"] == "done" and not r.get("for_routine")}
     off = json.loads(agent["apps_off"]) if agent else [*GOOGLE_SCOPES]
     return [i for i in app_ids if i not in google] + [i for i, url in google.items() if i in used and (i in app_ids or url not in off and undecided_is_free(url, by_user))]
 

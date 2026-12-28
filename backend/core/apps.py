@@ -307,6 +307,12 @@ def _reason(e: BaseException) -> str:
     e = _innermost(e)
     if isinstance(e, FileNotFoundError):
         return "the command wasn't found. Check that it is installed."
+    if isinstance(e, httpx2.TimeoutException):
+        return "it didn't answer in time"
+    if isinstance(e, httpx2.ConnectError) and "certificate" not in str(e).lower():
+        return "it can't be reached. It may be down, or there is no internet connection"
+    if isinstance(e, ConnectionClosedError):
+        return "the connection to it was lost"
     return str(e) or type(e).__name__
 
 
@@ -445,6 +451,7 @@ class Apps:
         self.to_sign_in: dict[str, str] = {}  # what was said about an app when a new sign-in would help
         self.live: dict[str, Connection] = {}
         self.approvals: dict[str, asyncio.Future[str]] = {}
+        self.kinds: dict[str, str] = {}  # of the questions in `approvals` that an older page shows only a part of
         self.browsers: dict[str, str] = {}  # the browser that agreed to connect an app, by the call that asked
         self.locks: dict[str, asyncio.Lock] = {}
         self.opening: dict[str, asyncio.Task[Connection]] = {}
@@ -476,7 +483,9 @@ class Apps:
                 for t in c.tools
             ]
             return {"state": "connected", "tools": tools}
-        return {"state": "error" if c and c.error else "idle", "error": c.error if c else None, "tools": []}
+        error = c.error if c else None
+        return {"state": "error" if error else "idle", "error": error, "tools": [],
+                **({"sign_in_needed": True} if error and self.sign_in_helps(app_id, error) else {})}
 
     async def connect(self, app_id: str) -> Connection:
         """Opens the app if it isn't open. Raises AppError if it can't be reached."""
@@ -755,6 +764,18 @@ class Apps:
                     await self._authorize_google(add_all=not tokens and not self._google_rows(row["id"]))
         raise AssertionError
 
+    async def google_token(self, app_id: str) -> str:
+        """An access token for one of Google's own APIs, with what the user allowed for this app."""
+        with connect() as db:
+            row = db.execute("SELECT * FROM apps WHERE id = ?", (app_id,)).fetchone()
+        if not row or row["url"] not in GOOGLE_SCOPES:
+            raise AppError("This app was removed.")
+        try:
+            return await (await self._google_auth(dict(row))).get_access_token()
+        except Exception as e:  # noqa: BLE001 - as when an app is opened
+            needed = _innermost(e)
+            raise AppError(self._ask_to_sign_in(dict(row), needed) if self._sign_in_ended(dict(row), needed) else _explain(dict(row), e)) from None
+
     async def _authorize_google(self, add_all: bool) -> None:
         """Signs in through this computer's browser."""
         await self._end_google()
@@ -865,7 +886,12 @@ class Apps:
         opened: dict[str, Connection | str] = {}
         for app_id, task in tasks.items():
             if not task.done():
-                opened[app_id] = "It is still starting, or waiting for you to sign in. Send another message to try again."
+                with connect() as db:
+                    row = db.execute("SELECT auth, url FROM apps WHERE id = ?", (app_id,)).fetchone()
+                may_ask = row and row["auth"] == "oauth" and row["url"] not in GOOGLE_SCOPES and not self.hosted
+                opened[app_id] = (f"It didn't answer within {REPLY_WAIT} seconds. "
+                                  + ("If a page to sign in opened in your browser, finish that first. " if may_ask else "")
+                                  + "Send another message to try again.")
             elif isinstance(e := task.exception(), AppError):
                 opened[app_id] = str(e)
             else:
@@ -935,11 +961,14 @@ class Apps:
         if c := self.live.get(app_id):
             c.row["always_allow"] = json.dumps(names)
 
-    def expect(self, call_id: str) -> asyncio.Future[str]:
-        """Gets ready for the answer to an approval request. Call it before asking, so no answer can be missed."""
+    def expect(self, call_id: str, kind: str | None = None) -> asyncio.Future[str]:
+        """Gets ready for the answer to an approval request. Call it before asking, so no answer can be missed.
+        With a `kind`, only a page that knows this kind of question can allow it, see `shows`."""
         if call_id in self.approvals:
             raise ValueError("an approval with this id is already waiting")
         future = self.approvals[call_id] = asyncio.get_running_loop().create_future()
+        if kind:
+            self.kinds[call_id] = kind
         return future
 
     async def ask(self, call_id: str) -> str:
@@ -948,6 +977,12 @@ class Apps:
             return await self.approvals[call_id]
         finally:
             self.approvals.pop(call_id, None)
+            self.kinds.pop(call_id, None)
+
+    def shows(self, call_id: str, shown: str | None) -> bool:
+        """Whether a page that says it showed `shown` had all of this question. True if it isn't waiting any more."""
+        future = self.approvals.get(call_id)
+        return not future or future.done() or self.kinds.get(call_id) in (None, shown)
 
     def answer(self, call_id: str, decision: str, browser: str = "") -> bool:
         future = self.approvals.get(call_id)

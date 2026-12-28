@@ -6,19 +6,21 @@ import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from .. import limits
 from ..database.db import connect
 from ..providers.base import Message, ProviderError, ToolCall, Usage
 from ..providers.registry import from_row
 from ..providers.switch import Answering, Switched
-from . import cards, computer, connect_app, direct, files, memory, past, review, routines, skills, warn
-from .alone import NAMES, Alone, Verdict, marks, remembers, saw
+from . import batch, cards, computer, connect_app, direct, files, mail, memory, past, review, routines, skills, warn
+from .alone import NAMES, SENDS, Alone, Verdict, marks, remembers, saw
 from .alone import on as acts_alone
-from .apps import AppError, Apps
-from .context import SKIPPED, Chain, Context
+from .apps import AppError, Apps, prefix
+from .context import SKIPPED, Chain, Context, Job
 from .groups import CONTINUE, HAND_OFF, MAX_REPLIES, Queued, Speaker, hand_off, hand_off_tool, instructions, mentioned, view
 from .past import NOT_DONE, Lines
 
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
 
 BUILT_IN = (memory, skills, routines, direct, computer, connect_app)  # tools every agent has
 FOR_GUESTS = (memory, skills)
+NOT_SENT = "Nothing was sent. Mail is only sent in a reply to a message by the user, and this turn began without one. You can write a draft instead, and tell the user."
 MAX_ROUNDS = 25  # ponytail: a fixed cap on tool rounds per reply; make it a setting if long agent runs need more
 GENERAL = """Do the whole task with your tools.
 If a detail is missing, make a sensible choice and mention it. Ask a question only if a wrong guess would be costly.
@@ -84,6 +87,7 @@ class Turn:
     replace_from: int | None  # seq of the reply being regenerated; removed only once a new one exists
     hops: int = 0  # how many agents have messaged each other in a row to get here
     chain: Chain = field(default_factory=Chain)
+    job: Job | None = None  # the routine's run that this turn is
     pending: list[dict] = field(default_factory=list)  # the user's messages that arrived meanwhile, in the shape of saved ones
     closed: bool = False  # no more of them are taken. Set where nothing can come in between
 
@@ -100,7 +104,7 @@ def _clean(value):
 def _user_text(row: sqlite3.Row) -> str:
     """A 'user' message as the model sees it. Only the user's own words are plain text; the rest is a note."""
     if row["source"] == "routine":
-        return f"[Scheduled routine: {json.dumps({'name': row['source_name'], 'task': row['content']})}]"
+        return routines.note(row["source_name"], row["content"])
     if row["source"] == "agent":
         return f"[Message from another agent: {json.dumps({'agent': row['source_name'], 'text': row['content']})}]"
     return row["content"]
@@ -123,9 +127,11 @@ def _reply_note(row: sqlite3.Row | None) -> str | None:
     return f"[Reply to: {json.dumps({k: v for k, v in note.items() if v is not None})}]"
 
 
-def _still_on(agent_id: str | None, app_id: str, here: set[str]) -> bool:
+def _still_on(agent_id: str | None, app_id: str, here: set[str], job: Job | None = None) -> bool:
     """Whether the agent may use the app now. The user may have turned it off during the reply. `here` are the apps loaded in
-    it: one of Google's can be there without being turned on for the agent, as long as that is free."""
+    it: one of Google's can be there without being turned on for the agent, as long as that is free. A routine has its own."""
+    if job and job.apps is not None:
+        return app_id in job.apps and any(a["id"] == app_id for a in routines.usable(agent_id))
     with connect() as db:
         row = db.execute("SELECT apps, apps_off FROM agents WHERE id = ?", (agent_id,)).fetchone()
         app = db.execute("SELECT url FROM apps WHERE id = ?", (app_id,)).fetchone()
@@ -140,6 +146,18 @@ def _system(name: str | None, about: str) -> str:
         return ""
     own = f"\n{OWN_FIRST}\n\n{about}" if about.strip() else ""
     return f"Your name is {name}.\n\n{GENERAL}{own}"
+
+
+def _today() -> str:
+    """No time of day: the text stays the same until midnight, so providers can reuse what they have read of it."""
+    with connect() as db:
+        row = db.execute("SELECT value FROM settings WHERE key = 'timezone'").fetchone()
+    try:
+        zone = ZoneInfo(json.loads(row["value"])) if row else None
+    except (KeyError, ValueError, OSError):  # this computer doesn't know it
+        zone = None
+    now = datetime.now(zone) if zone else datetime.now().astimezone()
+    return f"Today is {now:%A, %Y-%m-%d} ({zone or now.tzname()})."
 
 
 def prepare(
@@ -208,6 +226,8 @@ def prepare(
                 (user_id, conversation_id, content, source, source_name, reply_to_id),
             )
             files.attach(db, conversation_id, user_id, attached)
+            if source == "user":
+                routines.seen_to(db, conversation_id)
             title = conv["title"] or " ".join((source_name or content).split())[:60]
             db.execute(
                 "UPDATE conversations SET title = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
@@ -362,6 +382,7 @@ def _read(turn: Turn, runs: "Runs | None") -> list[dict]:
         return []
     try:
         with connect() as db:
+            routines.seen_to(db, turn.conversation_id)
             for m in read:
                 replied = db.execute("SELECT * FROM messages WHERE id = ?", (m["reply_to_id"],)).fetchone()
                 m["reply_to_id"] = replied and replied["id"]  # a reply that was being replaced is gone by now
@@ -376,6 +397,8 @@ def _read(turn: Turn, runs: "Runs | None") -> list[dict]:
     except sqlite3.IntegrityError:
         pass  # the conversation was deleted
     turn.hops, turn.chain = 0, Chain()  # as for any message by the user
+    if turn.job:  # from here on it isn't the routine's run any more
+        turn.job.unanswered, turn.job = False, None
     if runs:
         runs.declined.pop(turn.conversation_id, None)
     return read
@@ -440,9 +463,15 @@ async def _reply(
             "agent_id": author_id, "agent_name": author_name,
         }
         turn.user_message_id = None  # only the first reply carries it
-        here = connect_app.loaded(
-            turn.conversation_id, speaker.agent_id, speaker.app_ids, bool(background and background.user_began(turn.conversation_id)),
-        )
+        there = not background or background.user_is_there(turn.conversation_id)
+        began = not background or background.user_began(turn.conversation_id)
+        job = None if there else turn.job
+        if only := job and job.apps is not None:  # these are the ones that the user agreed to
+            here = [a["id"] for a in routines.usable(speaker.agent_id) if a["id"] in job.apps]
+        else:
+            here = connect_app.loaded(
+                turn.conversation_id, speaker.agent_id, speaker.app_ids, bool(background and began),
+            )
         tools, route, missing = await apps.tools_for(here)
         here = set(here)
         for app_name, reason, app_id in missing:  # the agent replies without it, and the user sees which app and why
@@ -458,15 +487,19 @@ async def _reply(
         if speaker.agent_id:
             ctx = Context(
                 turn.conversation_id, speaker.agent_id, speaker.name, speaker.provider, speaker.model, background,
-                turn.hops, turn.chain,
+                turn.hops, turn.chain, job,
             )
             own = []
             for module in FOR_GUESTS if limits.current.guest else BUILT_IN:
+                if only and module in (connect_app, direct):  # another agent has other apps, and its answer would come without the job
+                    continue
                 added = module.tools(ctx)
                 own += added
                 built_in |= {t.name: module for t in added}
                 prompts.append(module.prompt(ctx))
             tools = [*own, *(t for t in tools if t.name not in built_in)]
+            if mail.offered(apps, route):
+                tools, built_in[mail.SEND_DRAFT] = [*tools, mail.TOOL], mail
         if others:
             tools = [*tools, hand_off_tool(others)]
         used_tools = any(r["tools"] for r in turn.rows)
@@ -483,6 +516,8 @@ async def _reply(
                           any(r.get("reply_to") for r in turn.rows) and REPLIES,
                           any(r.get("files") for r in turn.rows) and files.ABOUT, notes and NOT_THE_USER])
         )
+        if system:  # some models take none, so a chat without an agent has none
+            system = f"{system}\n\n{_today()}"
         alone = Alone(turn.conversation_id, speaker.agent_id, apps, runs)
         tries_files = bool(without)
         asked_again, call_it = False, ""  # the latter only for the request right after such an answer
@@ -552,17 +587,44 @@ async def _reply(
             written = "".join(text)
             history.append(Message("assistant", written[start:], tuple(calls)))
             declined_now = set()  # calls of one round were made without knowing how the others end
-            for call in calls:
+            batched: dict[int, batch.Batch] = {}  # which question covers a call, by its place
+
+            def not_allowed(run: dict, action: str, decision: str) -> None:
+                """Notes an answer other than yes, and what it counts for until the user writes."""
+                run["status"] = "denied"
+                if decision == "expired":
+                    if turn.job:
+                        turn.job.unanswered = True
+                    run["result"] = "Index asked about this, but nobody answered in time, so it wasn't run."
+                    ctx.chain.declined[action] = NOBODY_THERE
+                    declined_now.add(action)
+                elif decision == "skipped":
+                    run.update(SKIPPED)
+                else:
+                    run["result"] = "Index asked them about this and they said no, so it wasn't run. Don't try this another way. Say what you didn't do."
+                    ctx.chain.declined[action] = ALREADY_DECLINED
+                    if ctx.runs:  # for routines and agents that write in this chat before the user does
+                        ctx.runs.declined.setdefault(turn.conversation_id, {})[action] = ALREADY_DECLINED
+                    declined_now.add(action)
+
+            for place, call in enumerate(calls):
                 module = built_in.get(call.name)
                 app_id, app_name, tool = (
                     (None, "Index", call.name) if module else route.get(call.name, (None, "Unknown app", call.name))
                 )
                 # The model's call id may repeat across chats, so approvals use an id of our own.
-                run = {"id": str(uuid4()), "name": call.name, "app": app_name, "tool": tool, "args": call.args,
+                run = {"id": batched[place].items[place]["id"] if place in batched else str(uuid4()), "name": call.name, "app": app_name, "tool": tool, "args": call.args,
                        "at": len(written), "status": "running", "result": ""}
                 google = NAMES.get(apps.url(app_id)) if app_id else None
                 if google:  # for the page: an app's name says nothing about that
                     run["google"] = google
+                    action = _declines(apps, app_id, tool)
+                    may_ask = action not in ctx.chain.declined or action in declined_now
+                    if place not in batched and not turn.pending and may_ask and _still_on(speaker.agent_id, app_id, here, job):
+                        in_round = [(*route.get(c.name, (None, "", c.name))[::2], c.args) for c in calls]
+                        if several := await batch.gather(alone, app_id, google, tool, in_round, place, lambda: str(uuid4())):
+                            batched.update(dict.fromkeys(several.items, several))
+                            run["id"] = several.items[place]["id"]
                 runs.append(run)
                 if turn.pending:
                     run.update(SKIPPED)
@@ -582,9 +644,38 @@ async def _reply(
                         added, routes, _ = await apps.tools_for(opened)
                         tools = [*tools, *(t for t in added if t.name not in known)]
                         route = {**routes, **route}
+                        if mail.SEND_DRAFT not in built_in and mail.offered(apps, route):
+                            tools, built_in[mail.SEND_DRAFT] = [*tools, mail.TOOL], mail
+                elif module is mail:
+                    gmail = mail.offered(apps, route)
+                    async with aclosing(mail.carry_out(run, ctx, apps, gmail, ask, lambda: _still_on(speaker.agent_id, gmail, here, job), lambda: bool(turn.pending))) as steps:
+                        async for _ in steps:
+                            yield {"type": "tool", "run": {**run}}
+                elif module is routines and tool in routines.CHANGES:
+                    async with aclosing(routines.carry_out(run, ctx, ask, lambda: bool(turn.pending))) as steps:
+                        async for _ in steps:
+                            yield {"type": "tool", "run": {**run}}
+                elif (google, tool) in SENDS and not (began or job and job.asked_again):
+                    run.update(status="error", result=NOT_SENT)
+                    if job:
+                        job.unanswered = True
+                elif place in batched:
+                    several = batched[place]
+                    if not several.head:
+                        several.head = run
+                        run.update(status="waiting", can_always_allow=False, batch=several.shown)
+                        apps.expect(run["id"], "batch")
+                        yield {"type": "tool", "run": {**run}}
+                        several.decision = await ask(run["id"])
+                    if several.decision == "allow":
+                        await batch.agreed(alone, app_id, several, place, run)
+                    else:
+                        action = _declines(apps, app_id, tool)
+                        not_allowed(run, action, several.decision)
+                        declined_now.discard(action)  # so it also counts for what didn't fit into this question
                 else:
                     verdict = Verdict()
-                    if not module and _still_on(speaker.agent_id, app_id, here):
+                    if not module and _still_on(speaker.agent_id, app_id, here, job):
                         verdict = await alone.judge(app_id, tool, call.args)
                     allowed = not module.needs_approval(tool, call.args) if module else apps.allowed(app_id, tool)
                     shares = module is memory and not allowed  # with every agent
@@ -608,7 +699,7 @@ async def _reply(
                             said = []  # so only a rule of the user's can allow it
                         must_ask, reason = await review.review(ctx, app_name, tool, call.args, allowed, said)
                     card = {}
-                    if must_ask and not refused and not turn.pending and google and _still_on(speaker.agent_id, app_id, here):
+                    if must_ask and not refused and not turn.pending and google and _still_on(speaker.agent_id, app_id, here, job):
                         card = await cards.named(alone, app_id, google, tool, call.args, verdict.card)
                     if turn.pending and run["status"] == "running":
                         run.update(SKIPPED)
@@ -625,23 +716,13 @@ async def _reply(
                         decision = await ask(run["id"])
                         if decision == "always" and app_id:
                             apps.allow_always(app_id, tool)
-                        run["status"] = "running" if decision in ("allow", "always") else "denied"
-                        if run["status"] == "running":
+                        if decision not in ("allow", "always"):
+                            not_allowed(run, action, decision)
+                        else:
+                            run["status"] = "running"
                             alone.agree(verdict)
                             if await cards.wider(alone, call.args, card):
                                 run.update(status="error", result=cards.MOVED_ON)
-                        if decision == "expired":
-                            run["result"] = "Index asked about this, but nobody answered in time, so it wasn't run."
-                            ctx.chain.declined[action] = NOBODY_THERE
-                            declined_now.add(action)
-                        elif decision == "skipped":
-                            run.update(SKIPPED)
-                        elif decision == "deny":
-                            run["result"] = "Index asked them about this and they said no, so it wasn't run. Don't try this another way. Say what you didn't do."
-                            ctx.chain.declined[action] = ALREADY_DECLINED
-                            if ctx.runs:  # for routines and agents that write in this chat before the user does
-                                ctx.runs.declined.setdefault(turn.conversation_id, {})[action] = ALREADY_DECLINED
-                            declined_now.add(action)
                     elif verdict.free:
                         run["alone"] = True
                 if run["status"] == "running":
@@ -656,17 +737,28 @@ async def _reply(
                             result, failed = await module.call(tool, call.args, ctx)
                         if module is computer:
                             saw(turn.conversation_id, private=False, outside=True)
-                    elif not _still_on(speaker.agent_id, app_id, here):
+                    elif not _still_on(speaker.agent_id, app_id, here, job):
                         result, failed = f"The user turned off {app_name} for you", True
                     else:
                         run["app_id"] = app_id  # so the next replies have it too, see connect_app.loaded
+                        if only:
+                            run["for_routine"] = True  # or not
                         kept: list[dict] = []
                         result, failed = await apps.call(app_id, tool, call.args, kept)
                         if failed and apps.sign_in_helps(app_id, result):
                             run["sign_in_needed"] = True  # the page offers it
                         result = alone.done(run, app_id, kept[0] if kept else None) + result
                     run.update(status="error" if failed else "done", result=_clean(result))
+                if place in batched:
+                    batched[place].ended(place, run)
+                    if (head := batched[place].head) and head is not run:
+                        yield {"type": "tool", "run": {**head}}
                 yield {"type": "tool", "run": {**run}}
+                if run["status"] == "done" and app_id:  # an earlier guess at a name of this app's tools did no harm, so the page shows it quietly
+                    for r in runs:
+                        if r["app"] == "Unknown app" and r["name"].startswith(f"{prefix(app_name)}__") and "other_way" not in r:
+                            r["other_way"] = True
+                            yield {"type": "tool", "run": {**r}}
                 history.append(Message("tool", run["result"] or "(no output)", call_id=call.id))
             if turn.pending:
                 break
@@ -678,6 +770,7 @@ async def _reply(
     except (ProviderError, AppError) as e:
         status, error = "error", str(e)
     finally:
+        batch.stopped(runs)
         for r in runs:
             if r["status"] in ("waiting", "running"):  # the reply was stopped part-way
                 r["status"] = "stopped"

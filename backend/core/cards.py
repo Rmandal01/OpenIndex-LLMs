@@ -16,7 +16,7 @@ MAX_GUESTS = 10
 INVITE = {"summary", "startTime", "endTime", "allDay", "timeZone", "location", "description", "attendees", "notificationLevel", "addGoogleMeetUrl"}
 LEVELS = {"NOTIFICATION_LEVEL_UNSPECIFIED", "NONE", "EXTERNAL_ONLY", "ALL"}
 ADDRESS = re.compile(r"[!-;=?A-~]+@[A-Za-z0-9.-]+")  # printable ASCII without spaces and <, >, @
-MOVED_ON = "Nothing was moved: who can open the file or the folder changed after the user was asked. Make the same call again, and they will be asked again."
+MOVED_ON = "Nothing was moved: who can open the file or the folder may have changed after the user was asked. Make the same call again, and they will be asked again."
 
 
 async def named(alone: Alone, app_id: str, name: str | None, tool: str, args: dict, card: dict) -> dict:

@@ -601,6 +601,16 @@ def test_missing_rights_never_lead_to_asking_for_more(start, lamp):  # noqa: F81
     assert parse_qs(urlsplit(again(client, app)["url"]).query)["scope"][0].split() == SCOPES  # not what the server named
 
 
+def test_a_token_for_googles_own_api_has_only_the_rights_of_the_app(start, both, desk):  # noqa: F811
+    client = ready(start)
+    finish(client, both.agree(begin_google(client)["url"]))
+    apps, ids = client.app.state.scheduler.runs.apps, named(client)
+    token = client.portal.call(apps.google_token, ids["Lamps"])
+    assert token in both.access and set(both.rights[token]) == set(SCOPES) and token == client.portal.call(apps.google_token, ids["Lamps"])
+    with pytest.raises(apps_module.AppError, match="This app was removed"):
+        client.portal.call(apps.google_token, "gone")
+
+
 @pytest.mark.parametrize("status", [200, 400])
 def test_a_call_that_needs_googles_own_approval_was_not_made(start, lamp, status):  # noqa: F811
     client = ready(start)

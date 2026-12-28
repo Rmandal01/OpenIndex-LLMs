@@ -1,6 +1,6 @@
 import { Cloud, Monitor, Search, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { AppsTab, isGoogle } from './AppsTab'
+import { AppsTab, isGoogle, needsSignIn } from './AppsTab'
 import { api, hosted, type App, type Preset, type Provider, type Settings } from './api'
 import { Tile } from './Tile'
 import { ConfirmButton } from './ui'
@@ -31,8 +31,8 @@ export function Usage({ usage }: { usage: Provider['usage'] }) {
 }
 
 /** Where model providers and apps are connected. Keys and tokens go to the system's credential store, or an encrypted file when hosted. */
-export function ConnectDialog({ guest, tab, onTab, providers, apps, onChanged, onAppsChanged, onClose }: {
-  guest: boolean; tab: Tab; onTab: (tab: Tab) => void; providers: Provider[]; apps: App[]
+export function ConnectDialog({ guest, limited, tab, onTab, providers, apps, onChanged, onAppsChanged, onClose }: {
+  guest: boolean; limited: boolean; tab: Tab; onTab: (tab: Tab) => void; providers: Provider[]; apps: App[]
   onChanged: () => Promise<void>; onAppsChanged: () => Promise<void>; onClose: () => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -93,7 +93,7 @@ export function ConnectDialog({ guest, tab, onTab, providers, apps, onChanged, o
             </button>
           ))}
         </div>
-        <span className="text-muted">{tab === 'models' ? providers.length : apps.filter((a) => !(signedOut && isGoogle(a))).length} connected</span>
+        <span className="text-muted">{tab === 'models' ? providers.length : apps.filter((a) => !(signedOut && isGoogle(a)) && !needsSignIn(a)).length} connected</span>
         <button className="icon-btn" aria-label="Close" onClick={onClose}><X size={16} /></button>
       </div>
       <div className="px-8 pb-4">
@@ -104,7 +104,7 @@ export function ConnectDialog({ guest, tab, onTab, providers, apps, onChanged, o
         </label>
       </div>
 
-      {tab === 'apps' ? <AppsTab apps={apps} query={q} onChanged={onAppsChanged} onSignedOut={setSignedOut} /> : (
+      {tab === 'apps' ? <AppsTab apps={apps} query={q} limited={limited} onChanged={onAppsChanged} onSignedOut={setSignedOut} /> : (
       <div className="overflow-y-auto px-8 pb-8">
         {providers.filter(matches).length > 0 && (
           <section className="mb-6">

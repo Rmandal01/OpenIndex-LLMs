@@ -1,6 +1,7 @@
 import { Check, CircleAlert, LoaderCircle, Plus } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
-import { api, hosted, type Agent, type Routine, type RoutineDraft, type RoutineRun, type Schedule, type Settings } from './api'
+import { api, hosted, type Agent, type App, type Routine, type RoutineDraft, type RoutineRun, type Schedule, type Settings } from './api'
+import { isGoogle } from './AppsTab'
 import { Avatar } from './Avatar'
 import { scheduleText } from './format'
 import { ConfirmButton } from './ui'
@@ -11,7 +12,7 @@ const when = (iso: string, timeZone: string) =>
   new Date(iso).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone })
 
 /** Work that agents do on a schedule. */
-export function RoutinesPage({ agents, onOpen }: { agents: Agent[]; onOpen: (agentId: string) => void }) {
+export function RoutinesPage({ agents, apps, onOpen }: { agents: Agent[]; apps: App[]; onOpen: (agentId: string) => void }) {
   const [routines, setRoutines] = useState<Routine[] | null>(null)
   const [zone, setZone] = useState(LOCAL_ZONE)
   const [editing, setEditing] = useState<string | null>(null) // a routine's id, or 'new'
@@ -48,8 +49,8 @@ export function RoutinesPage({ agents, onOpen }: { agents: Agent[]; onOpen: (age
         </div>
         {error && <p role="alert">{error}</p>}
         {editing === 'new' && (
-          <RoutineForm agents={agents} onSave={save} onCancel={() => setEditing(null)}
-            initial={{ agent_id: agents[0].id, name: '', task: '', schedule: { time: '09:00', days: [0, 1, 2, 3, 4] }, timezone: zone }} />
+          <RoutineForm agents={agents} apps={apps} onSave={save} onCancel={() => setEditing(null)}
+            initial={{ agent_id: agents[0].id, name: '', task: '', schedule: { time: '09:00', days: [0, 1, 2, 3, 4] }, timezone: zone, apps: [] }} />
         )}
         {routines?.length === 0 && editing !== 'new' && (
           <p className="text-muted">{agents.length ? 'No routines yet. Add one here, or ask an agent to do something every day.' : 'Routines are done by agents. Create an agent first.'}</p>
@@ -60,7 +61,7 @@ export function RoutinesPage({ agents, onOpen }: { agents: Agent[]; onOpen: (age
               const agent = agents.find((a) => a.id === r.agent_id)
               return (
                 <li key={r.id} className="py-4">
-                  {editing === r.id ? <RoutineForm agents={agents} initial={r} onSave={(draft) => save(draft, r.id)} onCancel={() => setEditing(null)} /> : (
+                  {editing === r.id ? <RoutineForm agents={agents} apps={apps} initial={r} onSave={(draft) => save(draft, r.id)} onCancel={() => setEditing(null)} /> : (
                     <>
                       <div className="flex flex-wrap items-start gap-3 lg:flex-nowrap">
                         {agent && <Avatar agent={agent} size={40} />}
@@ -70,12 +71,13 @@ export function RoutinesPage({ agents, onOpen }: { agents: Agent[]; onOpen: (age
                             {agent && <><button className="underline hover:text-fg" onClick={() => onOpen(agent.id)}>{agent.name}</button>{' · '}</>}
                             {scheduleText(r.schedule)}
                           </p>
-                          <p className="text-muted">{r.paused ? 'Paused' : `Next run: ${when(r.next_run_at, r.timezone)}`} ({r.timezone})</p>
+                          <p className="text-muted">{r.paused ? 'Paused' : r.next_run_at ? `Next run: ${when(r.next_run_at, r.timezone)}` : 'Done'} ({r.timezone})</p>
+                          {r.apps && <p className="break-words text-muted">{r.apps.length ? `Uses ${apps.filter((a) => r.apps!.includes(a.id)).map((a) => a.name).join(', ') || 'apps that are gone'}` : 'Uses no apps'}</p>}
                         </div>
                         {/* A line of its own when narrow: a button that wraps when it asks to confirm would leave the pointer. */}
                         <div className="flex w-full flex-wrap gap-2 lg:w-auto lg:flex-none">
-                          <button className="btn !h-8 !px-3 text-xs" aria-label={`${r.paused ? 'Resume' : 'Pause'} ${r.name}`}
-                            onClick={() => act(api.patch(`/routines/${r.id}`, { paused: !r.paused }))}>{r.paused ? 'Resume' : 'Pause'}</button>
+                          {r.next_run_at && <button className="btn !h-8 !px-3 text-xs" aria-label={`${r.paused ? 'Resume' : 'Pause'} ${r.name}`}
+                            onClick={() => act(api.patch(`/routines/${r.id}`, { paused: !r.paused }))}>{r.paused ? 'Resume' : 'Pause'}</button>}
                           <ConfirmButton label={`Test ${r.name}: runs it now, for real`} confirm="Run it for real?" className="btn !h-8 !px-3 text-xs"
                             onConfirm={() => act(api.post(`/routines/${r.id}/test`, {}))}>Test</ConfirmButton>
                           <button className="btn !h-8 !px-3 text-xs" aria-label={`Edit ${r.name}`} onClick={() => setEditing(r.id)}>Edit</button>
@@ -99,18 +101,20 @@ export function RoutinesPage({ agents, onOpen }: { agents: Agent[]; onOpen: (age
 
 const RESULT: Record<RoutineRun['status'], string> = { running: 'Running', succeeded: 'Finished', failed: 'Failed' }
 
+const result = (run: RoutineRun) => (run.needs_you ? 'Needs you' : RESULT[run.status])
+
 function History({ runs, timezone }: { runs: RoutineRun[]; timezone: string }) {
   if (!runs.length) return <p className="mt-3 text-xs text-muted">Hasn't run yet</p>
   return (
     <details className="mt-3 text-xs">
-      <summary className="text-muted hover:text-fg">Last run: {when(runs[0].started_at, timezone)}, {RESULT[runs[0].status].toLowerCase()}</summary>
+      <summary className="text-muted hover:text-fg">Last run: {when(runs[0].started_at, timezone)}, {runs.some((run) => run.needs_you) ? 'needs you' : result(runs[0]).toLowerCase()}</summary>
       <ul className="mt-2 flex flex-col gap-2">
         {runs.map((run) => (
           <li key={run.id} className="flex gap-2">
             {run.status === 'running' ? <LoaderCircle size={14} className="mt-0.5 flex-none motion-safe:animate-spin text-muted" />
-              : run.status === 'failed' ? <CircleAlert size={14} className="mt-0.5 flex-none text-red-400 [[data-theme=light]_&]:text-red-700" />
+              : run.status === 'failed' || run.needs_you ? <CircleAlert size={14} className="mt-0.5 flex-none text-red-400 [[data-theme=light]_&]:text-red-700" />
               : <Check size={14} className="mt-0.5 flex-none text-muted" />}
-            <span className="min-w-0 break-words"><span className="text-muted">{when(run.started_at, timezone)}</span> {RESULT[run.status]}{run.error && `: ${run.error}`}</span>
+            <span className="min-w-0 break-words"><span className="text-muted">{when(run.started_at, timezone)}</span> {result(run)}{run.needs_you && ": it needed your OK, and you weren't there. Open the chat to be asked again"}{run.error && `: ${run.error}`}</span>
           </li>
         ))}
       </ul>
@@ -118,16 +122,18 @@ function History({ runs, timezone }: { runs: RoutineRun[]; timezone: string }) {
   )
 }
 
-function RoutineForm({ agents, initial, onSave, onCancel }: {
-  agents: Agent[]; initial: RoutineDraft; onSave: (draft: RoutineDraft) => Promise<void>; onCancel: () => void
+function RoutineForm({ agents, apps, initial, onSave, onCancel }: {
+  agents: Agent[]; apps: App[]; initial: RoutineDraft; onSave: (draft: RoutineDraft) => Promise<void>; onCancel: () => void
 }) {
   const [draft, setDraft] = useState<RoutineDraft>({
-    agent_id: initial.agent_id, name: initial.name, task: initial.task, schedule: initial.schedule, timezone: initial.timezone,
+    agent_id: initial.agent_id, name: initial.name, task: initial.task, schedule: initial.schedule, timezone: initial.timezone, apps: initial.apps,
   })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const change = (patch: Partial<RoutineDraft>) => setDraft((d) => ({ ...d, ...patch }))
   const s: Schedule = draft.schedule
+  const agent = agents.find((a) => a.id === draft.agent_id)
+  const usable = apps.filter((a) => agent?.apps.includes(a.id) || (isGoogle(a) && !agent?.apps_off.includes(a.id)) || (draft.agent_id === initial.agent_id && initial.apps?.includes(a.id)))
   const save = async () => {
     setBusy(true)
     setError(null)
@@ -142,18 +148,30 @@ function RoutineForm({ agents, initial, onSave, onCancel }: {
     <form className="flex flex-col gap-3 rounded-2xl border border-line bg-raised p-5" onSubmit={(e) => { e.preventDefault(); void save() }}>
       <div className="grid gap-3 sm:grid-cols-2">
         <input autoFocus required pattern=".*\S.*" title="Enter a name" maxLength={80} className="field" placeholder="Name" aria-label="Name" value={draft.name} onChange={(e) => change({ name: e.target.value })} />
-        <select className="field" aria-label="Agent" value={draft.agent_id} onChange={(e) => change({ agent_id: e.target.value })}>
+        <select className="field" aria-label="Agent" value={draft.agent_id} onChange={(e) => change({ agent_id: e.target.value, ...(draft.apps && { apps: [] }) })}>
           {agents.map((a) => <option key={a.id} className="bg-raised" value={a.id}>{a.name}</option>)}
         </select>
       </div>
       <textarea required rows={3} maxLength={10000} className="field field-sizing-content max-h-80 min-h-24 resize-none" placeholder="What the agent should do each time" aria-label="Task"
         value={draft.task} onChange={(e) => change({ task: e.target.value })} />
       <div className="flex flex-wrap items-center gap-3">
-        <select className="field !w-auto max-w-full" aria-label="How often" value={'time' in s ? 'time' : 'interval'}
-          onChange={(e) => change({ schedule: e.target.value === 'time' ? { time: '09:00', days: [0, 1, 2, 3, 4] } : { every_minutes: 60 } })}>
-          <option className="bg-raised" value="time">At a time of day</option>
+        <select className="field !w-auto max-w-full" aria-label="How often" value={'every_minutes' in s ? 'interval' : 'date' in s ? 'once' : 'month_day' in s ? 'month' : 'time'}
+          onChange={(e) => {
+            const time = 'time' in s ? s.time : '09:00'
+            change({ schedule: { time: { time, days: [0, 1, 2, 3, 4] }, month: { time, month_day: 1 }, once: { time, date: new Date(Date.now() + 86_400_000).toLocaleDateString('sv') }, interval: { every_minutes: 60 } }[e.target.value as 'time'] })
+          }}>
+          <option className="bg-raised" value="time">On days of the week</option>
+          <option className="bg-raised" value="month">Every month</option>
+          <option className="bg-raised" value="once">Once</option>
           <option className="bg-raised" value="interval">Every few minutes</option>
         </select>
+        {'date' in s && <input required type="date" className="field !w-auto" aria-label="Date" value={s.date} onChange={(e) => change({ schedule: { ...s, date: e.target.value } })} />}
+        {'month_day' in s && (
+          <select className="field !w-auto" aria-label="Day of the month" value={s.month_day} onChange={(e) => change({ schedule: { ...s, month_day: Number(e.target.value) } })}>
+            {Array.from({ length: 31 }, (_, i) => <option key={i} className="bg-raised" value={i + 1}>{`Day ${i + 1}${i > 27 ? ', or the last' : ''}`}</option>)}
+            <option className="bg-raised" value={-1}>Last day</option>
+          </select>
+        )}
         {'time' in s
           ? <input required type="time" className="field !w-auto" aria-label="Time" value={s.time} onChange={(e) => change({ schedule: { ...s, time: e.target.value } })} />
           : (
@@ -167,7 +185,7 @@ function RoutineForm({ agents, initial, onSave, onCancel }: {
           {[...new Set([draft.timezone, ...Intl.supportedValuesOf('timeZone')])].map((z) => <option key={z} className="bg-raised">{z}</option>)}
         </select>
       </div>
-      {'time' in s && (
+      {'days' in s && (
         <fieldset className="flex flex-wrap gap-1.5">
           <legend className="sr-only">Days</legend>
           {DAYS.map((name, day) => (
@@ -179,10 +197,24 @@ function RoutineForm({ agents, initial, onSave, onCancel }: {
           ))}
         </fieldset>
       )}
+      {draft.apps ? usable.length > 0 && (
+        <fieldset className="flex flex-wrap items-center gap-1.5">
+          <legend className="mb-1.5 text-muted">Apps it may use, and no others</legend>
+          {usable.map((a) => (
+            <label key={a.id} className="relative max-w-full cursor-pointer truncate rounded-full border border-line px-3 py-1 hover:bg-line has-checked:border-fg has-checked:bg-fg has-checked:text-bg has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-muted">
+              <input type="checkbox" className="sr-only" checked={draft.apps!.includes(a.id)}
+                onChange={(e) => change({ apps: e.target.checked ? [...draft.apps!, a.id] : draft.apps!.filter((id) => id !== a.id) })} />
+              {a.name}
+            </label>
+          ))}
+        </fieldset>
+      ) : (
+        <p className="flex flex-wrap items-center gap-2 text-muted">It uses the apps that are on for {agent?.name}. <button type="button" className="btn !h-8 !px-3 text-xs" onClick={() => change({ apps: [] })}>Choose apps</button></p>
+      )}
       {error && <p role="alert">{error}</p>}
       <div className="flex justify-end gap-2">
         <button type="button" className="btn" onClick={onCancel}>Cancel</button>
-        <button className="btn btn-primary" disabled={busy || ('time' in s && !s.days.length)}>{busy ? 'Saving' : 'Save routine'}</button>
+        <button className="btn btn-primary" disabled={busy || ('days' in s && !s.days.length)}>{busy ? 'Saving' : 'Save routine'}</button>
       </div>
     </form>
   )

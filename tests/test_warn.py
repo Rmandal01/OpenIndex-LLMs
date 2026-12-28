@@ -25,8 +25,8 @@ def test_only_reading_has_no_warning():
 
 
 def test_every_tool_of_indexs_own_is_decided(client):
-    names = {t.name for module in (memory, skills, routines, computer) for t in module.tools(None)}
-    assert names == warn.OWN.keys() | warn.OWN_READS | {"run_command"}
+    names = {t.name for module in (memory, skills, routines, computer) for t in module.tools(None)} - routines.CHANGES  # their question is of its own
+    assert names == warn.OWN.keys() | warn.OWN_READS | {"run_command", "run_routine"}
     assert [n for n in names if not warn.own(n, {})] == [n for n in names if n in {*warn.OWN_READS, "run_command"}]
     assert warn.own("message_agent", {}) == ["unknown"]
 
@@ -96,8 +96,7 @@ def test_indexs_own_tools(client):
     assert warn.own("save_skill", {**skill, "name": 5}) == ["all_follow", "unknown"]
     assert warn.own("remember", {"content": "x", "shared": True}) == ["all_know"]
     assert warn.own("remember", {"content": "x", "shared": "maybe"}) == ["unknown"]
-    assert warn.own("delete_routine", {"id": "r", "name": "Tea"}) == warn.own("forget", {"id": "m"}) == ["for_good"]
-    assert warn.own("create_routine", {"name": "Tea", "task": "x", "schedule": {"every_minutes": 60}}) == ["by_itself"]
+    assert warn.own("forget", {"id": "m"}) == ["for_good"]
 
 
 def test_the_question_carries_it_and_the_model_never_gets_it(client, google, do, monkeypatch):  # noqa: F811

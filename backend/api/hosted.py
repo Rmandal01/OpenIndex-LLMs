@@ -31,7 +31,7 @@ async def idle(request: Request) -> dict:
     if busy or not hasattr(state, "active_at"):
         state.active_at = time.monotonic()
     with connect() as db:
-        following = db.execute("SELECT min(next_run_at) FROM routines WHERE NOT paused").fetchone()[0]
+        following = db.execute("SELECT min(next_run_at) FROM routine_plans WHERE NOT paused").fetchone()[0]
     return {"busy": busy, "idle_seconds": int(time.monotonic() - state.active_at), "next_run_at": following}
 
 

@@ -598,6 +598,10 @@ test('schedules read as plain words', () => {
   expect([5, 60, 90, 120].map((every_minutes) => scheduleText({ every_minutes }))).toEqual(['Every 5 minutes', 'Every hour', 'Every 90 minutes', 'Every 2 hours'])
   expect([at(0, 1, 2, 3, 4, 5, 6), at(4, 3, 2, 1, 0), at(5, 6), at(2), at(4, 0, 2)]).toEqual(
     ['Every day at 08:00', 'Weekdays at 08:00', 'Weekends at 08:00', 'Wed at 08:00', 'Mon, Wed and Fri at 08:00'])
+  expect(scheduleText({ date: '2027-01-14', time: '09:00' })).toBe('Once, on Thu, Jan 14, 2027 at 09:00')
+  expect([1, 2, 3, 11, 22, 31, -1].map((month_day) => scheduleText({ time: '09:00', month_day }))).toEqual([
+    'On the 1st of each month at 09:00', 'On the 2nd of each month at 09:00', 'On the 3rd of each month at 09:00', 'On the 11th of each month at 09:00',
+    'On the 22nd of each month at 09:00', 'On the 31st of each month, or its last day, at 09:00', 'On the last day of each month at 09:00'])
 })
 
 test('notifications cover finished and waiting agents, only while the window is away', () => {

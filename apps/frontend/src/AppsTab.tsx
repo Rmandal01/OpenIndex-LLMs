@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api, hosted, type App, type Settings } from './api'
 import { agree, GOOGLE_APPS, GoogleConsent, list, mustAgree, type GoogleClient } from './google'
 import { isSafe, newBrowser, openTab } from './signIn'
+import { reveal as visible } from './format'
 import { Tile } from './Tile'
 import { ConfirmButton, CopyButton } from './ui'
 
@@ -18,6 +19,7 @@ interface Preset {
   custom?: boolean
   google?: boolean // needs the user's own client ID
   note?: string // shown before connecting
+  limited?: { description: string; note: string } // instead of these two on an Index of a friend or a guest
   localOnly?: boolean // refuses the sign-in address of a hosted Index
 }
 
@@ -38,8 +40,12 @@ export const PRESETS: Preset[] = [
   { name: 'GitHub', description: 'Repositories, issues and pull requests. Needs a personal access token', transport: 'http', url: 'https://api.githubcopilot.com/mcp/', auth: 'token' },
   { name: 'Stripe', description: 'Payments, customers and invoices. Needs a secret or restricted key', transport: 'http', url: 'https://mcp.stripe.com', auth: 'token' },
   google('Google Calendar', 'calendar', 'Read, create and change events, but currently not delete them'),
-  { ...google('Gmail', 'gmail', 'Search, read, label, trash and draft mail, but currently not send it'),
-    note: 'Google will ask for permission to read, write and send mail. Index currently gets no tool for sending.' },
+  { ...google('Gmail', 'gmail', 'Search, read, label, trash, draft and send mail'),
+    note: "Google will ask for permission to read, write and send mail. Index sends a mail only after you said yes to it. It shows you the whole mail and asks every time. Google itself doesn't ask again.",
+    limited: {
+      description: 'Search, read, label, trash and draft mail, but currently not send it',
+      note: 'Google will ask for permission to read, write and send mail. Index currently gets no tool for sending.',
+    } },
   google('Google Drive', 'drive', 'Find and read files, create, move and trash them'),
   google('Google Docs', 'docs', 'Read and edit documents'),
   google('Google Sheets', 'sheets', 'Read and edit spreadsheets'),
@@ -48,6 +54,9 @@ export const PRESETS: Preset[] = [
   { name: 'Web pages', description: 'Fetch web pages and read them as text. Needs uv', transport: 'stdio', command: 'uvx', args: ['mcp-server-fetch==2026.12.11'] },
   { name: 'Custom', description: `Any MCP server: a command that runs on ${HERE}, or a URL`, transport: 'stdio', custom: true },
 ]
+
+/** What the page says about an app. Friends and guests can't send mail. */
+export const about = (p: Preset, limited: boolean): Pick<Preset, 'description' | 'note'> => limited && p.limited || p
 
 /** All of Google's apps share one sign-in, so they are connected together. */
 const GOOGLE: Preset = { name: 'Google', description: '', transport: 'http', auth: 'oauth', google: true }
@@ -59,7 +68,18 @@ export function splitCommand(line: string): string[] {
 }
 
 const connectedTo = (apps: App[], p: Preset) =>
-  !p.custom && apps.some((a) => (p.url ? a.url === p.url.replace(/\/$/, '') || a.url === p.url : a.command === p.command && a.args[0] === p.args?.[0]))
+  p.custom ? undefined : apps.find((a) => (p.url ? a.url === p.url.replace(/\/$/, '') || a.url === p.url : a.command === p.command && a.args[0] === p.args?.[0]))
+
+const MAX_ERROR = 300
+
+/** What went wrong with an app. Its server may have written that, and at any length. */
+const inShort = (error: string) => {
+  const text = [...visible(error)]
+  return text.slice(0, MAX_ERROR).join('') + (text.length > MAX_ERROR ? '…' : '')
+}
+
+/** Google's apps share one sign-in, which has its own button. */
+export const needsSignIn = (a: App) => a.state === 'error' && !!a.sign_in_needed && !isGoogle(a)
 
 interface Form { preset: Preset; name: string; transport: App['transport']; command: string; env: string; url: string; auth: App['auth']; token: string; folder: string
   client: GoogleClient | null; setup: boolean; clientId: string; secret: string // for Google's apps: the saved client, and the one being entered
@@ -74,7 +94,7 @@ const INTERRUPTED = 'The sign-in was interrupted. Try again.' // what Index says
 interface SignIn { id: string; url: string }
 interface SignInResult { state: 'waiting' | 'connected' | 'failed' | 'cancelled'; error: string | null }
 
-export function AppsTab({ apps, query, onChanged, onSignedOut }: { apps: App[]; query: string; onChanged: () => Promise<void>; onSignedOut: (signedOut: boolean) => void }) {
+export function AppsTab({ apps, query, limited, onChanged, onSignedOut }: { apps: App[]; query: string; limited: boolean; onChanged: () => Promise<void>; onSignedOut: (signedOut: boolean) => void }) {
   const [form, setForm] = useState<Form | null>(null)
   const [busy, setBusy] = useState<string | null>(null) // the id (or 'new') of the app being connected
   const [error, setError] = useState<string | null>(null)
@@ -231,16 +251,21 @@ export function AppsTab({ apps, query, onChanged, onSignedOut }: { apps: App[]; 
                   <Tile name={a.name} url={a.url} />
                   <span className="min-w-0 flex-1">
                     <span className="flex items-center gap-1.5">{a.name}{a.transport === 'stdio' && <Monitor size={12} className="text-muted" aria-label={`Runs on ${HERE}`} />}</span>
-                    <span className="block truncate text-xs text-muted" title={a.error ?? undefined}>
+                    <span className="block text-xs text-muted [overflow-wrap:anywhere]">
                       {busy === a.id ? (a.auth === 'oauth' && (!hosted || signIn) ? 'Finish signing in in your browser' : 'Connecting')
-                        : signedOut && isGoogle(a) ? 'Sign in to Google first' : a.state === 'connected' ? `${a.tools.length} ${a.tools.length === 1 ? 'tool' : 'tools'}` : a.state === 'error' ? `Not connected: ${a.error}` : 'Connects when an agent uses it'}
+                        : signedOut && isGoogle(a) ? 'Sign in to Google first' : a.state === 'connected' ? `${a.tools.length} ${a.tools.length === 1 ? 'tool' : 'tools'}` : a.state === 'error' ? (needsSignIn(a) ? 'Not connected. Sign in again to use it.' : <>Not connected: <bdi>{inShort(a.error ?? '')}</bdi></>) : 'Connects when an agent uses it'}
                     </span>
                   </span>
-                  {!isGoogle(a) && <button className="icon-btn" aria-label={`Reconnect ${a.name}`} title="Reconnect" disabled={!!busy}
+                  {!isGoogle(a) && !needsSignIn(a) && <button className="icon-btn" aria-label={`Reconnect ${a.name}`} title="Reconnect" disabled={!!busy}
                     onClick={() => run(a.id, () => connect(a, `/apps/${a.id}/connect`, {}))}><RefreshCw size={14} className={busy === a.id ? 'motion-safe:animate-spin' : ''} /></button>}
                   <ConfirmButton label={`Remove ${a.name}`} confirm="Remove?" className="btn -mr-3 !h-8 !border-transparent !px-3 text-xs text-muted hover:text-fg"
                     onConfirm={() => run(a.id, remove(`/apps/${a.id}`))}>Remove</ConfirmButton>
                 </div>
+                {needsSignIn(a) && !(busy === a.id && signIn) && (
+                  <div className="mt-1.5 pl-[52px]">
+                    <button className="btn !h-8 !px-3 text-xs" disabled={!!busy} onClick={() => run(a.id, () => connect(a, `/apps/${a.id}/connect`, {}))}>Sign in to {a.name} again</button>
+                  </div>
+                )}
                 {busy === a.id && signIn && (
                   <div className="mt-1 flex items-center justify-between gap-2 pl-[52px]">
                     {signingIn}
@@ -285,7 +310,7 @@ export function AppsTab({ apps, query, onChanged, onSignedOut }: { apps: App[]; 
         <div className="grid grid-cols-1 gap-x-8 sm:grid-cols-2">
           {shown.map((p) => {
             const editing = form?.preset === p
-            const description = p === GOOGLE ? entry.description : p.custom && locked ? 'Any MCP server with a URL' : p.description
+            const description = p === GOOGLE ? entry.description : p.custom && locked ? 'Any MCP server with a URL' : about(p, limited).description
             const off = !p.custom && p.transport === 'stdio' && !commands
             const away = hosted && p.localOnly
             return (
@@ -299,7 +324,7 @@ export function AppsTab({ apps, query, onChanged, onSignedOut }: { apps: App[]; 
                     {off && <span className="block text-xs text-muted">Needs commands turned on in Settings. We recommend leaving them off.</span>}
                   </span>
                   {away ? null : connectedTo(apps, p) && !editing
-                    ? <span className="text-xs text-muted">Connected</span>
+                    ? <span className="text-xs text-muted">{connectedTo(apps, p)?.state === 'error' ? 'Not connected' : 'Connected'}</span>
                     : !editing && <button className="btn !h-8 !px-3 text-xs" disabled={off} onClick={() => start(p)}>Connect</button>}
                 </div>
                 {editing && form && (
@@ -378,10 +403,10 @@ export function AppsTab({ apps, query, onChanged, onSignedOut }: { apps: App[]; 
                         </p>
                       </>
                     )}
-                    {p.note && <p>{p.note}</p>}
+                    {p.note && <p>{about(p, limited).note}</p>}
                     {p === GOOGLE && !form.setup && (
                       <>
-                        <p>Google will ask for one permission after another. Tick all of them: an app that lacks one stays off.{offered.includes('Gmail') && ' They include reading, writing and sending mail, though Index currently gets no tool for sending.'}</p>
+                        <p>Google will ask for one permission after another. Tick all of them: an app that lacks one stays off.{offered.includes('Gmail') && ` They include reading, writing and sending mail${limited ? ', though Index currently gets no tool for sending.' : '. Index asks you before it sends any.'}`}</p>
                         {signedIn && <p>This ends the sign-in you have now. If you stop halfway, the Google apps that work now stop too, until you sign in again.</p>}
                       </>
                     )}

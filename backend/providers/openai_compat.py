@@ -18,6 +18,7 @@ TIMEOUT = httpx.Timeout(30, read=600)  # reasoning models can be silent for minu
 NOT_CHAT = ("embed", "whisper", "tts", "dall-e", "moderation", "realtime", "transcribe", "sora", "image", "audio")
 RETRIES = 2  # after "too many requests"
 MAX_WAIT = 60  # seconds before each; most limits are per minute
+GEMINI = "generativelanguage.googleapis.com"
 REASONING = "reasoning_content"  # DeepSeek answers 400 if this isn't sent back with the tool calls it led to
 
 
@@ -72,7 +73,7 @@ class OpenAICompatible:
         # DeepSeek answers 400 to calls from earlier replies without the reasoning of that time, which isn't saved
         self.host = urlsplit(self.base_url).hostname
         self.takes_past_calls = self.host != "api.deepseek.com"
-        self.takes_pdf = self.host != "generativelanguage.googleapis.com"  # Google documents only images for this kind of address
+        self.takes_pdf = self.host != GEMINI  # Google documents only images for this kind of address
 
     def _client(self) -> httpx.AsyncClient:
         headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
@@ -97,8 +98,11 @@ class OpenAICompatible:
                 message = message.replace(self.key, "[key]")
             e = ProviderError(f"{self.name}: {message[:500]}", status)
         if limited:
-            e.refusal = "minute" if not used_up else "gone" if re.search(r"limit: 0\b", text) else "day"
-            e.free = "free_tier" in text and not re.search(r"paid_?tier", text, re.I)
+            refusal = "minute" if not used_up else "gone" if re.search(r"limit: 0\b", text) else "day"
+            free = "free_tier" in text and not re.search(r"paid_?tier", text, re.I)
+            if self.host == GEMINI and refusal == "day" and not free and re.search(r"per ?day", text, re.I):
+                e = ProviderError(f"{self.name} doesn't take more requests with this key today. Google AI Studio shows your limits.", status)
+            e.refusal, e.free = refusal, free
         elif status == 503 or '"UNAVAILABLE"' in text:
             e.refusal = "busy"
         elif status == 404:

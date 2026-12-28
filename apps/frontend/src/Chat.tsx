@@ -12,6 +12,7 @@ import { download, excerpt, reveal, toMarkdown } from './format'
 import { ModelPicker, type ModelLists } from './ModelPicker'
 import { drafts, foundRunning, keyOf, load, stop, tookBack, useSession, watch, type Session } from './sessions'
 import { guardQuestions, tooSoon } from './NeedsOk'
+import { NeedsYou } from './NeedsYou'
 import { Behind, Ended, hasBody, leftOpen, ReplyBody, SignInAgain, switched, workingOn } from './Tools'
 import { CopyButton } from './ui'
 
@@ -244,6 +245,7 @@ function ChatView({ id, conversation, title, inset, agent, agents, members, prov
               <p className="min-w-0 pb-3 text-muted" aria-live="polite"><span className="text-fg">{(agent ?? INDEX).name}</span>{said}</p>
             </div>
           )}
+          {conversation?.needs_you && !busy && <NeedsYou key={conversation.needs_you.run} id={conversation.needs_you.run} name={conversation.needs_you.name} onChanged={() => onSeen(conversation.id)} />}
           {composer}
         </div>
       </div>
@@ -282,7 +284,7 @@ function WorkingLine({ now, worker }: { now: string; worker?: Author }) {
   )
 }
 
-/** A message's place in the list. One that comes while the chat is open eases in, once, unless it asks for the user's OK. */
+/** A message's place in the list. One that comes while the chat is open eases in, once, unless it asks for the user's OK or was being written already. */
 function Place({ id, fresh, asks, found, children }: { id: string; fresh: boolean; asks: boolean; found: boolean; children: React.ReactNode }) {
   const [comes, setComes] = useState(fresh ? 'rise' : '')
   if (comes && asks) setComes('') // for good, or it would ease in again once answered
@@ -386,7 +388,7 @@ function Transcript({ messages, pending, agents, self, busy, ready, working, wor
           <Fragment key={keyOf(m.id)}>
           {i === count && line}
           {!(m === last && unwritten) && (
-            <Place id={m.id} fresh={!!here.current && !here.current.has(keyOf(m.id))} asks={(m.tools ?? []).some((t) => t.status === 'waiting' || t.connect)} found={found === m.id}>
+            <Place id={m.id} fresh={!!here.current && !here.current.has(keyOf(m.id)) && !foundRunning.has(m.id)} asks={(m.tools ?? []).some((t) => t.status === 'waiting' || t.connect)} found={found === m.id}>
               <MessageRow message={m} original={original(m)} self={self?.name} onFind={setFound} onReply={onReply} onBranch={onBranch} author={self ?? agents.find((a) => a.id === m.agent_id)} last={i === count - 1} unread={i >= count} idle={!busy && !(typing && m === last)} coming={m === last && (busy || typing) && !foundRunning.has(m.id)} canSend={canSend} onSend={stableSend} draft={drafts[m.id]} onDraft={setDraft} />
             </Place>
           )}
@@ -417,7 +419,7 @@ const MessageRow = memo(function MessageRow({ message: m, original, self, onFind
   const answer = <button className="icon-btn" aria-label="Reply" title="Reply" onClick={() => onReply(m.id)}><Reply size={16} /></button>
 
   if (m.role === 'user' && m.source !== 'user') {
-    const from = m.source === 'routine' ? `Routine: ${m.source_name ?? 'deleted'}` : `Message from ${m.source_name ?? 'an agent'}`
+    const from = m.source === 'routine' ? `Routine: ${reveal(m.source_name ?? 'deleted')}` : `Message from ${m.source_name ?? 'an agent'}`
     return (
       <article className="group" aria-label={from}>
         <div className="rounded-2xl border border-line px-4 py-3">
@@ -591,10 +593,15 @@ function Composer({ chat, quote, onUnquote, questions, onDecline, busy, ready, m
   const stopping = busy && !text.trim()
   const stopCame = useRef(-Infinity)
   useLayoutEffect(() => { if (busy) stopCame.current = performance.now() }, [busy, stopping])
-  const stopLeft = useRef(-Infinity) // Send's place
-  useLayoutEffect(() => { if (stopping) return () => { stopLeft.current = performance.now() } }, [stopping])
+  const overStop = useRef(false) // the pointer
+  const stopLeft = useRef(-Infinity) // Send's place, when a click may still be meant for Stop
+  useLayoutEffect(() => {
+    if (!stopping) return
+    overStop.current = false // if it comes in under the pointer, onPointerOver follows (onPointerEnter did not come there in Chrome)
+    return () => { if (overStop.current || touch()) stopLeft.current = performance.now() }
+  }, [stopping])
   const answer = questions.length && !quote ? answerIn(text) : null // with a quote, it answers that message
-  const says = answer === 'yes' ? `To allow this, ${questions.some((q) => q.connect) ? 'use the buttons' : 'press Yes'} above. Sending it as a message closes the question without allowing it.`
+  const says = answer === 'yes' ? `To allow this, ${questions.some((q) => q.connect || q.tool === 'send_draft') ? 'use the buttons' : 'press Yes'} above. Sending it as a message closes the question without allowing it.`
     : answer === 'no' && questions.length === 1 ? 'Sending this says No to the question above.' : null
   const asked = useRef(0) // when the question appeared
   const question = questions.at(-1)?.id
@@ -654,7 +661,7 @@ function Composer({ chat, quote, onUnquote, questions, onDecline, busy, ready, m
   const stopRef = useCallback((stop: HTMLButtonElement) => () => { if (document.activeElement === stop) focusBox() }, []) // reached with the keyboard, and gone when the reply ends
   const stopButton = (
     <button ref={stopRef} type="button" key="stop" aria-label="Stop" title="Stop (Esc)" className={`btn press appear ${round} ${stopping ? 'btn-primary' : ''}`}
-      onMouseDown={keepFocus} onClick={() => { if (!tooSoon(stopCame.current)) onStop(); focusBox() }}><Square size={12} fill="currentColor" /></button>
+      onPointerOver={() => { overStop.current = true }} onPointerOut={() => { overStop.current = false }} onMouseDown={keepFocus} onClick={() => { if (!tooSoon(stopCame.current)) onStop(); focusBox() }}><Square size={12} fill="currentColor" /></button>
   )
 
   return (
@@ -704,7 +711,7 @@ function Composer({ chat, quote, onUnquote, questions, onDecline, busy, ready, m
           }}
           onSelect={(e) => { const t = e.currentTarget; setCaret(t.selectionStart === t.selectionEnd ? t.selectionStart : 0) }}
           onBlur={() => setCaret(0)}
-          className={`field-sizing-content block max-h-[40vh] min-w-0 resize-none bg-transparent text-chat pointer-coarse:text-[max(16px,var(--chat))] placeholder:truncate placeholder:text-muted ${tall ? 'basis-full px-4 pb-1 pt-2' : 'flex-1 px-3 py-1'}`}
+          className={`field-sizing-content block max-h-[40vh] min-w-0 resize-none bg-transparent text-chat pointer-coarse:text-[max(16px,var(--chat))] placeholder:truncate placeholder:text-muted ${tall ? 'basis-full px-4 pb-1 pt-2' : 'flex-1 py-1 pl-4 pr-3'}`}
           onKeyDown={(e) => {
             if (onListKey(e)) return
             if (e.key === 'Escape' && quote && !composing(e)) { e.preventDefault(); onUnquote() } // keeps Esc from stopping a reply

@@ -4,11 +4,13 @@ import asyncio
 import json
 import time
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
 from backend.core import chat, routines
-from backend.core.context import Context
+from backend.core.apps import GOOGLE_URLS
+from backend.core.context import Context, Job
 from backend.core.routines import Scheduler, next_run, stamp
 from backend.database.db import connect
 
@@ -44,7 +46,7 @@ class FakeRuns:
     def agent_conversation(self, agent_id):
         return f"chat of {agent_id}"
 
-    def start(self, conversation_id, content, source, source_name, hops=0):
+    def start(self, conversation_id, content, source, source_name, hops=0, job=None):
         self.started.append((conversation_id, content, source, source_name))
         outcome = self.outcomes.pop(0) if self.outcomes else None
 
@@ -342,47 +344,322 @@ def test_routines_go_with_their_agent(client, add, agents):
     assert client.get("/api/routines").json() == []
 
 
-# The tools
+# Once and monthly
+
+
+def test_once_and_monthly(clock):
+    once = {"date": "2026-03-29", "time": "02:30"}  # skipped when clocks go forward, so an hour later
+    assert next_run(once, "Europe/Berlin", at("2026-03-02T12:00")) == at("2026-03-29T01:30")
+    assert next_run(once, "Europe/Berlin", at("2026-03-29T01:30")) is None
+
+    def times(day, after, n=4):
+        found, t = [], at(after)
+        for _ in range(n):
+            t = next_run({"time": "09:00", "month_day": day}, "UTC", t)
+            found.append(f"{t:%m-%d}")
+        return found
+
+    assert times(31, "2027-01-15T00:00") == ["01-31", "02-28", "03-31", "04-30"]
+    assert times(-1, "2028-01-31T09:00") == ["02-29", "03-31", "04-30", "05-31"]
+    assert times(1, "2026-12-01T09:00", 2) == ["01-01", "02-01"]
+
+
+@pytest.mark.parametrize("schedule", [
+    {"date": "2026-02-30", "time": "09:00"}, {"date": "9999-12-31", "time": "09:00"}, {"date": "2026-03-01"}, {"time": "09:00", "month_day": 0},
+    {"time": "09:00", "month_day": 32}, {"time": "09:00", "month_day": 1, "days": [1]}, {"in_minutes": 5},
+])
+def test_wrong_times_are_refused(client, clock, agents, schedule):
+    body = {"agent_id": agents[0], "name": "N", "task": "T", "schedule": schedule, "timezone": "UTC"}
+    assert client.post("/api/routines", json=body).status_code == 422
+    passed = {**body, "schedule": {"date": "2026-03-02", "time": "12:00"}}
+    assert client.post("/api/routines", json=passed).status_code == 400
+
+
+def ticks(runs, *moves, clock):
+    """Lets time pass, and looks at the clock after each move."""
+    async def go():
+        scheduler = Scheduler(runs)
+        for move in moves:
+            clock.time += move
+            scheduler.tick()
+            await settle(scheduler)
+
+    asyncio.run(go())
+
+
+def test_once_runs_once_even_late_and_stays_as_done(client, clock, add):
+    once = add(schedule={"date": "2026-03-02", "time": "14:00"})  # in Oslo, so in an hour
+    assert once["next_run_at"] == stamp(at("2026-03-02T13:00"))
+    runs = FakeRuns()
+    ticks(runs, timedelta(minutes=59), timedelta(days=3), timedelta(days=400), clock=clock)
+    assert len(runs.started) == 1
+    done = get(client, once["id"])
+    assert (done["next_run_at"], done["paused"], len(done["runs"])) == (None, False, 1)
+    assert done["schedule"] == {"date": "2026-03-02", "time": "14:00"}
+
+
+def test_a_paused_one_whose_time_has_passed_cannot_be_resumed(client, clock, add):
+    once = add(schedule={"date": "2026-03-02", "time": "14:00"})
+    url = f"/api/routines/{once['id']}"
+    assert client.patch(url, json={"paused": True}).json()["paused"]
+    clock.time += timedelta(days=1)
+    res = client.patch(url, json={"paused": False})
+    assert res.status_code == 400 and "passed" in res.json()["detail"] and get(client, once["id"])["paused"]
+
+
+# An older Index with the same data
+
+
+def older_tick(now):
+    """What an older version does with the table, as in its tick()."""
+    with connect() as db:
+        return [r["id"] for r in db.execute("SELECT * FROM routines WHERE NOT paused AND next_run_at <= ?", (stamp(now),))]
+
+
+@pytest.mark.parametrize("schedule", [{"date": "2026-03-03", "time": "09:00"}, {"time": "09:00", "month_day": 3}])
+def test_going_back_and_forward_again(client, clock, add, schedule):
+    new, daily = add(schedule=schedule), add(schedule={"time": "09:00", "days": [1]})
+    with connect() as db:
+        old = {r["id"]: dict(r) for r in db.execute("SELECT * FROM routines")}
+    assert older_tick(at("2026-06-01T00:00")) == [daily["id"]]
+    assert old[daily["id"]]["plan"] is None and old[new["id"]]["paused"] == 1
+    kept = json.loads(old[new["id"]]["schedule"])
+    assert routines.Every.model_validate(kept) and next_run(kept, "UTC", clock.time) - clock.time == timedelta(days=365)
+
+    with connect() as db:  # there somebody resumes and renames it. pause() works out the next run from then on
+        db.execute("UPDATE routines SET paused = 0, next_run_at = ?, name = 'Renamed', task = 'Other' WHERE id = ?",
+                   (stamp(next_run(kept, "UTC", clock.time)), new["id"]))
+    assert older_tick(at("2026-12-31T00:00")) == [daily["id"]]
+    runs = FakeRuns()
+    ticks(runs, timedelta(0), clock=clock)
+    assert not runs.started  # nothing starts by itself, back in this version
+    now_ = get(client, new["id"])
+    assert (now_["name"], now_["task"], now_["schedule"], now_["paused"]) == ("Renamed", "Other", schedule, False)
+    assert now_["next_run_at"] == new["next_run_at"]
+    clock.time = at("2026-03-03T08:00")
+    ticks(runs, timedelta(0), timedelta(minutes=1), clock=clock)
+    assert sorted(s[3] for s in runs.started) == ["News", "Renamed"]
+
+
+def test_a_hosted_index_wakes_up_for_the_real_time(client, clock, add):
+    add(schedule={"date": "2026-03-03", "time": "09:00"})
+    paused = add(schedule={"date": "2026-03-02", "time": "15:00"})
+    client.patch(f"/api/routines/{paused['id']}", json={"paused": True})
+    with connect() as db:
+        assert db.execute("SELECT min(next_run_at) FROM routine_plans WHERE NOT paused").fetchone()[0] == stamp(at("2026-03-03T08:00"))
+
+
+@pytest.mark.parametrize("schedule", ['{"every": "day"}', "{}", "[]", "?"])
+def test_a_damaged_schedule_stops_only_its_own_routine(client, clock, add, schedule):
+    bad, good = add(), add()
+    with connect() as db:
+        db.execute("UPDATE routines SET schedule = ? WHERE id = ?", (schedule, bad["id"]))
+    runs = FakeRuns()
+    ticks(runs, timedelta(hours=1), timedelta(0), timedelta(0), clock=clock)
+    assert len(runs.started) == 1
+    with connect() as db:
+        rows = db.execute("SELECT routine_id, status, error FROM routine_runs ORDER BY status").fetchall()
+    assert [tuple(row) for row in rows] == [(bad["id"], "failed", routines.UNREAD), (good["id"], "succeeded", None)]
+
+
+# The tools, and the question
+
+
+class There:
+    """The runs that a tool sees: whether the user began this turn, and what was started."""
+
+    def __init__(self, began=True, hosted=False):
+        self.began, self.started = began, []
+        self.apps = SimpleNamespace(challenges={}, hosted=hosted, expect=lambda id, kind=None: None)
+        self.scheduler = SimpleNamespace(run_now=lambda id: self.started.append(id) or True)
+
+    def user_began(self, conversation_id):
+        return self.began
+
+
+def context(agent_id, there=None):
+    return Context(conversation_id="c", agent_id=agent_id, agent_name="A", provider=None, model="m", runs=there or There(), hops=0)
 
 
 def call(agent_id, tool, /, **args):
-    ctx = Context(conversation_id="c", agent_id=agent_id, agent_name="A", provider=None, model="m", runs=None, hops=0)
-    return asyncio.run(routines.call(tool, args, ctx))
+    return asyncio.run(routines.call(tool, args, context(agent_id)))
 
 
-def test_an_agent_manages_only_its_own_routines(client, clock, agents, add):
-    ada, bob = agents
-    assert [routines.needs_approval(n, {}) for n in ("create_routine", "delete_routine", "list_routines")] == [True, True, False]
-    morning = {"name": "Mail", "task": "Read mail", "schedule": {"time": "09:00", "days": [1]}}
-    result, failed = call(ada, "create_routine", **morning)
-    assert failed and "timezone" in result  # guessing would run it at the wrong hour
+def wish(agent_id, tool, /, *, answer="allow", ctx=None, meanwhile=None, wrote=False, **args):
+    """The call as the page gets it, with the question in `routine` if there was one."""
+    run = {"id": "r", "tool": tool, "args": args, "status": "running", "result": ""}
+
+    async def ask(_):
+        if meanwhile:
+            meanwhile()
+        return answer
+
+    async def go():
+        async for _ in routines.carry_out(run, ctx or context(agent_id), ask, lambda: wrote):
+            assert run["status"] == "waiting" and not run["can_always_allow"]
+
+    asyncio.run(go())
+    return run
+
+
+@pytest.fixture
+def oslo(client):
+    client.patch("/api/settings", json={"timezone": "Europe/Oslo"}).raise_for_status()
+
+
+@pytest.fixture
+def apps(client, agents):
+    """Gmail (nothing decided), Drive (off), a web app that is on, and one that isn't."""
     with connect() as db:
-        db.execute("INSERT INTO settings (key, value) VALUES ('timezone', '\"Europe/Oslo\"')")
-    result, failed = call(ada, "create_routine", **morning, agent_id=bob)  # it can't choose whose routine it is
-    assert not failed and "Tuesday 2026-03-03 at 09:00 (Europe/Oslo)" in result
+        for id, url in (("gmail", GOOGLE_URLS["gmail"]), ("drive", GOOGLE_URLS["drive"]), ("web", "https://web.test"), ("other", "https://other.test")):
+            db.execute("INSERT INTO apps (id, name, transport, url, always_allow) VALUES (?, ?, 'http', ?, ?)",
+                       (id, id.title(), url, '["fetch"]' if id == "web" else '["send_message", "trash_message"]' if id == "gmail" else "[]"))
+        db.execute("UPDATE agents SET apps = '[\"web\"]', apps_off = ? WHERE id = ?", (json.dumps([GOOGLE_URLS["drive"]]), agents[0]))
 
+
+MAIL = {"name": "Mail", "task": "Read mail", "schedule": {"time": "09:00", "days": [1]}, "apps": []}
+
+
+def test_a_routine_is_only_created_after_the_yes(client, clock, agents, oslo):
+    ada, bob = agents
+    run = wish(ada, "create_routine", **MAIL)
+    assert run["status"] == "done" and "Tuesday 2026-03-03 09:00 (Europe/Oslo)" in run["result"]
+    card = run["routine"]
+    assert (card["agent"], card["before"], card["awake"], card["review"]) == ("A", None, False, False)
+    assert card["after"] == {"name": "Mail", "task": "Read mail", "schedule": MAIL["schedule"], "timezone": "Europe/Oslo", "paused": False,
+                             "next_run_at": stamp(at("2026-03-03T08:00")), "apps": []}
     [mine] = json.loads(call(ada, "list_routines")[0])
-    assert (mine["name"], mine["timezone"]) == ("Mail", "Europe/Oslo") and mine["id"] in result
+    assert (mine["name"], mine["timezone"], mine["done"]) == ("Mail", "Europe/Oslo", False) and mine["id"] in run["result"]
     assert json.loads(call(bob, "list_routines")[0]) == []
-    assert call(bob, "delete_routine", id=mine["id"], name="Mail")[1] is True
+    for answer, status in (("deny", "denied"), ("expired", "denied"), ("skipped", "stopped"), ("always", "denied")):
+        assert wish(ada, "create_routine", **MAIL, answer=answer)["status"] == status
+    assert wish(ada, "create_routine", **MAIL, wrote=True)["status"] == "stopped"
     assert len(client.get("/api/routines").json()) == 1
-    assert call(ada, "delete_routine", id=mine["id"], name="Mail")[1] is False
+
+
+@pytest.mark.parametrize("change", [
+    {"schedule": "daily"}, {"schedule": {"every_minutes": 1}}, {"schedule": {"date": "2026-03-02", "time": "09:00"}}, {"schedule": {"in_minutes": 0}},
+    {"schedule": {"in_minutes": True}}, {"name": " "}, {"task": None}, {"apps": "Gmail"}, {"apps": ["Nothing"]}, {"apps": ["Drive"]}, {"apps": ["Other"]},
+    {"agent_id": "x"}, {"timezone": "UTC"}, {"paused": True},
+])
+def test_what_is_wrong_goes_back_to_the_model_without_a_question(client, clock, agents, oslo, apps, change):
+    run = wish(agents[0], "create_routine", **{**MAIL, **change})
+    assert run["status"] == "error" and "wasn't asked" in run["result"] and "routine" not in run
     assert client.get("/api/routines").json() == []
 
 
-def test_deleting_a_routine_takes_its_id_and_its_name(client, agents, add):
+def test_without_a_timezone_only_intervals_and_soon_work(client, clock, agents):
+    assert "timezone" in wish(agents[0], "create_routine", **MAIL)["result"]  # guessing would run it at the wrong hour
+    clock.time += timedelta(seconds=20)
+    soon = wish(agents[0], "create_routine", **{**MAIL, "schedule": {"in_minutes": 20}})["routine"]["after"]
+    assert (soon["schedule"], soon["next_run_at"]) == ({"date": "2026-03-02", "time": "12:21"}, stamp(at("2026-03-02T12:21")))
+
+
+def test_only_in_a_turn_that_the_user_began(client, clock, agents, oslo, add):
+    mine = add()
+    for tool, args in (("create_routine", MAIL), ("change_routine", {"id": mine["id"], "paused": True}), ("delete_routine", {"id": mine["id"], "name": "News"})):
+        run = wish(agents[0], tool, ctx=context(agents[0], There(began=False)), **args)
+        assert (run["status"], run["result"]) == ("error", routines.NOT_BEGUN) and "routine" not in run
+    there = There(began=False)
+    assert asyncio.run(routines.call("run_routine", {"id": mine["id"]}, context(agents[0], there))) == (routines.NOT_BEGUN, True) and not there.started
+    assert get(client, mine["id"]) == mine
+
+
+def test_after_a_no_the_same_isnt_asked_again_in_this_turn(client, clock, agents, oslo):
+    ctx = context(agents[0])
+    assert "routine" in wish(agents[0], "create_routine", ctx=ctx, answer="deny", **MAIL)
+    again = wish(agents[0], "create_routine", ctx=ctx, **{**MAIL, "name": "Post"})
+    assert again["status"] == "denied" and "routine" not in again
+
+
+def test_changing_shows_before_and_after(client, clock, agents, oslo, add, apps):
+    mine, others = add(), add(agent_id=agents[1])
+    run = wish(agents[0], "change_routine", id=mine["id"], schedule={"time": "08:00", "month_day": -1}, apps=["gmail"])
+    card = run["routine"]
+    assert (card["before"]["schedule"], card["before"]["apps"]) == ({"every_minutes": 60}, None)
+    assert (card["after"]["name"], card["after"]["next_run_at"]) == ("News", stamp(at("2026-03-31T06:00")))
+    saved = get(client, mine["id"])
+    assert (saved["schedule"], saved["apps"], saved["task"]) == ({"time": "08:00", "month_day": -1}, ["gmail"], "Read the news")
+    assert wish(agents[0], "change_routine", id=mine["id"], paused=True)["routine"]["after"]["paused"] and get(client, mine["id"])["paused"]
+    clock.time += timedelta(days=40)
+    back = wish(agents[0], "change_routine", id=mine["id"], paused=False)
+    assert back["routine"]["after"]["next_run_at"] == get(client, mine["id"])["next_run_at"] == stamp(at("2026-04-30T06:00"))
+    for args in ({"id": others["id"], "name": "Mine"}, {"id": "x", "name": "Y"}, {"id": mine["id"]}, {"id": mine["id"], "name": "News"}, {"id": mine["id"], "paused": "no"}):
+        assert "routine" not in wish(agents[0], "change_routine", **args), args
+
+
+def test_deleting_takes_its_id_and_its_name(client, clock, agents, add):
     mail, news = add(name="Mail"), add(name="News")
-    [tool] = [t for t in routines.tools(None) if t.name == "delete_routine"]
-    assert tool.schema["required"] == ["id", "name"]
     for args in ({"id": mail["id"]}, {"name": "Mail"}, {"id": mail["id"], "name": "News"}, {"id": mail["id"], "name": ""}):
-        assert call(agents[0], "delete_routine", **args)[1] is True, args  # the card would show the wrong name, or none
-    assert len(client.get("/api/routines").json()) == 2
-    assert call(agents[0], "delete_routine", id=mail["id"], name="Mail")[1] is False
+        assert "routine" not in wish(agents[0], "delete_routine", **args), args
+    assert "routine" not in wish(agents[1], "delete_routine", id=mail["id"], name="Mail")
+    run = wish(agents[0], "delete_routine", id=mail["id"], name="Mail")
+    assert run["result"] == "Deleted." and run["routine"]["before"]["name"] == "Mail" and run["routine"]["after"] is None
     assert [r["id"] for r in client.get("/api/routines").json()] == [news["id"]]
 
 
-@pytest.mark.parametrize("args", [{}, {"schedule": "daily"}, {"name": "N", "task": "T", "schedule": {"every_minutes": 1}}])
-def test_bad_routines_are_tool_errors(client, agents, args):
-    result, failed = call(agents[0], "create_routine", **args)
-    assert failed and "schedule" in result
-    assert client.get("/api/routines").json() == []
+def test_a_yes_does_nothing_if_the_routine_changed_meanwhile(client, clock, agents, oslo, add):
+    for change in ({"task": "Other"}, {"agent_id": agents[1]}, None):
+        for tool, args in (("change_routine", {"name": "New"}), ("delete_routine", {"name": "News"})):
+            mine = add()
+            url = f"/api/routines/{mine['id']}"
+            run = wish(agents[0], tool, id=mine["id"], **args, meanwhile=lambda: client.put(url, json={**mine, **change}) if change else client.delete(url))
+            assert (run["status"], run["result"]) == ("error", routines.CHANGED)
+            if change:
+                assert get(client, mine["id"])["name"] == "News"
+
+
+def test_a_yes_after_the_time_has_passed_creates_nothing(client, clock, agents, oslo):
+    def later():
+        clock.time += timedelta(minutes=10)
+
+    run = wish(agents[0], "create_routine", **{**MAIL, "schedule": {"in_minutes": 5}}, meanwhile=later)
+    assert run["status"] == "error" and "passed" in run["result"] and client.get("/api/routines").json() == []
+
+
+def test_the_question_says_what_the_apps_may_do(client, clock, agents, oslo, apps):
+    def card(hosted=False, **change):
+        return wish(agents[0], "create_routine", ctx=context(agents[0], There(hosted=hosted)), answer="deny", **{**MAIL, **change})["routine"]
+
+    both = card(apps=["Web", "gmail"])["after"]["apps"]
+    assert both == [{"name": "Web", "kind": None, "free": False, "always": ["fetch"]},
+                    {"name": "Gmail", "kind": "gmail", "free": True, "always": ["trash_message"]}]  # no mail is sent in a run
+    assert [card(hosted, schedule={"every_minutes": m})["awake"] for hosted, m in ((True, 59), (True, 60), (False, 5))] == [True, False, False]
+    client.patch("/api/settings", json={"act_alone": False, "auto_review": True}).raise_for_status()
+    strict = card(apps=["Gmail"])
+    assert strict["after"]["apps"][0]["free"] is False and strict["review"] is True
+
+
+def test_apps_are_chosen_again_for_another_agent(client, clock, agents, add, apps):
+    mine = add(apps=["web", "gmail"])
+    url, body = f"/api/routines/{mine['id']}", {k: mine[k] for k in ("agent_id", "name", "task", "schedule", "timezone")}
+    assert client.put(url, json={**body, "name": "Same"}).json()["apps"] == ["web", "gmail"]
+    client.put(f"/api/agents/{agents[0]}", json={"name": "Ada", "head": "dome", "body": "square", "apps": []}).raise_for_status()
+    assert client.put(url, json={**body, "apps": ["web", "gmail"]}).status_code == 200  # had both, and gets none that is off
+    assert client.put(url, json={**body, "agent_id": agents[1], "apps": ["web", "gmail"]}).status_code == 400
+    assert client.put(url, json={**body, "agent_id": agents[1]}).json()["apps"] == []
+    assert client.post("/api/routines", json={**body, "apps": ["other"]}).status_code == 400
+
+
+def test_trying_a_routine(client, clock, agents, add):
+    mine, paused, done = add(), add(), add(schedule={"date": "2026-03-02", "time": "14:00"})
+    client.patch(f"/api/routines/{paused['id']}", json={"paused": True})
+    ticks(FakeRuns(), timedelta(hours=1), clock=clock)
+    there = There()
+
+    def attempt(ctx, id, agent=0):
+        return asyncio.run(routines.call("run_routine", {"id": id}, ctx))[1]
+
+    for id in (paused["id"], done["id"], "x", None):
+        assert attempt(context(agents[0], there), id)
+    assert attempt(context(agents[1], there), mine["id"]) and there.started == []
+    ctx = context(agents[0], there)
+    assert [attempt(ctx, mine["id"]) for _ in range(2)] == [False, True] and there.started == [mine["id"]]
+
+
+def test_a_run_knows_the_time_and_when_it_was_late(clock):
+    job = Job(timezone="Europe/Oslo", planned=clock.time - timedelta(minutes=4))
+    assert json.loads(routines.note("N", "T", job)[20:-1]) == {"name": "N", "task": "T", "now": "Monday 2026-03-02 13:00 (Europe/Oslo)"}
+    job.planned -= timedelta(hours=5)
+    assert json.loads(routines.note("N", "T", job)[20:-1])["planned_for"] == "Monday 2026-03-02 07:56 (Europe/Oslo)"
+    assert routines.note("N", "T") == '[Scheduled routine: {"name": "N", "task": "T"}]'

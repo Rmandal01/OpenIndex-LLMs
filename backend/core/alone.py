@@ -35,10 +35,12 @@ DRAFT = {"to", "cc", "subject", "body"}  # no HTML, which can load an address wh
 LABELS = {"label_message": {"messageId", "labelIds"}, "unlabel_message": {"messageId", "labelIds"},
           "label_thread": {"threadId", "labelIds"}, "unlabel_thread": {"threadId", "labelIds"},
           "update_message_labels": {"messageId", "addLabelIds", "removeLabelIds"}}
+SENDS = {("gmail", t) for t in ("send_message", "send_draft", "reply", "forward")}  # mail, only while the user is there
 CREATES = {("drive", "create_file"), ("calendar", "create_event"), ("gmail", "create_draft")}
 
 # Changes in a document. No images, videos, rich links or linked charts: Google fetches those, and an address can carry data
-# out. No people or comments, which can tell others. In a sheet, only the layout: cells have tools of their own.
+# out. No people or comments, which can tell others. In a sheet, only the layout, sorting, filters and charts, see _sheet: cells have tools of
+# their own.
 REQUESTS = {
     "update_doc": set(
         "replaceAllText insertText updateTextStyle createParagraphBullets deleteParagraphBullets updateParagraphStyle "
@@ -55,9 +57,22 @@ REQUESTS = {
     ),
     "update_spreadsheet": set(
         "addSheet updateSheetProperties repeatCell mergeCells unmergeCells updateBorders autoResizeDimensions "
-        "updateDimensionProperties insertDimension appendDimension addBanding".split()
+        "updateDimensionProperties insertDimension appendDimension addBanding "
+        "sortRange setBasicFilter clearBasicFilter addChart".split()
     ),
 }
+# All that a chart drawn from cells of the same document consists of, at any depth. No links, no data from elsewhere
+CHART = set(
+    "spec position title altText subtitle titleTextFormat subtitleTextFormat titleTextPosition subtitleTextPosition horizontalAlignment "
+    "fontName fontFamily fontSize bold italic strikethrough underline maximized hiddenDimensionStrategy backgroundColorStyle "
+    "foregroundColorStyle colorStyle rgbColor themeColor red green blue alpha basicChart pieChart histogramChart chartType "
+    "legendPosition axis format viewWindowOptions viewWindowMin viewWindowMax viewWindowMode domains domain series reversed "
+    "targetAxis type lineStyle width dataLabel placement textFormat headerCount threeDimensional interpolateNulls stackedType "
+    "lineSmoothing compareMode totalDataLabel pieHole data sourceRange sources sheetId startRowIndex endRowIndex startColumnIndex "
+    "endColumnIndex aggregateType showItemDividers bucketSize outlierPercentile overlayPosition anchorCell rowIndex columnIndex "
+    "offsetXPixels offsetYPixels widthPixels heightPixels newSheet".split()
+)
+RANGE = {"sheetId", "startRowIndex", "endRowIndex", "startColumnIndex", "endColumnIndex"}
 CHANGES = {  # the tools that change a document: where its id is, and the other arguments
     ("docs", "update_doc"): ("documentId", {"requests", "writeControl"}),
     ("slides", "update_presentation"): ("presentationId", {"requests", "writeControl"}),
@@ -151,6 +166,48 @@ def _rows(rows: object, good) -> bool:
     return isinstance(rows, list) and all(isinstance(r, list) and all(good(c) for c in r) for r in rows)
 
 
+def _with(part: object, *keys: str) -> bool:
+    return isinstance(part, dict) and set(part) <= set(keys)
+
+
+def _known(part: object, depth: int = 20) -> bool:
+    if isinstance(part, (dict, list)):
+        inner = part.values() if isinstance(part, dict) else part
+        return depth > 0 and (isinstance(part, list) or set(part) <= CHART) and all(_known(p, depth - 1) for p in inner)
+    return part is None or isinstance(part, (str, int, float))
+
+
+def _sheet(kind: str, what: object) -> bool:
+    """Whether sorting, a filter or a chart uses only cells of this document. What isn't known here is asked about."""
+    def cells(range: object) -> bool:
+        return _with(range, *RANGE) and all(isinstance(v, int) for v in range.values())
+
+    def sorts(specs: object) -> bool:
+        return isinstance(specs, list) and all(
+            _with(s, "dimensionIndex", "sortOrder") and isinstance(s.get("dimensionIndex"), int) and s.get("sortOrder", "ASCENDING") in ("ASCENDING", "DESCENDING")
+            for s in specs)
+
+    def hides(criteria: object) -> bool:  # no conditions: one can hold a formula
+        return _with(criteria, "hiddenValues") and isinstance(v := criteria.get("hiddenValues", []), list) and all(isinstance(t, str) for t in v)
+
+    if kind == "sortRange":
+        return _with(what, "range", "sortSpecs") and cells(what.get("range")) and sorts(what.get("sortSpecs"))
+    if kind == "clearBasicFilter":
+        return _with(what, "sheetId") and isinstance(what.get("sheetId"), int)
+    if kind == "addChart":
+        return _with(what, "chart") and _with(what.get("chart"), "spec", "position") and _known(what["chart"])
+    if kind != "setBasicFilter":
+        return True
+    if not _with(what, "filter") or not _with(f := what.get("filter"), "range", "sortSpecs", "criteria", "filterSpecs"):
+        return False
+    old, new = f.get("criteria", {}), f.get("filterSpecs", [])
+    return (
+        cells(f.get("range")) and sorts(f.get("sortSpecs", []))
+        and isinstance(old, dict) and all(str(k).isdecimal() and hides(c) for k, c in old.items())
+        and isinstance(new, list) and all(_with(s, "columnIndex", "filterCriteria") and isinstance(s.get("columnIndex"), int) and hides(s.get("filterCriteria")) for s in new)
+    )
+
+
 def _ordinary(tool: str, args: dict) -> bool:
     """Whether a change stays in the document. Its arguments are known by name."""
     if tool in REQUESTS:
@@ -158,6 +215,8 @@ def _ordinary(tool: str, args: dict) -> bool:
         if not isinstance(asked, list) or not all(isinstance(r, dict) and len(r) == 1 and set(r) <= REQUESTS[tool] for r in asked):
             return False
         cells = [r["repeatCell"] for r in asked if "repeatCell" in r]
+        if tool == "update_spreadsheet" and not all(_sheet(kind, what) for r in asked for kind, what in r.items()):
+            return False
         return all(isinstance(c, dict) and isinstance(c.get("cell"), dict) and set(c["cell"]) <= {"userEnteredFormat"} for c in cells)
     if tool == "update_formulas":
         return _rows(args.get("formulas"), lambda c: c is None or isinstance(c, str) and _simple_formula(c.strip()))

@@ -799,6 +799,9 @@ def test_the_providers_own_limit_is_another_message(start, gemini):
     gemini.answer = lambda request: httpx.Response(429, json=[{"error": {"message": "Quota exceeded for project 4711", "status": "RESOURCE_EXHAUSTED"}}])
     message = talk(client)["message"]
     assert "This isn't your own daily limit" in message and "00:00" not in message and "4711" not in message
+    details = {"violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel", "quotaMetric": "generate_content_paid_tier_requests"}]}
+    gemini.answer = lambda request: httpx.Response(429, json=[{"error": {"message": "Quota exceeded for project 4711", "status": "RESOURCE_EXHAUSTED", "details": [details]}}])
+    assert talk(client)["message"] == message and "AI Studio" not in message
 
 
 def test_every_try_after_a_wait_counts(start, gemini, monkeypatch):

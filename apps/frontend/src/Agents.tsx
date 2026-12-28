@@ -143,12 +143,14 @@ export function AgentsPage({ agents, apps, providers, models, id, guest, actAlon
                   ? <button type="button" className="text-xs underline hover:text-fg" onClick={() => change({ provider_id: null, model: '' })}>Use the model picked in the chat</button>
                   : <span className="text-xs text-muted">Uses the model picked in the chat, or the last one you picked for background work</span>}
               </span>
-              <ModelPicker providers={providers} models={models} onConnect={onConnect}
-                value={draft.provider_id ? {
-                  provider_id: draft.provider_id, id: draft.model,
-                  name: models[draft.provider_id]?.models.find((m) => m.id === draft.model)?.name ?? draft.model,
-                } : null}
-                onChange={(m) => change({ provider_id: m.provider_id, model: m.id })} />
+              <div className="ml-auto min-w-0">{/* on the right in a line of its own too, or its list would be cut off on the left */}
+                <ModelPicker providers={providers} models={models} onConnect={onConnect}
+                  value={draft.provider_id ? {
+                    provider_id: draft.provider_id, id: draft.model,
+                    name: models[draft.provider_id]?.models.find((m) => m.id === draft.model)?.name ?? draft.model,
+                  } : null}
+                  onChange={(m) => change({ provider_id: m.provider_id, model: m.id })} />
+              </div>
             </div>}
             {!guest && <fieldset>
               <legend className="mb-2 text-muted">Apps it can use</legend>
