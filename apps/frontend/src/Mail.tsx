@@ -13,9 +13,10 @@ const person = (p: unknown) => only(p, ['address', 'name', 'ascii', 'misleading'
 /** The email that this step is about, or null if the page can't show all of it. Then it must not be sent from here. */
 export function mailOf(run: ToolRun): Mail | null {
   const m: unknown = run.mail
-  if (!only(m, ['from', 'from_name', 'from_ascii', 'from_misleading', 'to', 'cc', 'bcc', 'subject', 'text', 'addresses', 'formatting_lost', 'reply', 'outside'])) return null
+  if (!only(m, ['from', 'from_name', 'from_ascii', 'from_misleading', 'to', 'cc', 'bcc', 'subject', 'text', 'addresses', 'formatting_lost', 'reply', 'outside', 'maybe_sent'])) return null
   if (!m.from || !text(m.from) || !text(m.from_name ?? '') || !text(m.from_ascii ?? '') || !text(m.subject) || !(text(m.text) || m.text === undefined && run.status !== 'waiting')) return null
   if (![m.formatting_lost, m.reply, m.outside, m.from_misleading].every((v) => v === undefined || typeof v === 'boolean')) return null
+  if (m.maybe_sent !== undefined && !(text(m.maybe_sent) && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(m.maybe_sent as string) && !Number.isNaN(Date.parse(m.maybe_sent as string)))) return null
   const lists = [m.to, m.cc, m.bcc]
   if (!lists.every((list) => Array.isArray(list) && list.every(person))) return null
   const shown = new Set((lists.flat() as Person[]).map((p) => p.address)).size
@@ -24,6 +25,16 @@ export function mailOf(run: ToolRun): Mail | null {
 }
 
 export const addresses = (n: number) => (n === 1 ? '1 address' : `${n} addresses`)
+
+/** Warns that the same email may have gone out before: Index never heard how that ended. */
+export function MaybeSent({ at }: { at: string }) {
+  const date = new Date(at), now = new Date()
+  const day = date.toDateString() !== now.toDateString() && date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', ...(date.getFullYear() !== now.getFullYear() && { year: 'numeric' }) })
+  const time = date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+  return (
+    <p className="flex gap-2"><TriangleAlert size={14} aria-hidden className="mt-[3px] flex-none" /><span className="min-w-0">An email with this subject to the same people may already have gone out {day && `on ${day} `}at {time}. Look in Sent first.</span></p>
+  )
+}
 
 /** An address, and only after it what the draft calls it, since anyone can write any name there. */
 function Address({ address, name, ascii, misleading }: Person) {

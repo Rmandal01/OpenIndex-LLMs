@@ -62,9 +62,23 @@ export function BatchList({ batch }: { batch: Batch }) {
 
 /** Why Index left something out after the yes, by the backend's key. Its result is written for the agent. */
 const WHY: Record<string, string> = {
-  new_mail: 'left alone, because a new email came in after you were asked',
-  not_checked: "left alone, because Index couldn't check whether a new email had come in",
-  moved_on: 'left alone, because who can open it or the folder may have changed after you were asked',
+  new_mail: 'because a new email came in after you were asked',
+  not_checked: "because Index couldn't check whether a new email had come in",
+  event_changed: 'because it was changed after you were asked',
+  event_not_checked: "because Index couldn't check whether it had been changed",
+  moved_on: 'because who can open it or the folder may have changed after you were asked',
+}
+
+/** Whether Index left this step out after the yes, for a reason that the page has words for. */
+export const leftAlone = (run: ToolRun) => run.status === 'error' && run.not_done !== undefined && Object.hasOwn(WHY, run.not_done)
+/** Whether the same call was done later, after another question. */
+export const doneLater = (run: ToolRun, tools: ToolRun[]) => tools.slice(tools.indexOf(run) + 1).some((r) => r.status === 'done' && r.name === run.name && JSON.stringify(r.args) === JSON.stringify(run.args))
+
+/** What the user reads about such a step that had a question of its own. */
+export function LeftAlone({ run }: { run: ToolRun }) {
+  const { subject, file, title } = (run.names ?? {}) as Record<string, unknown>
+  const name = [file, subject, title].find((n): n is string => typeof n === 'string' && !!n.trim())
+  return <p className="my-3 text-sm [overflow-wrap:anywhere]">Nothing was done with {name ? <span className="rounded bg-line px-1.5"><Outside>{name}</Outside></span> : run.google === 'gmail' ? 'this conversation' : run.google === 'calendar' ? 'this event' : 'this file'}, {WHY[run.not_done!]}.</p>
 }
 
 /** Whether there is a result to show. If none was done, the end of the reply says so. */
@@ -74,7 +88,7 @@ export const batchEnded = ({ items }: Batch, finished: boolean) => (finished || 
 export function BatchEnd({ batch, tools }: { batch: Batch; tools: ToolRun[] }) {
   const why = (id: string) => {
     const key = tools.find((run) => run.id === id)?.not_done
-    return key !== undefined && Object.hasOwn(WHY, key) && <span className="text-muted">: {WHY[key]}</span>
+    return key !== undefined && Object.hasOwn(WHY, key) && <span className="text-muted">: left alone, {WHY[key]}</span>
   }
   const { items } = batch
   const by = (outcome?: string) => items.filter((i) => i.outcome === outcome)

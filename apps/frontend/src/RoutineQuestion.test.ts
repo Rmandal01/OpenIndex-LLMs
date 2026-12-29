@@ -30,6 +30,13 @@ test('it says what the rules allow and what could go wrong', () => {
     'It can run commands and change files on this computer without asking.', 'which costs money', 'Auto review may allow steps for you.']) expect(text).toContain(part)
 })
 
+test('it says how often a frequent one runs, and what that uses', () => {
+  const every = (every_minutes: number, more = {}) => ({ ...mail, schedule: { every_minutes }, ...more })
+  expect(card({ after: every(5) })).toContain('It runs up to 288 times a day, and each run uses requests of your AI model. A free model may reach its daily limit, and then your chats stop too.')
+  expect(card({ before: mail, after: every(59) })).toContain('up to 24 times a day')
+  for (const asked of [{ after: every(60) }, { after: mail }, { before: every(5), after: every(5, { paused: true }) }, { before: every(5) }]) expect(card(asked)).not.toContain('times a day')
+})
+
 test('a change shows what is there now and what comes', () => {
   const text = card({ before: mail, after: { ...mail, task: 'Only two lines.', schedule: { time: '09:00', month_day: 1 } } })
   for (const part of ['change this routine?', 'When now|', 'When after your yes|', 'Task now|', 'Task after your yes, written by Ines|', 'Only two lines.']) expect(text).toContain(part)

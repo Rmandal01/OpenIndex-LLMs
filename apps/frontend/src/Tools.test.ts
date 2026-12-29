@@ -183,9 +183,14 @@ test('each kind of change that Index knows has a sentence that says all of it', 
     [google('trash_file', { file: 'Plan' }, ['folder']), 'Let Ines move the folder Plan with everything in it to the trash in Google Drive?'],
     [google('rename_file', { file: 'Plan', title: 'Plan 2' }, ['folder']), 'Let Ines rename the folder Plan to Plan 2?'],
     [google('move_file', { file: 'Plan', folder: 'Old' }), 'Let Ines move Plan into the folder Old?'],
+    [google('rename_and_move_file', { file: 'Plan', title: 'Plan 2', folder: 'Old' }), 'Let Ines rename Plan to Plan 2 and move it into the folder Old?'],
     [google('change_document', { file: 'Plan' }), 'Let Ines change Plan?'],
     [google('trash_message', { subject: '', from: 'a@example.com' }), 'Let Ines move the email without a subject from a@example.com to the trash in Gmail?'],
     [google('trash_thread', { subject: 'Hi', from: 'a@example.com', count: 4 }), "Let Ines move the conversation Hi, begun by a@example.com, to the trash in Gmail? That's 4 emails."],
+    [google('archive_message', { subject: 'Hi', from: 'a@example.com' }), 'Let Ines archive the email Hi from a@example.com in Gmail?'],
+    [google('mark_read_message', { subject: '', from: 'a@example.com' }), 'Let Ines mark the email without a subject from a@example.com as read in Gmail?'],
+    [google('archive_thread', { subject: 'Hi', from: 'a@example.com', count: 1 }), "Let Ines archive the conversation Hi, begun by a@example.com, in Gmail? It's one email."],
+    [google('mark_read_thread', { subject: 'Hi', from: 'a@example.com', count: 4 }), "Let Ines mark the conversation Hi, begun by a@example.com, as read in Gmail? That's 4 emails."],
     [google('invite', invite), 'Let Ines invite 2 guests to Lunch?'],
   ]) {
     expect(question(html)).toBe(text)
@@ -197,6 +202,7 @@ test('each kind of change that Index knows has a sentence that says all of it', 
 test('anything unknown or missing gets the general question, with the input open', () => {
   for (const html of [
     google('trash_all', { file: 'Plan' }), google('toString', {}), google('trash_file', {}), google('trash_file', { file: 5 }), google('rename_file', { file: 'Plan' }),
+    google('rename_and_move_file', { file: 'Plan', title: 'Plan 2' }), google('archive_message', { subject: 'Hi' }), google('archive_thread', { subject: 'Hi', from: 'a@example.com' }), google('archive_all', { subject: 'Hi', from: 'a@example.com' }),
     google('trash_file', { file: 'Plan' }, ['shared', 'new_effect']), google('trash_file', { file: 'Plan' }, ['toString']), google('trash_file', { file: 'Plan' }, [], { google: undefined }),
     google('trash_file', { file: 'Plan', owner: 'Bo' }), google('trash_file', { file: 'Plan' }, [], { effects: undefined }), google('trash_file', { file: 'Plan' }, 'folder' as never), google('trash_file', null as never), google('trash_file', 'Plan' as never),
     google('trash_thread', { subject: 'Hi', from: 'a@example.com' }), google('invite', { ...invite, guests: [5] }), google('invite', { ...invite, text: { other: 'x' } }), google('invite', { ...invite, text: { location: 5 } }),
@@ -204,6 +210,28 @@ test('anything unknown or missing gets the general question, with the input open
     expect(isGeneral(html)).toBe(true)
     expect(html).toContain('SECRET')
   }
+})
+
+test('a file or an email that Index has no name for is said to be only an ID', () => {
+  expect(card({ google: 'drive', args: { fileId: 'SECRET' }, warn: ['no_file_name', 'unknown'] })).toContain("This question can&#x27;t show the file&#x27;s name, only its ID.")
+  expect(card({ google: 'gmail', args: { threadId: 'SECRET' }, warn: ['no_mail_name', 'unknown'] })).toContain("This question can&#x27;t show which email it is, only its ID.")
+  expect(google('archive_message', { subject: 'Hi', from: 'a@example.com' })).toContain('It leaves your inbox and stays in Gmail.')
+})
+
+test('a change of an event says which one, what it is now and what it becomes', () => {
+  const now = { title: 'Lunch', start: '2027-01-14T12:00:00', end: '2027-01-14T13:00:00', guests: ['a@example.com'], added: [], new: { text: {} } }
+  const change = (names: object, effects: string[] = []) => google('change_event', { ...now, ...names }, effects)
+  const moved = change({ new: { start: '2027-01-15T14:00:00', end: '2027-01-15T15:00:00', text: {} } }, ['replaces', 'guests_see_it', 'sends_mail'])
+  expect(question(moved)).toBe('Let Ines change the event Lunch?')
+  for (const text of ['>Now<', 'Thu, Jan 14, 2027, 12:00 to 13:00', '>Guest now<', 'a@example.com', '>New time<', 'Fri, Jan 15, 2027, 14:00 to 15:00<', 'Google sends them an email.', 'This replaces what is there now.']) expect(moved).toContain(text)
+  for (const text of ['>New title<', '>New place<', '>New text<', '>New guests<', '>New end<']) expect(moved).not.toContain(text)
+  const all = change({ title: '', added: ['b@example.com', 'c@example.com'], zone: 'America/New_York', new_zone: 'Europe/Berlin', new: { title: 'Tea', end: '2027-01-14T14:00:00', timezone: 'Europe/Berlin', text: { location: '', description: 'One\n\nTwo' } } })
+  expect(question(all)).toBe('Let Ines change an event without a title?')
+  for (const text of ['>New title<', '>Tea<', '>New end<', '12:00 to 13:00 (America/New_York)', '14:00 (Europe/Berlin)', '>New guests<', 'b@example.com\nc@example.com', '>New place<', 'Nothing any more', 'One\n\nTwo']) expect(all).toContain(text)
+  expect(all.indexOf('Two')).toBeLessThan(all.indexOf('>Guest now<')) // many guests don't push what is new out of sight
+  expect(change({ new: { timezone: 'Europe/Berlin', text: {} } })).toContain('>New time zone<')
+  expect(change({ new_zone: '', new: { start: '2027-01-15T14:00:00', text: {} } })).toContain('14:00 (your calendar&#x27;s time zone)')
+  for (const wrong of [{ guests: [5] }, { added: 'b' }, { new: null }, { new: { color: '1', text: {} } }, { new: { text: { other: 'x' } } }, { new: { start: 5, text: {} } }, { title: 5 }, { zone: 5 }, { new_zone: null }]) expect(isGeneral(change(wrong))).toBe(true)
 })
 
 test('what an invitation sends out is there in full, and what one cannot see is said', () => {
@@ -321,6 +349,7 @@ test('an app that needs a new sign-in is named, as long as it needs one', () => 
 
 test('the general question warns in fixed words, and says so when Index cannot tell', () => {
   const unknown = "Index can&#x27;t say whether you can undo this, or who will see it."
+  expect(card({ warn: ['access', 'may_mail'], tool: 'share_file' })).toContain('Google may send them an email.')
   const share = card({ warn: ['access'], tool: 'share_file' })
   expect(share).toContain('This gives other people access.')
   expect(share).not.toContain(unknown)
@@ -346,6 +375,6 @@ test('the general question warns in fixed words, and says so when Index cannot t
 test('every key of the backend has its sentence here', () => {
   const source: string = readFileSync(new URL('../../../backend/core/warn.py', import.meta.url), 'utf8')
   const keys = [...source.matchAll(/(?:keys = |append\(|\+= )(.*)/g)].flatMap((m) => [...m[1].matchAll(/\["(\w+)"\]|append\("(\w+)"\)|^"(\w+)"\)/g)].map((k) => k[1] ?? k[2] ?? k[3]))
-  expect(new Set(keys).size).toBe(11)
+  expect(new Set(keys).size).toBe(12)
   for (const key of keys) expect(card({ warn: [key] })).not.toContain('Index can&#x27;t say')
 })

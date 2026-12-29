@@ -39,16 +39,16 @@ def test_every_tool_of_indexs_own_is_decided(client):
     ("gmail", "delete_draft", {"draftId": "d"}, ["for_good"]),
     ("gmail", "delete_label", {"labelId": "l"}, ["for_good"]),
     ("gmail", "update_draft", {"draftId": "d", "body": "Hi"}, ["replaces"]),
-    ("drive", "share_file", {**SHARE, "emailAddress": "a@example.com"}, ["access"]),
+    ("drive", "share_file", {**SHARE, "emailAddress": "a@example.com"}, ["access", "may_mail"]),
     ("drive", "share_file", {**SHARE, "chatSpaceId": "spaces/a"}, ["access"]),
     ("drive", "share_file", {**SHARE, "permissionId": "anyoneWithLink"}, ["link"]),
     ("drive", "share_file", {**SHARE, "permissionId": "anyoneWithLink", "role": "writer"}, ["link_change"]),
     ("drive", "share_file", {**SHARE, "permissionId": "anyoneWithLink", "role": "commenter"}, ["link_change"]),
     ("drive", "share_file", {"fileId": "f", "permissionId": "anyoneWithLink"}, ["link_change", "unknown"]),
     ("drive", "share_file", {"fileId": "f", "permissionId": "anyoneWithLink", "role": ["reader"]}, ["link_change", "unknown"]),
-    ("drive", "share_file", {"fileId": "f", "role": {"reader": 1}, "emailAddress": "a@example.com"}, ["access", "unknown"]),
+    ("drive", "share_file", {"fileId": "f", "role": {"reader": 1}, "emailAddress": "a@example.com"}, ["access", "may_mail", "unknown"]),
     ("drive", "share_file", {**SHARE, "permissionId": "someone"}, ["access", "unknown"]),
-    ("drive", "share_file", {**SHARE, "role": "king", "emailAddress": "a@example.com"}, ["access", "unknown"]),
+    ("drive", "share_file", {**SHARE, "role": "king", "emailAddress": "a@example.com"}, ["access", "may_mail", "unknown"]),
     ("calendar", "create_event", {**EVENT, "attendees": INES}, ["guests"]),
     ("calendar", "create_event", {**EVENT, "attendees": []}, ["unknown"]),
     ("calendar", "create_event", {**EVENT, "attendees": INES, "calendarId": "team"}, ["guests", "unknown"]),
@@ -102,9 +102,14 @@ def test_indexs_own_tools(client):
 def test_the_question_carries_it_and_the_model_never_gets_it(client, google, do, monkeypatch):  # noqa: F811
     google.extra = {"drive": {"share_file": False}}
     share = do(("drive", "share_file", {"fileId": FOREIGN, "role": "reader", "emailAddress": "a@example.com"}))[0]
-    assert share["card"]["warn"] == ["access"]
+    assert share["card"]["warn"] == ["access", "may_mail"] and share["result"].startswith("Google may have emailed them; it isn't known.")
+    link = do(("drive", "share_file", {"fileId": FOREIGN, "role": "reader", "permissionId": "anyoneWithLink"}))[0]
+    assert link["card"]["warn"] == ["link"] and "emailed" not in link["result"]
+    google.fails = {"share_file"}
+    assert "emailed" not in do(("drive", "share_file", {"fileId": FOREIGN, "role": "reader", "emailAddress": "a@example.com"}))[0]["result"]
+    google.fails = set()
     odd = do(("drive", "share_file", {"fileId": FOREIGN, "role": ["reader"], "emailAddress": "a@example.com"}))[0]
-    assert odd["card"]["warn"] == ["access", "unknown"]  # odd arguments never break the question
+    assert odd["card"]["warn"] == ["access", "may_mail", "unknown"]  # odd arguments never break the question
     client.patch("/api/apps/web", json={"always_allow": []}).raise_for_status()
     assert do(("web", "post", {}))[0]["card"]["warn"] == ["unknown"]
     fake = FakeProvider([[ToolCall("s", "save_skill", SAVE_SKILL.args)], ["ok"], ["ok"]])

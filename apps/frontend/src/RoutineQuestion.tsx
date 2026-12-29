@@ -1,7 +1,7 @@
 import { TriangleAlert } from 'lucide-react'
 import { Fragment, type ReactNode } from 'react'
 import type { RoutineAsked, ShownRoutine } from './api'
-import { reveal, scheduleText } from './format'
+import { oftenText, reveal, scheduleText } from './format'
 
 /** The end of "Let Ada …" */
 export function asksRoutine({ before, after }: RoutineAsked): string {
@@ -52,6 +52,7 @@ export function RoutineText({ asked: { agent, before, after, outside, review, co
   ]
   const runs = after && !after.paused
   const mail = r.apps?.some((a) => a.kind === 'gmail')
+  const often = runs && oftenText(after.schedule)
   return (
     <div className="flex flex-col gap-3">
       <dl className="flex flex-col gap-2 rounded-lg bg-raised p-3">
@@ -69,6 +70,7 @@ export function RoutineText({ asked: { agent, before, after, outside, review, co
       <div className="flex flex-col gap-1">
         {outside && after && <p className="flex gap-2"><TriangleAlert size={14} aria-hidden className="mt-[3px] flex-none" /><span className="min-w-0">This chat has read something from outside, such as mail or a web page. Check that this is what you want.</span></p>}
         {runs && commands && <p className="flex gap-2"><TriangleAlert size={14} aria-hidden className="mt-[3px] flex-none" /><span className="min-w-0">It can run commands and change files on this computer without asking.</span></p>}
+        {often && <p className="flex gap-2"><TriangleAlert size={14} aria-hidden className="mt-[3px] flex-none" /><span className="min-w-0">{often}</span></p>}
         {runs && awake && <p className="flex gap-2"><TriangleAlert size={14} aria-hidden className="mt-[3px] flex-none" /><span className="min-w-0">It runs so often that your Index stays awake all the time, which costs money.</span></p>}
         {runs && <p>{after.next_run_at ? `Next run: ${nextText(after)}.` : "It has run already, and won't run again."}</p>}
         {after?.paused && <p>It won't run until you resume it.</p>}

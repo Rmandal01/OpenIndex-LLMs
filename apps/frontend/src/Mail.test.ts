@@ -35,6 +35,19 @@ test("without all of it, it can't be sent", () => {
   expect(ask({}, { app: 'Gmail' })).not.toContain('wants to send this draft')
 })
 
+test('it warns first if the same email may have gone out before, and Send stays', () => {
+  const at = (days: number) => { const d = new Date(); d.setDate(d.getDate() - days); d.setHours(14, 5, 0, 0); return d.toISOString() }
+  const said = (html: string) => /may already have gone out (.*?)\. Look in Sent first\./.exec(plain(html))?.[1]
+  const html = ask({ maybe_sent: at(0) })
+  expect(said(html)).toBe('at 14:05')
+  expect(plain(html).indexOf('An email with this subject to the same people')).toBeLessThan(plain(html).indexOf('It goes to'))
+  expect(buttons(html).map(plain)).toEqual(['Send', "Don't send"])
+  expect(said(ask({ maybe_sent: at(1) }))).toMatch(/^on [A-Z][a-z]{2} \d{1,2}(, \d{4})? at 14:05$/)
+  expect(said(ask({ maybe_sent: at(800) }))).toMatch(/^on [A-Z][a-z]{2} \d{1,2}, \d{4} at 14:05$/)
+  expect(ask()).not.toContain('Look in Sent first')
+  for (const maybe_sent of ['', 'today', '14:05', '2026-13-45T99:05:00.000Z', '2026-12-29T14:05:00', 5, null, true, {}]) expect(buttons(ask({ maybe_sent })).map(plain)).toEqual(["Don't send"])
+})
+
 test('a name from the draft never stands for the address', () => {
   const html = plain(ask({ to: [{ address: 'sam@examp1e.com', name: 'sam@example.com', misleading: true }, { address: 'x@bücher.test', ascii: 'x@xn--bcher-kva.test', name: 'A\u202eB\nTo: z@z.test' }] }))
   expect(html).toContain('sam@examp1e.comThe draft gives another address as the name: “sam@example.com”')

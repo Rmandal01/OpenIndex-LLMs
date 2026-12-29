@@ -5,8 +5,8 @@ import { ConnectCard, Connecting } from './ConnectCard'
 import { reveal } from './format'
 import { list } from './google'
 import { Link } from './Link'
-import { BatchEnd, batchEnded, BatchList, batchMeans, batchOf, batchQuestion } from './Batch'
-import { addresses, Email, hasEnded, isMail, mailOf, Sent } from './Mail'
+import { BatchEnd, batchEnded, BatchList, batchMeans, batchOf, batchQuestion, doneLater, LeftAlone, leftAlone } from './Batch'
+import { addresses, Email, hasEnded, isMail, mailOf, MaybeSent, Sent } from './Mail'
 import { Markdown } from './Markdown'
 import { NeedsOk, tooSoon } from './NeedsOk'
 import { asksRoutine, RoutineText } from './RoutineQuestion'
@@ -97,6 +97,8 @@ const EFFECTS: Record<string, string> = {
   guests_see_each_other: "They also see each other's addresses.",
   sends_mail: 'Google sends them an email.',
   meet_link: 'It adds a link for a video call.',
+  replaces: 'This replaces what is there now. Index keeps no copy of it.',
+  calendar_may_be_shared: 'Anyone you share your calendar with may see it.',
 }
 
 /** What the general question warns about. The backend decides which, see warn.py. */
@@ -105,11 +107,14 @@ const WARNINGS: Record<string, string> = {
   for_good: "This can't be undone.",
   replaces: 'This replaces what is there now. Index keeps no copy of it.',
   access: 'This gives other people access.',
+  may_mail: 'Google may send them an email.',
   link: 'Anyone with the link will be able to open it.',
   link_change: 'Anyone with the link will be able to open and change it.',
   guests: 'The guests will see this event.',
   answer: 'The organizer will see your answer.',
   new_file: 'This makes a new file.',
+  no_file_name: "This question can't show the file's name, only its ID.",
+  no_mail_name: "This question can't show which email it is, only its ID.",
   all_know: 'Every agent will know this.',
   all_follow: 'Every agent will follow this.',
 }
@@ -130,8 +135,10 @@ function when(at: string, from?: string): string {
 
 /** The names that each question says. With any other, it would no longer say everything. */
 const SAYS: Record<string, string[]> = {
-  trash_file: ['file'], rename_file: ['file', 'title'], move_file: ['file', 'folder'], change_document: ['file'], trash_message: ['subject', 'from'], trash_thread: ['subject', 'from', 'count'],
-  invite: ['title', 'start', 'end', 'all_day', 'guests', 'text', 'timezone'],
+  trash_file: ['file'], rename_file: ['file', 'title'], move_file: ['file', 'folder'], rename_and_move_file: ['file', 'title', 'folder'], change_document: ['file'],
+  trash_message: ['subject', 'from'], archive_message: ['subject', 'from'], mark_read_message: ['subject', 'from'],
+  trash_thread: ['subject', 'from', 'count'], archive_thread: ['subject', 'from', 'count'], mark_read_thread: ['subject', 'from', 'count'],
+  invite: ['title', 'start', 'end', 'all_day', 'guests', 'text', 'timezone'], change_event: ['title', 'start', 'end', 'zone', 'guests', 'added', 'new', 'new_zone'],
 }
 
 /** A box that scrolls if what's in it is long, and says so. */
@@ -152,6 +159,18 @@ function Tall({ className = '', children }: { className?: string; children: Reac
   )
 }
 
+const emails = (list: unknown): list is string[] => Array.isArray(list) && list.every((g) => typeof g === 'string')
+
+function Rows({ rows }: { rows: Record<string, string> }) {
+  return (
+    <Tall>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+        {Object.entries(rows).filter(([, v]) => v).map(([k, v]) => <Fragment key={k}><dt className="text-muted">{k}</dt><dd className="whitespace-pre-wrap [overflow-wrap:anywhere]"><bdi>{reveal(v)}</bdi></dd></Fragment>)}
+      </dl>
+    </Tall>
+  )
+}
+
 /** Index's question for a call that it covers completely, or null. Then the general question shows the whole input. */
 function covered(run: ToolRun): { question: ReactNode; full: string[]; more?: ReactNode } | null {
   const { ask = '', names: n, effects } = run
@@ -164,26 +183,45 @@ function covered(run: ToolRun): { question: ReactNode; full: string[]; more?: Re
   if (ask === 'trash_file' && text('file')) return { question: <>move {it} to the trash in Google Drive?</>, full: [file] }
   if (ask === 'rename_file' && text('file', 'title')) return { question: <>rename {it} to <Name>{title}</Name>?</>, full: [file, title] }
   if (ask === 'move_file' && text('file', 'folder')) return { question: <>move {it} into the folder <Name>{n.folder as string}</Name>?</>, full: [file, n.folder as string] }
-  if (ask === 'change_document' && text('file')) return { question: <>change {it}?</>, full: [file] }
-  if (ask === 'trash_message' && text('subject', 'from')) return { question: <>move the email {subject ? <Name>{subject}</Name> : 'without a subject'} from <Name>{from}</Name> to the trash in Gmail?</>, full: [subject, from] }
-  if (ask === 'trash_thread' && text('subject', 'from') && typeof n.count === 'number') {
-    return { question: <>move the conversation {subject ? <Name>{subject}</Name> : 'without a subject'}, begun by <Name>{from}</Name>, to the trash in Gmail? {n.count === 1 ? "It's one email." : `That's ${n.count} emails.`}</>, full: [subject, from] }
+  if (ask === 'rename_and_move_file' && text('file', 'title', 'folder')) {
+    return { question: <>rename {it} to <Name>{title}</Name> and move it into the folder <Name>{n.folder as string}</Name>?</>, full: [file, title, n.folder as string] }
   }
-  if (ask === 'invite' && text('title', 'start', 'end') && Array.isArray(n.guests) && n.guests.every((g) => typeof g === 'string')) {
+  if (ask === 'change_document' && text('file')) return { question: <>change {it}?</>, full: [file] }
+  const [, does, what] = /^(trash|archive|mark_read)_(message|thread)$/.exec(ask) ?? []
+  if (does && text('subject', 'from') && (what === 'message' || typeof n.count === 'number')) {
+    const named = subject ? <Name>{subject}</Name> : 'without a subject'
+    const mail = what === 'message' ? <>the email {named} from <Name>{from}</Name></> : <>the conversation {named}, begun by <Name>{from}</Name>,</>
+    const many = what === 'thread' && (n.count === 1 ? " It's one email." : ` That's ${n.count} emails.`)
+    return {
+      question: <>{does === 'trash' ? <>move {mail} to the trash in Gmail?</> : does === 'archive' ? <>archive {mail} in Gmail?</> : <>mark {mail} as read in Gmail?</>}{many}</>, full: [subject, from],
+      more: does === 'archive' ? <p>It leaves your inbox and stays in Gmail.</p> : undefined,
+    }
+  }
+  if (ask === 'invite' && text('title', 'start', 'end') && emails(n.guests)) {
     const { guests, start, end } = n as { guests: string[]; start: string; end: string }
     const { description = '', location = '', ...unknown } = (n.text ?? {}) as Record<string, string>
     if (Object.keys(unknown).length || ![description, location, n.timezone ?? ''].every((t) => typeof t === 'string')) return null
     const rows = { When: `${when(start)}${start === end ? '' : ` to ${when(end, start)}`}${n.timezone ? ` (${n.timezone})` : ''}`, [guests.length === 1 ? 'Guest' : 'Guests']: guests.join('\n'), Where: location, Text: description }
     return {
       question: <>invite {guests.length === 1 ? 'one guest' : `${guests.length} guests`} to {title ? <Name>{title}</Name> : 'an event without a title'}?</>, full: [title],
-      more: (
-        <Tall>
-          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
-            {Object.entries(rows).filter(([, v]) => v).map(([k, v]) => <Fragment key={k}><dt className="text-muted">{k}</dt><dd className="whitespace-pre-wrap [overflow-wrap:anywhere]"><bdi>{reveal(v)}</bdi></dd></Fragment>)}
-          </dl>
-        </Tall>
-      ),
+      more: <Rows rows={rows} />,
     }
+  }
+  if (ask === 'change_event' && text('title', 'start', 'end') && emails(n.guests) && emails(n.added) && n.new && typeof n.new === 'object') {
+    const { title: name, start, end, timezone = '', text: texts, ...unknown } = n.new as Record<string, unknown>
+    const { description, location, ...others } = (texts ?? {}) as Record<string, unknown>
+    if (Object.keys({ ...unknown, ...others }).length || ![name, start, end, timezone, description, location, n.zone, n.new_zone].every((t) => t === undefined || typeof t === 'string')) return null
+    const [from, to] = [start, end] as (string | undefined)[]
+    const now = n as { start: string; end: string; zone?: string; new_zone?: string } // the zones only if it isn't all in the user's own
+    const zone = now.new_zone === undefined ? '' : ` (${now.new_zone || "your calendar's time zone"})`
+    const emptied = (t: unknown) => (t === '' ? 'Nothing any more' : (t as string) ?? '')
+    const rows = { // what is new comes before the guests, who can be many
+      Now: `${when(now.start)}${now.start === now.end ? '' : ` to ${when(now.end, now.start)}`}${now.zone ? ` (${now.zone})` : ''}`,
+      'New title': (name as string) ?? '', [from ? 'New time' : 'New end']: from ? `${when(from)}${to && to !== from ? ` to ${when(to, from)}` : ''}${zone}` : to ? `${when(to)}${zone}` : '',
+      'New time zone': from || to ? '' : (timezone as string), [n.added.length === 1 ? 'New guest' : 'New guests']: n.added.join('\n'), 'New place': emptied(location), 'New text': emptied(description),
+      [n.guests.length === 1 ? 'Guest now' : 'Guests now']: n.guests.join('\n'),
+    }
+    return { question: <>change {title ? <>the event <Name>{title}</Name></> : 'an event without a title'}?</>, full: [title], more: <Rows rows={rows} /> }
   }
   return null
 }
@@ -235,8 +273,9 @@ export function Question({ run, agent = 'this agent' }: { run: ToolRun; agent?: 
             : run.for_reply ? `change this ${file?.kind ?? 'file'}?` : builtIn ? 'take this step?' : <>take this step in <bdi>{reveal(run.app)}</bdi>?</>)}</>}
         </p>
       </div>
-      {long.map((name) => <p key={name} className="[overflow-wrap:anywhere]"><span className="text-muted">In full: </span><bdi>{reveal(name)}</bdi></p>)}
+      {long.map((name) => <p key={name} className="[overflow-wrap:anywhere]"><span className="text-muted">In full: </span><bdi className="rounded bg-line px-1.5">{reveal(name)}</bdi></p>)}
       <div id={`${id}-notes`} className="flex flex-col gap-1 empty:hidden">
+        {mail?.maybe_sent && <MaybeSent at={mail.maybe_sent} />}
         {run.reason && <p className="break-words"><span className="text-muted">Auto review: </span>{reveal(run.reason)}</p>}
         {run.why && <p className="break-words">{reveal(run.why)}</p>}
         {command !== null && <p>This runs with your access to the whole computer, not only the workspace folder. It can read, change or delete anything you can.</p>}
@@ -350,12 +389,15 @@ export function filesOf(text: string, tools: ToolRun[]) {
 const READ = /^(list|get|read|search|download|suggest)_/
 const NEW = ['document', 'spreadsheet', 'presentation', 'folder']
 
+/** The steps that BatchEnd says the end of. */
+const inBatch = (tools: ToolRun[], finished = true) => tools.flatMap((run) => {
+  const batch = run.status === 'waiting' ? null : batchOf(run)
+  return batch && batchEnded(batch, finished) ? batch.items.map((i) => i.id) : []
+})
+
 /** Says that steps failed or weren't done, since the reply may not. A later step may have been about something else, so it makes none good. */
 export function leftOpen(tools: ToolRun[]): string | null {
-  const listed = tools.flatMap((run) => { // BatchEnd names what became of these
-    const batch = run.status === 'waiting' ? null : batchOf(run)
-    return batch && batchEnded(batch, true) ? batch.items.map((i) => i.id) : []
-  })
+  const listed = [...inBatch(tools), ...tools.filter(leftAlone).map((run) => run.id)]
   const open = tools.filter((run) => !run.other_way && !hasEnded(run) && !listed.includes(run.id) && !(run.connect && run.status === 'error') && ['error', 'denied', 'stopped'].includes(run.status)) // a connect card that failed stays and says why
   if (!open.length) return null
   if (tools.every((run) => run.skipped && !run.connect)) return 'Stopped when you wrote. Nothing was done.'
@@ -498,6 +540,10 @@ export function ReplyBody({ text, tools, agent, finished = false, coming = false
     if (batch && batchEnded(batch, finished)) {
       close()
       out.push(<BatchEnd key={run.id} batch={batch} tools={tools} />)
+    }
+    if (leftAlone(run) && !doneLater(run, tools) && !inBatch(tools).includes(run.id)) {
+      close()
+      out.push(<LeftAlone key={run.id} run={run} />)
     }
     if (!run.connect && run.status !== 'waiting') continue
     // Only hidden once it is answered, since it still has to tell the page about the new app.

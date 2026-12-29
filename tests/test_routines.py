@@ -520,10 +520,22 @@ def apps(client, agents):
 MAIL = {"name": "Mail", "task": "Read mail", "schedule": {"time": "09:00", "days": [1]}, "apps": []}
 
 
+@pytest.mark.parametrize("time, days, said", [
+    ("2026-03-02T01:35", [0, 1, 2, 3, 4], "today, Monday 2026-03-02 09:00"),
+    ("2026-03-02T12:00", [0, 1, 2, 3, 4], "tomorrow, Tuesday 2026-03-03 09:00"),
+    ("2026-03-02T12:00", [2], "on Wednesday 2026-03-04 09:00"),
+    ("2026-03-02T23:30", [1], "today, Tuesday 2026-03-03 09:00"),  # already Tuesday in Oslo
+])
+def test_the_result_says_today_or_tomorrow(client, clock, agents, oslo, time, days, said):
+    clock.time = at(time)
+    run = wish(agents[0], "create_routine", **MAIL | {"schedule": {"time": "09:00", "days": days}})
+    assert f"It runs next {said} (Europe/Oslo)." in run["result"]
+
+
 def test_a_routine_is_only_created_after_the_yes(client, clock, agents, oslo):
     ada, bob = agents
     run = wish(ada, "create_routine", **MAIL)
-    assert run["status"] == "done" and "Tuesday 2026-03-03 09:00 (Europe/Oslo)" in run["result"]
+    assert run["status"] == "done" and "It runs next tomorrow, Tuesday 2026-03-03 09:00 (Europe/Oslo)." in run["result"]
     card = run["routine"]
     assert (card["agent"], card["before"], card["awake"], card["review"]) == ("A", None, False, False)
     assert card["after"] == {"name": "Mail", "task": "Read mail", "schedule": MAIL["schedule"], "timezone": "Europe/Oslo", "paused": False,

@@ -268,7 +268,7 @@ FOREIGN = "someone-elses-file"
 ])
 def test_it_asks_every_time(google, do, call):
     runs = do(NEW, call, call, decision="deny")
-    assert asked(runs) == [False, True, False] and runs[2]["result"] == chat.ALREADY_DECLINED and [n for n, _ in google.calls if not n.startswith("get_file_")] == ["create_file"]
+    assert asked(runs) == [False, True, False] and runs[2]["result"] == chat.ALREADY_DECLINED and [n for n, _ in google.calls if not n.startswith("get_")] == ["create_file"]
     assert all(not r["card"].get("for_reply") and r["card"]["can_always_allow"] is False and "alone" not in r for r in runs[1:2]) and "alone" not in runs[2]
 
 
@@ -320,6 +320,13 @@ def test_only_index_says_what_was_created(google, do, client):
 def test_a_file_that_the_user_let_it_put_in_a_shared_folder(google, do):
     google.people = [OWNER, OTHER]
     assert asked(do(("drive", "create_file", {**NATIVE, "parentId": FOREIGN}), text())) == [True, True]
+
+
+def test_a_file_in_my_drive_does_not_ask_and_no_other_name_for_a_folder_counts(google, do):
+    assert asked(do(("drive", "create_file", {**NATIVE, "parentId": "root"}))) == [False]
+    for folder in ("Root", "root ", "my-drive", ["root"], {"id": "root"}):
+        assert asked(do(("drive", "create_file", {**NATIVE, "parentId": folder}))) == [True]
+    assert asked(do(("drive", "update_file", {"fileId": FOREIGN, "parentId": "root"}))) == [True]
 
 
 def test_its_own_folder(do):

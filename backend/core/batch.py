@@ -6,27 +6,20 @@ where more would have to be said, gets a question of its own.
 
 import asyncio
 from collections.abc import Callable
-from datetime import datetime
 
 from .alone import Alone, _plain
-from .cards import MOVED_ON, _file, _mail, _shared
+from .cards import MOVED_ON, _dated, _file, _shared, conversation, grown, unlabels
 
 MOST = 20  # in one question; what is left gets the next one
 LOOK_TIMEOUT = 15  # for all of it, because the user waits
 AT_ONCE = 5
-NEW_MAIL = "Nothing was done with this conversation, because a new mail came after the user was asked. Make the same call again, and they will be asked again."
-NOT_CHECKED = "Nothing was done with this conversation, because Index couldn't check whether a new mail came after the user was asked."
-LABELS = {"INBOX": "archive", "UNREAD": "mark_read"}
 
 
 def _kind(google: str, tool: str, args: dict) -> tuple[str, str, str | None] | None:
     """What a call does, to what, and the folder that it moves it to. Only if its arguments hold nothing else."""
     if google == "gmail":
-        id, labels = {"unlabel_thread": ("threadId", "labelIds"), "unlabel_message": ("messageId", "labelIds"),
-                      "update_message_labels": ("messageId", "removeLabelIds")}.get(tool, ("", ""))
-        gone = args.get(labels)
-        if id and set(args) == {id, labels} and _plain(args[id]) and isinstance(gone, list) and len(gone) == 1 and gone[0] in ("INBOX", "UNREAD"):
-            return LABELS[gone[0]], args[id], None
+        gone = unlabels(tool, args)
+        return gone and (gone[0], gone[2], None)
     if (google, tool) == ("drive", "update_file") and _plain(args.get("fileId")):
         title = args.get("title")
         if set(args) == {"fileId", "title"} and isinstance(title, str) and title.strip() and title.isprintable():
@@ -81,7 +74,7 @@ async def gather(alone: Alone, app_id: str, google: str, tool: str, calls: list[
     async def look(place: int, id: str) -> None:
         async with gate:
             if tool == "unlabel_thread":
-                item, newest[place] = await _conversation(alone, app_id, id)
+                _, item, newest[place] = await conversation(alone, app_id, id)
             else:
                 item = await (_message(alone, app_id, id) if google == "gmail" else _files(alone, do, id, calls[place][2]))
             if item:
@@ -127,30 +120,6 @@ async def _message(alone: Alone, app_id: str, id: str) -> dict | None:
     return _dated(found) if found.get("id") == id else None
 
 
-async def _conversation(alone: Alone, app_id: str, id: str) -> tuple[dict | None, tuple]:
-    """Its newest mail and how many there are: for the page, and to compare later."""
-    found = await alone.look(app_id, "get_thread", {"threadId": id, "messageFormat": "MINIMAL"})
-    messages = found.get("messages")
-    if found.get("id") != id or not isinstance(messages, list) or not messages:
-        return None, ()
-    mails = [(_dated(m), m.get("id") if isinstance(m, dict) else None) for m in messages]
-    if not all(mail and _plain(i) for mail, i in mails):
-        return None, ()
-    mail, newest = max(mails, key=lambda m: datetime.fromisoformat(m[0]["date"]))
-    count = found.get("messageCount")
-    count = max(len(mails), count if isinstance(count, int) else 0)
-    return {**mail, **({"count": count} if count > 1 else {})}, (newest, mail["date"], count)
-
-
-def _dated(found: object) -> dict | None:
-    mail = _mail(found)
-    try:
-        date = datetime.fromisoformat(found["date"]) if mail else None
-    except (KeyError, TypeError, ValueError):
-        return None
-    return {**mail, "date": date.isoformat()} if date and date.tzinfo else None
-
-
 async def agreed(alone: Alone, app_id: str, batch: Batch, place: int, run: dict) -> None:
     """Marks a call of a batch that the user agreed to as running, unless it would do more by now. Then `run["not_done"]` is a key
     that the page has a sentence for."""
@@ -158,6 +127,4 @@ async def agreed(alone: Alone, app_id: str, batch: Batch, place: int, run: dict)
     if batch.shown["do"] == "move" and not await still_private(alone, run["args"]):
         run.update(status="error", result=MOVED_ON, not_done="moved_on")
     if place in batch.newest:
-        _, now = await _conversation(alone, app_id, run["args"]["threadId"])
-        if now != batch.newest[place]:
-            run.update(status="error", **({"result": NEW_MAIL, "not_done": "new_mail"} if now else {"result": NOT_CHECKED, "not_done": "not_checked"}))
+        run.update(await grown(alone, app_id, run["args"]["threadId"], batch.newest[place]))

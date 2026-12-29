@@ -153,8 +153,8 @@ def _text(payload: dict) -> tuple[str, bool]:
     return text, bool(html)
 
 
-def _addresses(shown: dict) -> int:
-    return len({p.get("ascii", p["address"]).casefold() for k in ("to", "cc", "bcc") for p in shown[k]})
+def _addresses(shown: dict) -> set[str]:
+    return {p.get("ascii", p["address"]).casefold() for k in ("to", "cc", "bcc") for p in shown[k]}
 
 
 def read(draft: dict, own: str = "") -> Mail:
@@ -183,7 +183,7 @@ def read(draft: dict, own: str = "") -> Mail:
         "subject": subject, "text": text,
         **({"formatting_lost": True} if formatted else {}), **({"reply": True} if "in-reply-to" in answers else {}),
     }
-    shown["addresses"] = _addresses(shown)
+    shown["addresses"] = len(_addresses(shown))
     if not shown["addresses"]:
         raise NotSent("Nothing was sent, because this draft has no recipient yet.", "no_recipient", "drafts")
     if shown["addresses"] > MAX_ADDRESSES:
@@ -293,6 +293,21 @@ def _state(draft_id: str) -> str | None:
     return row and row["state"]
 
 
+def _maybe_before(conversation_id: str, shown: dict) -> str | None:
+    """When an email with this subject to the same people may have gone out from this chat, if nobody knows whether it did.
+    Only the chat's saved steps say what an email was."""
+    with connect() as db:
+        rows = db.execute(
+            "SELECT t.value AS step, s.created_at FROM messages m, json_each(m.tools) t JOIN sent_drafts s ON s.draft_id = json_extract(t.value, '$.args.draft_id') "
+            "WHERE m.conversation_id = ? AND s.state = 'trying' AND json_extract(t.value, '$.sent') = 'maybe' ORDER BY s.created_at DESC", (conversation_id,),
+        ).fetchall()
+    for row in rows:
+        before = json.loads(row["step"]).get("mail")  # without one if it was refused as tried already
+        if before and before["subject"] == shown["subject"] and _addresses(before) == _addresses(shown):
+            return row["created_at"]
+    return None
+
+
 def _begin(draft_id: str) -> bool:
     """Saves that this draft is about to be sent. False if that was so before."""
     try:
@@ -353,7 +368,8 @@ async def carry_out(
         async with _client() as client:
             mail = await _fetch(client, await apps.google_token(app_id), draft_id)
             saw(ctx.conversation_id, private=True, outside=False)
-            run.update(status="waiting", can_always_allow=False, mail={**mail.shown, **({"outside": True} if outside else {})})
+            before = _maybe_before(ctx.conversation_id, mail.shown)
+            run.update(status="waiting", can_always_allow=False, mail={**mail.shown, **({"outside": True} if outside else {}), **({"maybe_sent": before} if before else {})})
             apps.expect(run["id"], "mail")
             yield
             try:
@@ -387,7 +403,7 @@ async def carry_out(
             await _send(client, token, draft_id, mail)
             del ctx.chain.declined[SEND_DRAFT], run["help"]
             n = mail.shown["addresses"]
-            run.update(status="done", sent="yes", result=f"Sent to {n} address{'es' if n > 1 else ''}.")
+            run.update(status="done", sent="yes", result=f"The user said yes. Sent to {n} address{'es' if n > 1 else ''}.")
     except TimeoutError:
         run["status"] = "error"
     except NotSent as e:

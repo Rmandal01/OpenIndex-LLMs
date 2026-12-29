@@ -56,6 +56,7 @@ def of_app(name: str | None, tool: str, args: dict, claim: str | None = None) ->
     elif tool == "share_file":
         link, role = args.get("permissionId") == "anyoneWithLink", args.get("role")
         keys = ["access"] if not link else ["link"] if role == "reader" else ["link_change"]
+        keys += ["may_mail"] if not link and args.get("emailAddress") else []
         known = known and isinstance(role, str) and role in ROLES and (link or "permissionId" not in args)
     elif tool == "respond_to_event":
         keys = ["answer"]

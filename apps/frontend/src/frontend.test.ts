@@ -1,6 +1,6 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import { api, chat, jsonLines, watchTurn, type Agent, type ChatEvent, type Conversation, type Message } from './api'
-import { excerpt, groupByDate, normalizeMath, scheduleText, toMarkdown } from './format'
+import { excerpt, groupByDate, normalizeMath, oftenText, scheduleText, toMarkdown } from './format'
 import { notify, takeTurns } from './notify'
 import { answerIn, writer } from './Chat'
 import { forget, leave, load, send, startEmpty, stop, tookBack, useSession, watch } from './sessions'
@@ -1056,4 +1056,9 @@ test('a second message written before the first is answered arrives, also if the
   expect(await second).toBe(true)
   expect(post).toHaveBeenCalledWith('/conversations/left/messages', expect.objectContaining({ content: 'Two' }))
   expect(chat).toHaveBeenCalledTimes(1)
+})
+
+test('the form says how often a frequent routine runs, only while the number is one it takes', () => {
+  expect([5, 7, 59].map((every_minutes) => oftenText({ every_minutes })?.match(/up to \d+ times/)?.[0])).toEqual(['up to 288 times', 'up to 205 times', 'up to 24 times'])
+  for (const s of [{ every_minutes: 0 }, { every_minutes: 4 }, { every_minutes: 60 }, { time: '09:00', days: [0] }]) expect(oftenText(s)).toBeNull()
 })

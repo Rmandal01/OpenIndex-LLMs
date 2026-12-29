@@ -48,7 +48,7 @@ export interface Message {
 /** Someone an email goes to. name: from the draft, so it proves nothing. ascii: the address with its domain as xn--, if it has other letters. misleading: the name is another address */
 export interface Person { address: string; name?: string; ascii?: string; misleading?: boolean }
 /** An email exactly as it would go out. text: gone once the question is answered. addresses: how many different ones. outside: the chat has read something that others may have written */
-export interface Mail { from: string; from_name?: string; from_ascii?: string; from_misleading?: boolean; to: Person[]; cc: Person[]; bcc: Person[]; subject: string; text?: string; addresses: number; formatting_lost?: boolean; reply?: boolean; outside?: boolean }
+export interface Mail { from: string; from_name?: string; from_ascii?: string; from_misleading?: boolean; to: Person[]; cc: Person[]; bcc: Person[]; subject: string; text?: string; addresses: number; formatting_lost?: boolean; reply?: boolean; outside?: boolean; maybe_sent?: string }
 /** Several steps of one kind. outcome: how each ended; missing if the reply was stopped while it ran. count: the emails of a conversation, whose newest is shown */
 export interface Batch { do: 'archive' | 'mark_read' | 'rename' | 'move'; items: BatchItem[]; folder?: string }
 export interface BatchItem { id: string; subject?: string; from?: string; date?: string; count?: number; file?: string; title?: string; outcome?: 'done' | 'failed' | 'not_done' }
@@ -80,7 +80,7 @@ export interface ToolRun {
   detail?: string // why connecting it failed, for the user
   mail?: Mail // what send_draft asks to send
   batch?: Batch // the steps that one answer to this one counts for, itself first
-  not_done?: string // why Index left out this step of a batch after the yes, as a key
+  not_done?: string // why Index left this step out after the yes, as a key
   sent?: 'yes' | 'no' | 'maybe'; not_sent?: string; help?: string // how that ended, once the step is over; why not, as a key; and what the user can open then: 'drafts', 'sent' or 'enable_api'
 }
 export interface Memory { id: string; agent_id: string | null; content: string; created_at: string } // no agent: shared by all

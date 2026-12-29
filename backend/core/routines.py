@@ -361,6 +361,13 @@ def _local(t: datetime, timezone: str) -> str:
     return f"{t.astimezone(ZoneInfo(timezone)):%A %Y-%m-%d %H:%M} ({timezone})"
 
 
+def _next(t: datetime, timezone: str) -> str:
+    """With "today" or "tomorrow", which models get wrong: they aren't told the time of day."""
+    zone = ZoneInfo(timezone)
+    days = (t.astimezone(zone).date() - now().astimezone(zone).date()).days
+    return {0: "today, ", 1: "tomorrow, "}.get(days, "on ") + _local(t, timezone)
+
+
 def note(name: str, task: str, job: Job | None = None) -> str:
     """The message of a run, as the model sees it. `job` is for the run that is starting."""
     if task == SHOWN_AGAIN:
@@ -586,7 +593,7 @@ async def carry_out(run: dict, ctx: Context, ask: Callable[[str], Awaitable[str]
     except ValueError as e:
         run.update(status="error", result=f"The user said yes, but nothing was done. {e}")
         return
-    following = "It is paused." if r["paused"] else f"It runs next on {_local(datetime.fromisoformat(r['next_run_at']), r['timezone'])}." if r["next_run_at"] else "It has run already."
+    following = "It is paused." if r["paused"] else f"It runs next {_next(datetime.fromisoformat(r['next_run_at']), r['timezone'])}." if r["next_run_at"] else "It has run already."
     run.update(status="done", result=f"{'Changed' if old else 'Created, with the id ' + r['id']}. {following}")
 
 

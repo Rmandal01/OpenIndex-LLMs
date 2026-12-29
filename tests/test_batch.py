@@ -7,7 +7,7 @@ import pytest
 from test_alone import FOLDER, OTHER, OWNER, SHEET, google  # noqa: F401 - a fixture
 from test_backend import FakeProvider, drive
 
-from backend.core import batch, chat
+from backend.core import batch, cards, chat
 from backend.core.apps import Apps
 from backend.database.db import connect
 from backend.providers.base import ToolCall
@@ -119,9 +119,9 @@ MORE = {"id": "another-mail", "subject": "New", "sender": "x@example.com", "date
 
 @pytest.mark.parametrize("label", ["INBOX", "UNREAD"])
 @pytest.mark.parametrize("change, said", [
-    (lambda w: None, None), (lambda w: w.more.update({"t-id-2": [MORE]}), batch.NEW_MAIL),
-    (lambda w: w.more.update({"t-id-2": [{**MORE, "date": "2026-12-09T09:00:00.5Z"}]}), batch.NEW_MAIL),
-    (lambda w: w.gone.add("t-id-2"), batch.NOT_CHECKED),
+    (lambda w: None, None), (lambda w: w.more.update({"t-id-2": [MORE]}), cards.NEW_MAIL),
+    (lambda w: w.more.update({"t-id-2": [{**MORE, "date": "2026-12-09T09:00:00.5Z"}]}), cards.NEW_MAIL),
+    (lambda w: w.gone.add("t-id-2"), cards.NOT_CHECKED),
 ])
 def test_a_conversation_with_a_new_mail_since_the_question_is_left_alone(world, play, monkeypatch, label, change, said):
     before = batch.agreed
@@ -134,7 +134,7 @@ def test_a_conversation_with_a_new_mail_since_the_question_is_left_alone(world, 
     _, runs = play([thread(i, label) for i in (1, 2, 3)])
     assert [i["outcome"] for i in runs[0]["batch"]["items"]] == ["done", "failed" if said else "done", "done"]
     assert [a["threadId"] for a in changes(world)] == ["t-id-1", *([] if said else ["t-id-2"]), "t-id-3"] and (not said or runs[1]["result"] == said)
-    assert [r.get("not_done") for r in runs] == [None, {None: None, batch.NEW_MAIL: "new_mail", batch.NOT_CHECKED: "not_checked"}[said], None]
+    assert [r.get("not_done") for r in runs] == [None, {None: None, cards.NEW_MAIL: "new_mail", cards.NOT_CHECKED: "not_checked"}[said], None]
     assert all(set(i) == {"id", "subject", "from", "date", "count", "outcome"} for i in runs[0]["batch"]["items"])
 
 
@@ -147,7 +147,7 @@ def test_only_the_number_changed(world, play, monkeypatch):
 
     monkeypatch.setattr(batch, "agreed", meanwhile)
     _, runs = play([thread(1), thread(2)])
-    assert [r["result"] for r in runs] == [batch.NEW_MAIL] * 2 and not changes(world)
+    assert [r["result"] for r in runs] == [cards.NEW_MAIL] * 2 and not changes(world)
 
 
 def test_files(play):

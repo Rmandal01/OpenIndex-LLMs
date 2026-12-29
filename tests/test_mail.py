@@ -147,7 +147,7 @@ def test_the_user_sees_the_email_and_exactly_that_goes_out(google, gmail):  # no
         Subject=subject, In_Reply_To="<a@mail.example.com>", References="<0@mail.example.com>\r\n <a@mail.example.com>",
     )
     (run,), _ = play(google, [SEND])
-    assert (run["status"], run["sent"], run["result"]) == ("done", "yes", "Sent to 4 addresses.") and run["asked"]["can_always_allow"] is False
+    assert (run["status"], run["sent"], run["result"]) == ("done", "yes", "The user said yes. Sent to 4 addresses.") and run["asked"]["can_always_allow"] is False
     assert run["asked"]["mail"] == {
         "from": ME, "from_name": "Me", "to": [{"address": SAM, "name": "Lee, Sam"}, {"address": "j@bücher.example", "name": "Jörg", "ascii": "j@xn--bcher-kva.example"}],
         "cc": [{"address": "team@example.org"}], "bcc": [{"address": "b@example.net"}, {"address": SAM}],
@@ -380,7 +380,7 @@ def test_an_answer_with_a_line_break_in_a_reference_only_loses_the_reference(goo
 def test_an_address_that_looks_like_another_is_marked(google, gmail, to, person):  # noqa: F811
     gmail.drafts["d1"] = draft(To=to)
     (run,), _ = play(google, [SEND])
-    assert run["asked"]["mail"]["to"] == [person] and run["asked"]["mail"]["addresses"] == 1 and run["result"] == "Sent to 1 address."
+    assert run["asked"]["mail"]["to"] == [person] and run["asked"]["mail"]["addresses"] == 1 and run["result"] == "The user said yes. Sent to 1 address."
     assert [a.addr_spec for a in gmail.sent[0][1]["To"].addresses] == [person.get("ascii", person["address"])]
 
 
@@ -435,6 +435,51 @@ def test_a_lost_answer_is_never_tried_again(google, gmail, answer):  # noqa: F81
     gmail.answer = None
     (run,), _ = play(google, [SEND], cid=new_chat_of(google))  # later, in another chat, as after a restart
     assert run["sent"] == "maybe" and run["asked"] is None and gmail.tries == 1 and not gmail.sent
+
+
+@pytest.mark.parametrize("change, hint", [
+    ({}, True), ({"To": f"Sam <{SAM.upper()}>"}, True), ({"Subject": "Hello again"}, False), ({"Cc": "team@example.org"}, False), ({"To": "tom@example.org"}, False),
+])
+def test_the_question_says_if_the_same_email_may_have_gone_out_before(google, gmail, change, hint):  # noqa: F811
+    gmail.answer = httpx.ReadError("x")
+    play(google, [SEND])
+    with connect() as db:
+        when = db.execute("SELECT created_at FROM sent_drafts").fetchone()[0]
+    gmail.answer = None
+    gmail.drafts["d2"] = {**draft("Again", version="v2", **change), "id": "d2"}
+    (run,), _ = play(google, [ToolCall("s2", "send_draft", {"draft_id": "d2"})])
+    assert run["asked"]["mail"].get("maybe_sent") == (when if hint else None)
+    assert run["sent"] == "yes" and len(gmail.sent) == 1  # only a hint
+
+
+def test_an_email_that_went_out_or_was_refused_gives_no_such_hint(google, gmail):  # noqa: F811
+    for n, answer in enumerate((None, refusal(429), None)):
+        gmail.answer, gmail.drafts[f"d{n}"] = answer, {**draft(), "id": f"d{n}"}
+        (run,), _ = play(google, [ToolCall("s", "send_draft", {"draft_id": f"d{n}"})])
+        assert "maybe_sent" not in run["asked"]["mail"]
+
+
+def test_of_two_unknown_ones_the_question_names_the_newest(google, gmail):  # noqa: F811
+    gmail.answer = httpx.ReadError("x")
+    for i in ("d1", "d2"):
+        gmail.drafts[i] = {**draft(), "id": i}
+        play(google, [ToolCall("s", "send_draft", {"draft_id": i})])
+    with connect() as db:
+        for i, when in (("d1", "2026-12-29T13:05:00.000Z"), ("d2", "2026-12-29T14:05:00.000Z")):
+            db.execute("UPDATE sent_drafts SET created_at = ? WHERE draft_id = ?", (when, i))
+    gmail.answer, gmail.drafts["d3"] = None, {**draft(), "id": "d3"}
+    (run,), _ = play(google, [ToolCall("s", "send_draft", {"draft_id": "d3"})])
+    assert run["asked"]["mail"]["maybe_sent"] == "2026-12-29T14:05:00.000Z"
+
+
+def test_a_branch_of_the_chat_gives_the_hint_too(client, google, gmail):  # noqa: F811
+    gmail.answer = httpx.ReadError("x")
+    play(google, [SEND])
+    reply = client.get(f"/api/conversations/{google.cid}/messages").json()[-1]["id"]
+    branch = client.post(f"/api/conversations/{google.cid}/branch", json={"message_id": reply}).json()["id"]
+    gmail.answer, gmail.drafts["d2"] = None, {**draft(), "id": "d2"}
+    (run,), _ = play(google, [ToolCall("s", "send_draft", {"draft_id": "d2"})], cid=branch)
+    assert run["asked"]["mail"]["maybe_sent"]
 
 
 def new_chat_of(google):  # noqa: F811

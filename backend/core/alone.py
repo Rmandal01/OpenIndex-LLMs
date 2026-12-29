@@ -28,6 +28,7 @@ READS = {
 }
 NATIVE = {f"application/vnd.google-apps.{kind}": kind for kind in ("document", "spreadsheet", "presentation", "folder")}
 FILE = {"title", "contentMimeType", "textContent", "disableConversionToGoogleType", "parentId"}
+MY_DRIVE = "root"  # Drive's name for the folder where a new file goes anyway
 CONTENT = {"base64Content", "content", "mimeType"}  # other ways to say what is in a new file
 EVENT = {"summary", "description", "location", "startTime", "endTime", "allDay", "timeZone", "availability", "colorId", "calendarId",
          "visibility", "overrideReminders", "useDefaultReminders", "notificationLevel", "addGoogleMeetUrl"}
@@ -101,6 +102,7 @@ CREATE_EMPTY = (
 )
 EDIT_WITH = {"document": "Google Docs", "spreadsheet": "Google Sheets", "presentation": "Google Slides"}
 CREATED = "To change this file later, use the tools of {0}, and don't create it again. If you don't have them, load {0} with connect_app.\n\n"
+MAY_HAVE_MAILED = "Google may have emailed them; it isn't known.\n\n"
 HAS_READ = "{} is on “Always allow”, but this chat has read from your Google account{}, so it asks once per reply."
 
 
@@ -241,6 +243,8 @@ class Alone:
         self.checked: dict[str, bool] = {}  # whether only the user can see a file
         self.hinted = False
         self.rights: dict[str, set] = {}  # what the last card for moving a file was based on
+        self.newest: tuple = ()  # and the last card for a conversation
+        self.event: dict = {}  # and for an event
         with connect() as db:
             row = db.execute("SELECT max(saw_private), max(saw_outside) FROM memories WHERE agent_id = ?", (agent_id,)).fetchone()
         if any(row):  # what it remembers is part of every chat it is in
@@ -286,7 +290,7 @@ class Alone:
         if verdict.covers:
             self.agreed.add(verdict.covers)
 
-    def done(self, run: dict, app_id: str, data: dict | None) -> str:
+    def done(self, run: dict, app_id: str, data: dict | None, failed: bool = False) -> str:
         """Marks the chat, and keeps what a call created if it worked. `run` is saved with the reply. Returns what the agent
         should know about it, for the start of the result: later replies only get that part."""
         name, tool = NAMES.get(self.apps.url(app_id)), run["tool"]
@@ -299,6 +303,8 @@ class Alone:
             run["made"] = {"id": data["id"], "kind": kind}
             if kind in EDIT_WITH and on():
                 return CREATED.format(EDIT_WITH[kind])
+        if (name, tool) == ("drive", "share_file") and args.get("emailAddress") and not failed:
+            return MAY_HAVE_MAILED
         return ""
 
     # What was created in this chat
@@ -359,7 +365,7 @@ class Alone:
         return Verdict(card={"for_reply": True, "document": {"title": title, "others": not await self._private(id)}}, covers=id)
 
     async def _new_file(self, args: dict) -> Verdict:
-        if not set(args) <= FILE | CONTENT or "parentId" in args and not await self._own(args["parentId"]):
+        if not set(args) <= FILE | CONTENT or args.get("parentId", MY_DRIVE) != MY_DRIVE and not await self._own(args["parentId"]):
             return Verdict()
         kind = args.get("contentMimeType")
         if set(args) <= {"title", "mimeType", "contentMimeType", "parentId"} and args.get("mimeType") in NATIVE and kind in (None, args["mimeType"]):

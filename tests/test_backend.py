@@ -133,6 +133,26 @@ def test_stopping_keeps_the_partial_reply(client, monkeypatch):
     assert (last["content"], last["status"]) == ("partial", "stopped")
 
 
+def test_search_shows_the_place_in_the_best_message_of_each_chat(client, reply):
+    """And the words around it are those that SQLite finds for this message."""
+    long = "word " * 300
+    first, second, titled = new_chat(client), new_chat(client), new_chat(client)
+    reply(first, ["Nothing here"], content=f"{long}a pear and {long}")
+    reply(first, [f"{long}One pear, then another pear in the bowl. {long}"], content="And now?")
+    reply(second, ["pear"], content="Fruit?")
+    reply(titled, ["pear"], content="Hello")  # not shown: the title counts
+    client.patch(f"/api/conversations/{titled}", json={"title": "Pear tree"})
+    found = {r["id"]: r for r in client.post("/api/search", json={"q": "pea"}).json()}
+    assert [*found][0] == titled and len(found) == 3
+    assert (found[titled]["title"], found[titled]["snippet"], found[second]["snippet"]) == ("Pear tree", "", "pear")
+    with connect() as db:
+        best = db.execute(
+            "SELECT snippet(messages_fts, 0, '', '', '…', 12) FROM messages_fts JOIN messages m ON m.seq = messages_fts.rowid "
+            "WHERE messages_fts MATCH '\"pea\"*' AND conversation_id = ? ORDER BY rank LIMIT 1", (first,),
+        ).fetchone()[0]
+    assert found[first]["snippet"] == best and "then another pear" in best and best.startswith("…") and best.endswith("…")
+
+
 def test_search_and_deletion(client, reply):
     cid = new_chat(client)
     reply(cid, ["Bananas are berries"], content='what about "quotes" AND (parens')

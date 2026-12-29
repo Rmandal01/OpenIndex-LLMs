@@ -711,6 +711,8 @@ async def _reply(
                             run["reason"] = reason
                         if not card and "document" not in verdict.card:  # their own sentences say it
                             run["warn"] = warn.own(tool, call.args) if module else warn.of_app(google, tool, call.args, apps.claims(app_id, tool))
+                            if google and tool in cards.NO_NAME:
+                                run["warn"].insert(0, cards.NO_NAME[tool])
                         apps.expect(run["id"])
                         yield {"type": "tool", "run": {**run}}
                         decision = await ask(run["id"])
@@ -722,7 +724,11 @@ async def _reply(
                             run["status"] = "running"
                             alone.agree(verdict)
                             if await cards.wider(alone, call.args, card):
-                                run.update(status="error", result=cards.MOVED_ON)
+                                run.update(status="error", result=cards.MOVED_ON, not_done="moved_on")
+                            elif card.get("ask", "").endswith("_thread"):
+                                run.update(await cards.grown(alone, app_id, call.args["threadId"], alone.newest))
+                            elif card.get("ask") == "change_event":
+                                run.update(await cards.changed(alone, app_id, call.args["eventId"], alone.event))
                     elif verdict.free:
                         run["alone"] = True
                 if run["status"] == "running":
@@ -747,7 +753,7 @@ async def _reply(
                         result, failed = await apps.call(app_id, tool, call.args, kept)
                         if failed and apps.sign_in_helps(app_id, result):
                             run["sign_in_needed"] = True  # the page offers it
-                        result = alone.done(run, app_id, kept[0] if kept else None) + result
+                        result = alone.done(run, app_id, kept[0] if kept else None, failed) + result
                     run.update(status="error" if failed else "done", result=_clean(result))
                 if place in batched:
                     batched[place].ended(place, run)

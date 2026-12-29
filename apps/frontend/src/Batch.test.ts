@@ -55,6 +55,19 @@ test('what Index left alone after the yes says why, in words for the user', () =
   expect(html).toBe("1 of 4 emails archivedDidn't work:Subject 1: left alone, because a new email came in after you were askedSubject 2Subject 3")
 })
 
+test('one step that Index left alone after the yes says so in the reply, with its name and why', () => {
+  const alone = (more: Partial<ToolRun>) => step(undefined, { status: 'error', result: 'Make the same call again', not_done: 'new_mail', names: { subject: 'Lunch', from: 'a@example.com', count: 4 }, ...more })
+  const said = (...tools: ToolRun[]) => [plain(renderToStaticMarkup(createElement(ReplyBody, { text: '', finished: true, tools }))), leftOpen(tools)]
+  expect(said(alone({}))).toEqual(['Nothing was done with Lunch, because a new email came in after you were asked.', null])
+  expect(said(alone({ not_done: 'not_checked', names: { subject: ' ' } }))).toEqual(["Nothing was done with this conversation, because Index couldn't check whether a new email had come in.", null])
+  expect(said(alone({ google: 'drive', not_done: 'moved_on', names: { file: 'Plan', folder: 'Old' } }))).toEqual(['Nothing was done with Plan, because who can open it or the folder may have changed after you were asked.', null])
+  expect(said(alone({ google: 'calendar', not_done: 'event_changed', names: { title: 'Lunch', guests: [] } }))).toEqual(['Nothing was done with Lunch, because it was changed after you were asked.', null])
+  expect(said(alone({ google: 'calendar', not_done: 'event_not_checked', names: { title: '' } }))).toEqual(["Nothing was done with this event, because Index couldn't check whether it had been changed.", null])
+  expect(said(alone({}), alone({ id: 'r1', status: 'done', not_done: undefined }))).toEqual(['', null]) // the user was asked again
+  expect(said(alone({}), alone({ id: 'r1', status: 'done', not_done: undefined, args: { threadId: 'other' } }))[0]).toContain('Nothing was done with Lunch')
+  expect(said(alone({ not_done: 'from_a_newer_index' }))).toEqual(['', "1 step in Gmail didn't work"])
+})
+
 test('never tried and left alone are two things, and an unknown reason is still a failure', () => {
   const outcomes = ['done', 'failed', 'failed', 'not_done'] as const
   const items = mails(4).map((m, i) => ({ ...m, outcome: outcomes[i] }))

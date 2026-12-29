@@ -630,20 +630,28 @@ def create_app(token: str, quit: Callable[[], None] | None = None, hosted: Hoste
             return []
         match = " ".join('"' + t.replace('"', '""') + '"*' for t in terms)
         # One result per conversation: a title match first, then its best-ranked message.
-        return rows(
+        found = rows(
             """
             WITH hits AS (
-              SELECT m.conversation_id AS id, snippet(messages_fts, 0, '', '', '…', 12) AS snippet, rank AS score
+              SELECT m.conversation_id AS id, m.seq, rank AS score
               FROM messages_fts JOIN messages m ON m.seq = messages_fts.rowid
               WHERE messages_fts MATCH ? ORDER BY rank LIMIT 200
             ), titles AS (
-              SELECT id, '' AS snippet, -1000.0 AS score FROM conversations WHERE instr(lower(title), lower(?)) > 0
+              SELECT id, NULL AS seq, -1000.0 AS score FROM conversations WHERE instr(lower(title), lower(?)) > 0
             ), all_hits AS (SELECT * FROM hits UNION ALL SELECT * FROM titles)
-            SELECT c.id, c.title, h.snippet, min(h.score) AS score
+            SELECT c.id, c.title, h.seq, min(h.score) AS score
             FROM all_hits h JOIN conversations c ON c.id = h.id GROUP BY c.id ORDER BY score LIMIT 30
             """,
             match, q.strip(),
         )
+        # Only for what is shown: in a long message, finding the best place takes far longer than finding the message.
+        # The + keeps SQLite from looking the words up again for each of them.
+        places = {r["seq"]: r["snippet"] for r in rows(
+            "SELECT rowid AS seq, snippet(messages_fts, 0, '', '', '…', 12) AS snippet FROM messages_fts "
+            "WHERE messages_fts MATCH ? AND +rowid IN (SELECT value FROM json_each(?))",
+            match, json.dumps([f["seq"] for f in found if f["seq"]]),
+        )}
+        return [{"id": f["id"], "title": f["title"], "snippet": places.get(f["seq"], ""), "score": f["score"]} for f in found]
 
     # Files of messages. They are uploaded first, one by one, and get their name when the message is sent
 

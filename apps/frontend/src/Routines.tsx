@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, hosted, type Agent, type App, type Routine, type RoutineDraft, type RoutineRun, type Schedule, type Settings } from './api'
 import { isGoogle } from './AppsTab'
 import { Avatar } from './Avatar'
-import { scheduleText } from './format'
+import { oftenText, scheduleText } from './format'
 import { ConfirmButton } from './ui'
 
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
@@ -185,6 +185,7 @@ function RoutineForm({ agents, apps, initial, onSave, onCancel }: {
           {[...new Set([draft.timezone, ...Intl.supportedValuesOf('timeZone')])].map((z) => <option key={z} className="bg-raised">{z}</option>)}
         </select>
       </div>
+      {oftenText(s) && <p className="text-muted">{oftenText(s)}</p>}
       {'days' in s && (
         <fieldset className="flex flex-wrap gap-1.5">
           <legend className="sr-only">Days</legend>

@@ -60,6 +60,12 @@ export function scheduleText(schedule: Schedule): string {
   return `${when} at ${schedule.time}`
 }
 
+/** What to know before a yes to a routine that runs more often than every hour. */
+export function oftenText(schedule: Schedule): string | null {
+  if (!('every_minutes' in schedule) || !(schedule.every_minutes >= 5 && schedule.every_minutes < 60)) return null
+  return `It runs up to ${Math.floor(1440 / schedule.every_minutes)} times a day, and each run uses requests of your AI model. A free model may reach its daily limit, and then your chats stop too.`
+}
+
 export function download(filename: string, text: string) {
   const a = document.createElement('a')
   a.href = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }))
