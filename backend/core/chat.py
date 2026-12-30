@@ -253,6 +253,7 @@ def prepare(
     else:
         speakers = _asked(members, rows[-1]["content"], by_id.get(rows[-1]["reply_to_id"])) if rows[-1]["source"] == "user" else []
         speakers = speakers or members[:1]
+    rows = routines.without_silent(rows, by_itself=source == "routine" and content != routines.SHOWN_AGAIN)
     rows = [
         {"id": r["id"], "reply_to_id": r["reply_to_id"], "files": in_chat.get(r["id"], []), "model": r["model"],
          "left_out": json.loads(r["left_out"] or "[]"), "role": r["role"], "text": _user_text(r) if r["role"] == "user" else r["content"],

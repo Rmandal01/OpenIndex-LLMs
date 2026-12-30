@@ -32,6 +32,7 @@ class Job:
     asked_again: bool = False  # the user is there, and wants to be asked for what got no answer
     timezone: str = "UTC"
     planned: datetime | None = None  # when it was due, unless somebody started it
+    last: datetime | None = None  # when the last run began that got to its end, unless this one asks again
     unanswered: bool = False  # it needed the user's OK, and they weren't there
 
 

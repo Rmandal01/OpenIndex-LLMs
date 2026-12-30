@@ -15,7 +15,7 @@ from backend.core.apps import Apps
 from backend.core.routines import RoutineIn, Scheduler
 from backend.core.runs import Runs
 from backend.database.db import connect
-from backend.providers.base import ToolCall
+from backend.providers.base import ProviderError, ToolCall
 
 SEND = tool("gmail", "send_message", to=["a@example.com"], body="Hi")
 LOOK = tool("gmail", "search_threads")
@@ -414,3 +414,88 @@ def test_a_run_that_archives_three_mails_asks_one_question_again(client, google,
     play(monkeypatch, [three, ["Done."]], again)
     assert asked == [3] and [t for t, _ in world.calls].count("unlabel_message") == 3
     assert mark(client, google.cid) is None
+
+
+def in_a_row(monkeypatch, routine, runs):
+    """Lets the scheduler find the routine due once for each list of rounds, and returns the model of the last one."""
+    async def run(r, s):
+        with connect() as db:
+            db.execute("UPDATE routines SET next_run_at = '2026-01-01T00:00:00.000Z' WHERE id = ?", (routine["id"],))
+        s.tick()
+
+    for rounds in runs:
+        model = play(monkeypatch, rounds, run)
+    return model
+
+
+def shape(model):
+    """The model's messages: whose they are, and for a routine's which one. Every call has to have its result right after it."""
+    messages, out = model.calls[0][1], []
+    for before, m in zip([None, *messages], messages, strict=False):
+        assert (m.role == "tool") == bool(before and before.calls) and (m.role != "tool" or m.call_id == before.calls[0].id)
+        name = m.role == "user" and m.content.startswith("[Scheduled routine: ") and json.loads(m.content[20:-1])["name"]
+        out.append(name or m.role)
+    return out
+
+
+def asks(google):  # noqa: F811
+    async def write(r, s):
+        async for _ in await r.stream(google.cid, "p", "m", "And now?"):
+            pass
+
+    return write
+
+
+SILENT = [[LOOK], []]
+
+
+def test_a_run_gets_no_silent_ones_and_the_user_the_last(client, google, routine, monkeypatch):  # noqa: F811
+    model = in_a_row(monkeypatch, routine, [[[LOOK], ["Two new mails"]], SILENT, SILENT, SILENT])
+    assert shape(model) == ["Mail", "assistant", "tool", "assistant", "Mail"]
+    with connect() as db:
+        began = [r[0] for r in db.execute("SELECT started_at FROM routine_runs ORDER BY rowid")]
+        assert tuple(db.execute("SELECT saw_private, saw_outside FROM conversations WHERE id = ?", (google.cid,)).fetchone()) == (1, 1)
+    now = json.loads(model.calls[0][1][-1].content[20:-1])
+    assert now["last_run"] == routines._local(routines.datetime.fromisoformat(began[2]), "UTC")  # though that one was silent
+    assert steps(google.cid) == [("search_threads", "done")] * 4  # the chat has them all
+
+    assert shape(play(monkeypatch, [["Fine."]], asks(google))) == ["Mail", "assistant", "tool", "assistant", "Mail", "assistant", "tool", "user"]
+
+
+@pytest.mark.parametrize("rounds", [
+    [[LOOK], ["Nothing new"]],  # it says something
+    [[LOOK], [tool("gmail", "label_message", messageId="m1", labelIds=["STARRED"])], []],  # it changed something
+    [[LOOK], [ToolCall("r", "remember", {"text": "The user likes tea"})], []],
+    [[LOOK], [SEND], []],  # it needed the user
+    [[LOOK], [ProviderError("No")]],  # it failed
+])
+def test_the_model_gets_every_other_run(client, google, routine, monkeypatch, rounds):  # noqa: F811
+    assert shape(in_a_row(monkeypatch, routine, [rounds, rounds, SILENT])).count("Mail") == 3
+
+
+def test_the_user_gets_the_last_silent_run_of_each_routine(client, google, routine, monkeypatch):  # noqa: F811
+    other = routines.create(RoutineIn(
+        agent_id=google.agent, name="Other", task="Look", schedule={"time": "09:00", "days": [1]}, timezone="UTC", apps=["gmail"]))
+    in_a_row(monkeypatch, routine, [SILENT, SILENT])
+    assert shape(in_a_row(monkeypatch, other, [SILENT, SILENT])) == ["Other"]  # nor those of the others
+    assert shape(play(monkeypatch, [["Fine."]], asks(google))) == ["Mail", "assistant", "tool", "Other", "assistant", "tool", "user"]
+
+
+def test_asked_again_the_model_gets_the_last_silent_run(client, google, routine, monkeypatch):  # noqa: F811
+    in_a_row(monkeypatch, routine, [SILENT, SILENT])
+    old = unanswered(monkeypatch, routine, google.cid)
+
+    async def again(r, s):
+        assert s.ask_again(old["id"])
+
+    assert shape(play(monkeypatch, [["Done."]], again)).count("Mail") == 2
+
+
+def test_the_last_run_is_one_that_got_to_its_end(client, google, routine, monkeypatch):  # noqa: F811
+    first = in_a_row(monkeypatch, routine, [[[ProviderError("No")]]])
+    after_failure = in_a_row(monkeypatch, routine, [SILENT])
+    assert "last_run" not in got(first) and "last_run" not in got(after_failure)
+    with connect() as db:
+        db.execute("UPDATE routine_runs SET started_at = '2026-01-02T03:04:00.000Z' WHERE status = 'succeeded'")
+    in_a_row(monkeypatch, routine, [[[ProviderError("No")]]])
+    assert '"last_run": "Friday 2026-01-02 03:04 (UTC)"' in got(in_a_row(monkeypatch, routine, [SILENT]))

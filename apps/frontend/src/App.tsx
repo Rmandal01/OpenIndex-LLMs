@@ -14,7 +14,7 @@ import { NewAgentDialog } from './NewAgent'
 import { notify } from './notify'
 import { Palette } from './Palette'
 import { RoutinesPage } from './Routines'
-import { drafts, forget, giveBack, leave, send, startEmpty } from './sessions'
+import { drafts, forget, giveBack, leave, load, send, startEmpty } from './sessions'
 import { inTab, LeaveDialog, SettingsPage, ShortcutsDialog, tabKeys } from './SettingsPage'
 import { arrange, Sidebar } from './Sidebar'
 import { SkillsPage } from './Skills'
@@ -147,7 +147,7 @@ export function App({ initial }: { initial: Initial }) {
   const submit = async (turn: { content?: string; from?: string; replyTo?: string }) => {
     if (view.page !== 'chat' || !model) return false
     let id = view.id
-    if (!id) {
+    if (!id || (starting.current && !turn.from && !turn.replyTo)) { // an edit and an answer belong to a message of the open chat
       starting.current ??= api.post<Conversation>('/conversations', { agent_id: view.agentId }).then(({ id }) => {
         startEmpty(id)
         if (now.current !== view) return id // the user went elsewhere, and stays there
@@ -160,7 +160,8 @@ export function App({ initial }: { initial: Initial }) {
       }).catch((e) => { starting.current = null; throw e })
       id = await starting.current.catch((e) => {
         // Its message box is gone, so the text waits for the next new chat. If one is open already, it starts anew to take it.
-        if (now.current !== view && turn.content) {
+        if (now.current !== view && turn.content && id) giveBack(id, turn.content)
+        else if (now.current !== view && turn.content) {
           drafts.set('new', [turn.content, drafts.get('new')].filter(Boolean).join('\n\n'))
           setFresh((n) => n + 1)
         }
@@ -171,9 +172,13 @@ export function App({ initial }: { initial: Initial }) {
     if (open.current !== id) leave(id)
     setTimeout(() => void refresh().catch(() => {}), 150) // the title and order are saved as the turn starts
     const ok = await done
+    if (!ok) { // said at once: the text is back in the message box, and must not be put there again after the user has sent it
+      void refresh().catch(() => {})
+      return false
+    }
     // A reply you watched arrive is read; one that finished while you were elsewhere stays unread.
     await (open.current === id && document.hasFocus() ? markRead(id) : refresh().catch(() => {}))
-    return ok
+    return true
   }
 
   /** Shows a setting as changed only once it is saved. */
@@ -207,9 +212,24 @@ export function App({ initial }: { initial: Initial }) {
   }
 
   const branch = async (id: string, messageId: string) => {
-    const made = await api.post<Conversation>(`/conversations/${id}/branch`, { message_id: messageId })
-    await refresh() // before opening it, so the chat knows its agents
-    setView((now) => (now === view ? { page: 'chat', id: made.id, agentId: null } : now)) // unless the user has moved on
+    const from = now.current
+    const box = () => (document.getElementById('composer') as HTMLTextAreaElement | null)?.value
+    const before = box()
+    const making = api.post<Conversation>(`/conversations/${id}/branch`, { message_id: messageId }).then(async (made) => {
+      await Promise.all([refresh(), load(made.id, true)]) // before opening it, so the chat knows its agents, and what is sent meanwhile comes after the copied messages
+      if (now.current !== from) return made.id // the user has moved on
+      const typed = box()
+      const moves = typed && typed !== before // what was there before stays with the old chat
+      if (moves) giveBack(made.id, typed)
+      flushSync(() => setView({ page: 'chat', id: made.id, agentId: null }))
+      if (moves) drafts.delete(id)
+      return made.id
+    })
+    starting.current = making // what is sent until then goes to the new chat
+    await making.catch((e) => {
+      if (starting.current === making) starting.current = null
+      throw e
+    })
   }
 
   const find = () => {

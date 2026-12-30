@@ -572,6 +572,17 @@ def test_a_claude_server_without_model_details_can_still_chat(info, limit):
     assert asked == [limit]
 
 
+def test_gemini_models_that_cannot_chat_are_left_out():
+    chat = ["gemini-3.1-pro-preview", "gemini-3.8-flash", "gemini-helium", "gemini-robotics-er-2-preview", "gemma-4-31b-it"]
+    other = ["antigravity-preview-09-2026", "deep-research-preview-04-2026", "gemini-3.8-live", "gemini-4-live", "gemini-decision-2",
+             "gemini-live-duplex-1", "gemini-nano-banana-3", "gemini-omni-1.2-flash", "gemini-robotics-er-2-streaming-preview", "genie-4", "lyria-4"]
+    ids = [f"models/{i}" for i in sorted(chat + other)]
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"data": [{"id": i} for i in ids]}))
+    listed = lambda url: [m.id for m in asyncio.run(OpenAICompatible("Test", url, None, transport).models())]
+    assert listed("https://generativelanguage.googleapis.com/v1beta/openai") == [f"models/{i}" for i in chat]
+    assert listed("https://openrouter.ai/api/v1") == ids  # other providers' lists stay as they are
+
+
 def test_claude_models_without_a_display_name_use_their_id():
     provider = claude_server(lambda _: httpx2.Response(200, json={"object": "list", "data": [{"id": "m", "object": "model"}]}))
     assert asyncio.run(provider.models()) == [Model("m", "m")]

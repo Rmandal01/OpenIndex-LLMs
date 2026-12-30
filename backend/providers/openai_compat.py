@@ -16,6 +16,8 @@ from .base import Attached, Message, Model, ProviderError, Tool, ToolCall, Usage
 TIMEOUT = httpx.Timeout(30, read=600)  # reasoning models can be silent for minutes
 # ponytail: name heuristic, since /models does not say what a model is for. Any hidden model can still be typed by ID.
 NOT_CHAT = ("embed", "whisper", "tts", "dall-e", "moderation", "realtime", "transcribe", "sora", "image", "audio")
+# Google lists these too, but serves them through other APIs, or they make pictures and music
+NOT_CHAT_GEMINI = ("live", "streaming", "genie", "omni", "decision", "deep-research", "antigravity", "nano-banana", "lyria")
 RETRIES = 2  # after "too many requests"
 MAX_WAIT = 60  # seconds before each; most limits are per minute
 GEMINI = "generativelanguage.googleapis.com"
@@ -130,8 +132,9 @@ class OpenAICompatible:
         data = await self._get("/models")
         rows = (data.get("data") if isinstance(data, dict) else data) or []
         ids = [(m["id"], m.get("name")) for m in rows if isinstance(m, dict) and m.get("id")]
+        hidden = NOT_CHAT + NOT_CHAT_GEMINI if self.host == GEMINI else NOT_CHAT
         return sorted(
-            (Model(i, name or i.removeprefix("models/")) for i, name in ids if not any(x in i.lower() for x in NOT_CHAT)),
+            (Model(i, name or i.removeprefix("models/")) for i, name in ids if not any(x in i.lower() for x in hidden)),
             key=lambda m: m.name.lower(),
         )
 

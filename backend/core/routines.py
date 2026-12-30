@@ -234,6 +234,33 @@ def seen_to(db: sqlite3.Connection, conversation_id: str, routine_id: str | None
     db.execute("UPDATE routine_runs SET needs_you = NULL WHERE needs_you = ? AND routine_id = ifnull(?, routine_id)", (conversation_id, routine_id))
 
 
+def without_silent(rows: list[sqlite3.Row], by_itself: bool) -> list[sqlite3.Row]:
+    """The messages of a chat for the model, without the runs that only read in Google's apps and had nothing to say. The
+    last one of each routine stays, so the agent knows of it, but not when a routine starts `by_itself`: after a silent
+    run, a model sometimes stayed silent without looking. Whole runs go, and nothing is deleted from the chat."""
+    if not any(r["source"] == "routine" for r in rows):
+        return rows
+    with connect() as db:
+        kinds = {a["id"]: alone.NAMES.get(a["url"]) for a in db.execute("SELECT id, url FROM apps")}
+
+    def silent(m: sqlite3.Row) -> bool:
+        return m["status"] == "complete" and not m["content"].strip() and all(
+            t["status"] == "done" and t["tool"] in alone.READS.get(kinds.get(t.get("app_id")), ()) for t in json.loads(m["tools"]))
+
+    kept, newer, end = [], set(), len(rows)
+    for i in reversed([i for i, r in enumerate(rows) if r["role"] == "user"]):
+        first, replies = rows[i], rows[i + 1:end]
+        routine = (first["source_name"], first["content"])
+        if first["source"] == "routine" and first["content"] != SHOWN_AGAIN and replies and all(map(silent, replies)):
+            if routine not in newer and not by_itself:
+                kept[:0] = rows[i:end]
+            newer.add(routine)
+        else:
+            kept[:0] = rows[i:end]
+        end = i
+    return [*rows[:end], *kept]
+
+
 class Scheduler:
     """Runs routines when they are due, in one background task."""
 
@@ -313,6 +340,9 @@ class Scheduler:
             ).fetchone()
             if not r:
                 return False
+            last = db.execute(
+                "SELECT max(started_at) FROM routine_runs WHERE routine_id = ? AND status = 'succeeded'", (routine_id,)
+            ).fetchone()[0]
             run_id = str(uuid4())
             db.execute("INSERT INTO routine_runs (id, routine_id, status, started_at) VALUES (?, ?, 'running', ?)",
                        (run_id, routine_id, stamp(now())))
@@ -322,13 +352,13 @@ class Scheduler:
             )
             if again:
                 seen_to(db, again, routine_id)
-        task = asyncio.create_task(self._follow(run_id, dict(r), planned, again))
+        task = asyncio.create_task(self._follow(run_id, dict(r), planned, again, last and datetime.fromisoformat(last)))
         self.following.add(task)
         task.add_done_callback(self.following.discard)
         return True
 
-    async def _follow(self, run_id: str, r: dict, planned: datetime | None, again: str | None) -> None:
-        job = Job(json.loads(r["apps"]) if r["apps"] else None, bool(again), r["timezone"], planned)
+    async def _follow(self, run_id: str, r: dict, planned: datetime | None, again: str | None, last: datetime | None) -> None:
+        job = Job(json.loads(r["apps"]) if r["apps"] else None, bool(again), r["timezone"], planned, last=None if again else last)
         conversation_id = again
         try:
             conversation_id = again or self.runs.agent_conversation(r["agent_id"])
@@ -375,6 +405,8 @@ def note(name: str, task: str, job: Job | None = None) -> str:
     times = {"now": _local(now(), job.timezone)} if job else {}
     if job and job.planned and now() - job.planned >= LATE:
         times["planned_for"] = _local(job.planned, job.timezone)
+    if job and job.last:
+        times["last_run"] = _local(job.last, job.timezone)
     return f"[Scheduled routine: {json.dumps({'name': name, 'task': task, **times})}]"
 
 

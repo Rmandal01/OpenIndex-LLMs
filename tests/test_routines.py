@@ -674,4 +674,6 @@ def test_a_run_knows_the_time_and_when_it_was_late(clock):
     assert json.loads(routines.note("N", "T", job)[20:-1]) == {"name": "N", "task": "T", "now": "Monday 2026-03-02 13:00 (Europe/Oslo)"}
     job.planned -= timedelta(hours=5)
     assert json.loads(routines.note("N", "T", job)[20:-1])["planned_for"] == "Monday 2026-03-02 07:56 (Europe/Oslo)"
+    job.last = clock.time - timedelta(hours=1)
+    assert json.loads(routines.note("N", "T", job)[20:-1])["last_run"] == "Monday 2026-03-02 12:00 (Europe/Oslo)"
     assert routines.note("N", "T") == '[Scheduled routine: {"name": "N", "task": "T"}]'

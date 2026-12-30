@@ -577,6 +577,7 @@ function Composer({ chat, quote, onUnquote, questions, onDecline, busy, ready, m
       back.current = earlier ? `${earlier}\n\n${sent}` : sent
       now = earlier ? back.current + now.slice(earlier.length) : now.trim() ? `${sent}\n\n${now}` : sent
     }
+    if (now.trim() && !input.current?.value.trim()) stopLeft.current = performance.now() // Send comes back by itself, so a click just then wasn't meant for it, wherever the pointer was
     setText(now)
     return now
   }
